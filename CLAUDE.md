@@ -24,6 +24,8 @@ npm run check:secrets   # git 管理下のファイルからトークン・ID・
 node --test test/check-secrets.test.ts   # 1 ファイルだけ回す
 ```
 
+秘密の検査は git の管理下のファイルだけを見るので、`git add` の後に流す。
+
 ## 最小テストの決め方
 
 - 実装中は、変えたファイルに対応する test だけを回す（`scripts/foo.ts` → `test/foo.test.ts`）。
