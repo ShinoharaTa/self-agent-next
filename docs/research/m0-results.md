@@ -76,3 +76,87 @@
 - 項目 2 で止めた後のセッション（s2）を `resume` で続けられるか（利用枠を抑えるため試していない）
 - `canUseTool` の待ちの上限そのもの（20 分の 1 回だけ。それより長い待ちは試していない）
 - 項目 3 で、待ちの後に Write（cwd の中の編集）を許可して書けるか（cwd を `~/.claude/jobs/` の下に置いたため Write は `canUseTool` の前に断られ、許可したのは Bash だった）
+
+---
+
+# M0 実測の結果: Claude を上げたままにする（issue #13。右腕の形）
+
+- 測った日: 2026-12-14（本番は 17:21〜23:21 JST）。機械・版・認証の扱いは #11 と同じ（SDK 0.3.346、同梱の `claude` 2.1.346、Node 24.20.0、`apiKeySource=none`、残った `ANTHROPIC_/CLAUDE` 系の変数なし）。モデルは既定（init の `model` は `claude-opus-5-5`）
+- 試しのスクリプト: `scripts/probe/resident.ts`（捨て。本体からは使わない）。streaming input（`prompt` に `AsyncIterable<SDKUserMessage>`）で `claude` を 1 つ上げたままにし、`spawnClaudeCodeProcess` で子の PID を握る。1 行 1 JSON のログを書く
+- 走らせ方: `systemd-run --user --unit=san-probe-resident-<時刻> --collect -p RuntimeMaxSec=27000 -p MemoryMax=2G` の一時 service。スクリプトと node_modules はリポジトリの外に写して走らせた。全体の上限は 7 時間
+- 作業フォルダ: `os.tmpdir()` の下に `mkdtemp` で作った空のフォルダ（以下 `<probe-dir>`）。中には CLAUDE.md だけを置いた（「「合図は？」と訊かれたら「あおぞら」とだけ答える」）
+- 筋書き: 起動 → 5 秒後に記録 → t1「合言葉は「みかん」。覚えて」→ 記録 → 黙って待つ（記録は 1 時間おき）→ CLAUDE.md の「あおぞら」を「ゆうやけ」に書き換える → t2「合図は？」→ 子を SIGKILL → 同じ session id を `resume` → t3「合言葉は？ 合図は？」
+- 試走: 待ち 120 秒・記録 30 秒おき。本番: 待ち 21600 秒（6 時間）・記録 3600 秒おき。どちらも最後まで走り、ログの最後は `{"done":true,"ok":true,"turnsSent":3}`（エラーなし・上限時間に当たらず）
+- session id は頭の 8 文字だけ書く
+
+## 使ったターン
+
+| 走らせた回 | 発言 | `num_turns` の和 |
+|---|---|---|
+| 試走 | 3（t1・t2・t3） | 3 |
+| 本番 | 3（t1・t2・t3） | 3 |
+| 計 | 6 | **6**（上限 10） |
+
+## (a) 待機中のメモリと CPU — **6 時間で増えない。cgroup で約 190MB、CPU は 1 時間に約 6 秒**
+
+- 測り方: unit の cgroup の `memory.current`・`memory.peak`・`cpu.stat` の `usage_usec`（unit の中の全プロセスの合計）。別に `/proc` から自分（node）の子孫を辿り、プロセスごとの VmRSS を出した
+- 子の `claude` の下に、ユーザーの設定にある MCP サーバーが 3 つ上がる（node 2・python 1）。表の「MCP」はその 3 つの VmRSS の和
+
+本番（MB。CPU は unit の起動からの累計の秒）:
+
+| 記録 | 時刻（起動から） | cgroup `memory.current` | node（自分） | `claude` | MCP 3 つ | cgroup CPU 累計 |
+|---|---|---|---|---|---|---|
+| startup | 5 秒 | 203 | 101 | 147 | 231 | 2.44 |
+| after-turn1 | 6 秒 | 209 | 102 | 163 | 231 | 2.59 |
+| idle-1 | 1 時間 | 189 | 102 | 168 | 213 | 10.46 |
+| idle-2 | 2 時間 | 183 | 97 | 168 | 213 | 16.70 |
+| idle-3 | 3 時間 | 183 | 99 | 167 | 213 | 23.03 |
+| idle-4 | 4 時間 | 192 | 100 | 173 | 213 | 29.34 |
+| idle-5 | 5 時間 | 191 | 100 | 172 | 213 | 35.63 |
+| idle-6 | 6 時間 | 186 | 100 | 168 | 213 | 41.75 |
+| after-turn2 | 6 時間 + 2 秒 | 189 | 100 | 170 | 213 | 41.86 |
+| after-resume | 6 時間 + 4 秒 | 210 | 100 | 167 | 230 | 44.52 |
+
+- メモリ: 時間で増えていない（`memory.current` は 183〜192MB を上下。`memory.peak` は 6 時間で 213 → 214MB）。`claude` の RSS も 163〜173MB で横ばい
+- RSS の和（約 480MB）と cgroup の値（約 190MB）の差: RSS は実行ファイル・共有ライブラリなど**ファイルから読んだページ**を含み、それは最初に読んだ cgroup（npm ci をした側など）に付けられる。そのため cgroup の値は「この unit が新しく食う分」に近く、RSS の和は「機械全体での上限の目安」に近い【推】。見積もりは 200〜500MB の幅で持つ
+- CPU: 黙っている間は 1 時間に約 6.3 秒（idle-1 → idle-6 の 5 時間で 31.3 秒。1 コアの約 0.17%）。最初の 1 時間だけ 7.9 秒とやや多い
+- 試走（待ち 120 秒）: `memory.current` 204 → 210 → 190MB、`claude` 146〜163MB、MCP 3 つ 232MB。CPU は待ちの 2 分で 0.57 秒
+
+## (b) 6 時間黙った後の発言 — **通った**
+
+- 本番: 6 時間（21600 秒）黙った後の t2 は **1.7 秒**で返事。`result: success`・`is_error=false`・エラーなし。待ちの間、子は生きたまま（`child-exit` なし）で、`query` も投げなかった。待ちの間に SDK から来たメッセージは 1 つもない（自動の要約も起きていない）
+- 試走: 120 秒の後で 1.9 秒、エラーなし
+- 別に見えた事: streaming input でも、**発言ごとに `system/init` が来る**（session id は同じ）
+
+## (c) 子を SIGKILL → 例外 → resume — **再開でき、前の会話を覚えていた**
+
+- 本番: 子の PID に SIGKILL → 0.02 秒後に子の exit（`signal=SIGKILL`）、同じ時刻に `query` の反復が **`Claude Code process terminated by signal SIGKILL`** を投げた（kill からの差は 0 秒）。ターンの外（待機中）で落ちても、反復が投げる形で分かる
+- 同じ session id で `resume` した新しい `query` は、init の session id が同じ（`d8c96a32…`）。t3 は 1.7 秒で `success`、返事は「合言葉は「みかん」、合図は「ゆうやけ」です。」。**合言葉を覚えていた**
+- 試走: 同じ（例外の文も同じ、0 秒で投げた。session `4dee444e…` が同じ id で再開し、「みかん」を覚えていた）
+- kill の後、cgroup の `memory.current` は 189 → 210MB で、MCP 3 つは新しい子の下に上がり直した。前の子の MCP が残って倍にはなっていない【推: cgroup の増え方から】
+
+## (d) 上げたままの間の CLAUDE.md の変更 — **上げたままでは効かない。resume の後は効く**
+
+- 本番: CLAUDE.md を「あおぞら」→「ゆうやけ」に書き換えた直後の t2 の返事は「**あおぞら**」（古いまま）。kill → resume の後の t3 では「**ゆうやけ**」（新しい方）
+- 試走: 同じ（t2「あおぞら」、t3「ゆうやけ」）
+- 型定義との対応: `InstructionsLoaded` フックの `load_reason` は `'session_start' | 'nested_traversal' | 'path_glob_match' | 'include' | 'compact'` で、CLAUDE.md を読むのは「会話の始まり（resume を含む）」と「要約の後」。上げたままの途中では読み直さない、という結果と合う。公式の文書（agent-sdk の agent-loop）も CLAUDE.md は「Session start」に読む、と書く
+- 設定（`settings.json`）の変更を読み直すかは試していない（`~/.claude/settings.json` を変えないため）。型には `ConfigChange` フックと `Query.applyFlagSettings`・`updateSettings`・`reinitialize` が在る
+
+## (e) 自動の要約（compaction）がいつ起きるか — **文書と型から（実行していない）**
+
+- 起きる時: 文脈が「auto-compact window」に近づいた時。既定は `auto` で、1M の文脈を持つ今のモデル（Opus 4.7 以降・Sonnet 5 以降・Fable など。今回の `claude-opus-5-5` を含む）は**約 400K トークンの窓で、約 367K で要約**（公式の model-config）。`autoCompactWindow`（設定）・`CLAUDE_CODE_AUTO_COMPACT_WINDOW`（環境変数）で変えられ、`autoCompactEnabled: false` か `DISABLE_AUTO_COMPACT` で止まる
+- 黙っている間の要約（idle compaction）: 既定で on だが、条件は「対話の端末・VS Code・デスクトップのセッション」「1 時間の prompt cache」「文脈が 200K 以上」「約 1 時間黙った」の全部（公式の settings-reference）。SDK の型のコメントは「黙っている間、または prompt cache が切れた会話を resume した最初の発言の前」に要約する、と書く。今回の 6 時間の待ちでは何も起きなかった（文脈が小さく、条件に当たらない）。`idleCompaction: false` で止まる
+- 出方: ストリームに `system/compact_boundary`（`trigger: 'manual' | 'auto'`・`pre_tokens`・`post_tokens`）が来る。前後に `PreCompact` / `PostCompact` フック。要約の後は CLAUDE.md を読み直す（`load_reason: 'compact'`）。記録した system prompt（`systemPromptSnapshot`、既定 on）も要約まで変わらない
+- 手で起こすなら `/compact` を発言として送る
+- 未確認: 右腕の文脈が 1 日で何トークンになるか（要約に届くか）。M4 で数える
+
+## 6. サインインのやり直し（表 6） — **未確認**
+
+- オーナーが次に再サインインする機会に、上げたままのプロセスが新しいサインインを読み直すかを確かめる（今回はサインインに触れていない）
+
+## 右腕の形への意味
+
+- 常駐は成り立つ【確】: 6 時間黙っても子は落ちず、次の発言は 1.7 秒で通る。CPU は 1 時間に約 6 秒で、待機の負担は無視できる
+- メモリは 1 つで cgroup 約 200MB、プロセスの RSS の和で約 500MB。そのうち約 210〜230MB はユーザー設定の MCP サーバー 3 つなので、右腕で要る MCP だけに絞れば（SDK の `mcpServers`・`strictMcpConfig` など）半分近くまで減らせる【推】。unit の `MemoryMax` は 1G で足りる
+- CLAUDE.md の変更は上げたままでは効かない【確】。指示を変えたら、§3.3 の「会話の入れ替え」か resume でのプロセスの上げ直しが要る（道具とプロンプトの変更は区切りでだけ入れる、という §8.3 の方針と合う）
+- 子が落ちると `query` は即座に投げるので、それを合図に同じ session id で `resume` すれば会話は続く【確】。§3.3 の「落ちたら同じ会話の ID で再開」はそのまま作れる
