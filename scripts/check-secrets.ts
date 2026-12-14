@@ -7,6 +7,11 @@ import { join } from "node:path";
 // 当たっても良い値（当たった文字列そのもの）。増やすときは理由を横に書く。
 const ALLOW: string[] = [];
 
+// 検査しないファイル（root からの相対パス）。
+const SKIP_FILES: string[] = [
+  "package-lock.json", // npm が作る。integrity の base64 に長い数字の並びが出て誤って当たる
+];
+
 const PATTERNS: RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{20,}/, // OpenAI / Anthropic などの API キー
   /\bgh[pos]_[A-Za-z0-9]{20,}/, // GitHub のトークン
@@ -59,7 +64,7 @@ function main(): void {
   const root = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
   const files = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" })
     .split("\0")
-    .filter((f) => f !== "");
+    .filter((f) => f !== "" && !SKIP_FILES.includes(f));
   const hits = scanFiles(root, files);
   for (const hit of hits) console.log(`${hit.file}:${hit.line}`);
   if (hits.length > 0) {
