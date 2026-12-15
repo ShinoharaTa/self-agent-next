@@ -16,6 +16,10 @@ type TurnState = {
   answers: Map<string, Answer>;
   cancelled: boolean;
   wake: (() => void) | null;   // 待っている所を起こす（答えが来た・取り消された）
+  waiting: boolean;            // 反復が待ちの中に居る（読み手が次の Event を待っている）
+  ended: boolean;              // 終わりの Event（result / error）を出した
+  settled: Promise<void>;      // 反復が最後の Event を出し終えた・終わった
+  settle: () => void;
 };
 
 const STOPPED = Symbol("stopped");
@@ -45,32 +49,40 @@ export class FakeRuntime implements Runtime {
     const turns = this.#script.turns;
     const steps = turns[Math.min(this.specs.length, turns.length - 1)] ?? [];
     this.specs.push(spec);
-    const state: TurnState = { answers: new Map(), cancelled: false, wake: null };
+    const { promise: settled, resolve: settle } = Promise.withResolvers<void>();
+    const state: TurnState = { answers: new Map(), cancelled: false, wake: null, waiting: false, ended: false, settled, settle };
     this.#turns.set(spec.turnId, state);
     return this.#play(spec.turnId, steps, state);
   }
 
   answer(turnId: string, answer: Answer): void {
     const state = this.#turns.get(turnId);
-    if (!state) return;
+    if (!state || state.answers.has(answer.requestId)) return;   // 先勝ち
     state.answers.set(answer.requestId, answer);
     state.wake?.();
   }
 
+  // 反復が待ちの中に居れば、最後の Event を出し終えるまで待って解決する。
+  // 始まっていない・読み手が居ない（yield で止まっている）・終わった反復では、すぐ解決する（次に読まれた時に止まる）。
   async cancel(turnId: string): Promise<void> {
     const state = this.#turns.get(turnId);
-    if (!state) return;
+    if (!state || state.cancelled) return state?.waiting ? state.settled : undefined;
     state.cancelled = true;
+    if (!state.waiting) return;
     state.wake?.();
+    return state.settled;
   }
 
   async *#play(turnId: string, steps: FakeStep[], state: TurnState): AsyncGenerator<Event> {
     try {
-      if ((yield* this.#steps(steps, state)) === STOPPED) {
+      if ((yield* this.#steps(steps, state)) === STOPPED && !state.ended) {
+        state.ended = true;
+        setImmediate(state.settle);   // この yield で読み手に渡った後に、cancel を解決する
         yield { type: "error", kind: "stopped", message: "cancelled", raw: null };
       }
     } finally {
       this.#turns.delete(turnId);
+      state.settle();
     }
   }
 
@@ -79,6 +91,7 @@ export class FakeRuntime implements Runtime {
     for (const step of steps) {
       if (state.cancelled) return STOPPED;
       if ("emit" in step) {
+        if (step.emit.type === "result" || step.emit.type === "error") state.ended = true;
         yield step.emit;
       } else if ("waitAnswer" in step) {
         const id = step.waitAnswer;
@@ -102,9 +115,11 @@ export class FakeRuntime implements Runtime {
 
   // ready() が true になるか、取り消されるまで待つ。
   async #wait(state: TurnState, ready: () => boolean): Promise<void> {
+    state.waiting = true;
     while (!ready() && !state.cancelled) {
       await new Promise<void>((resolve) => { state.wake = resolve; });
       state.wake = null;
     }
+    state.waiting = false;
   }
 }
