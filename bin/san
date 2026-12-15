@@ -1,0 +1,5 @@
+#!/usr/bin/env node
+// `san` の実体（docs/design/m1-core.md §8）。~/.local/bin/san から symlink で呼ぶ。中身は src/cli/san.ts。
+import { main } from "../src/cli/san.ts";
+
+await main();
