@@ -3,6 +3,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { refuseUnderClaudeDir } from "./paths.ts";
+import { ROUTE_NAMES } from "./runtime/claude/settings-guard.ts";
 
 export type Config = {
   server_name: string;
@@ -13,7 +14,7 @@ export type Config = {
   approval_timeout_min: number;
   accounts: Record<string, string>; // 基盤 → 設定に書いた名前
   webhook_url: string; // 空なら送らない。ログに出さない
-  claude: { disable_hooks: boolean; model: string | null; effort: string | null };
+  claude: { disable_hooks: boolean; model: string | null; effort: string | null; env_allow: string[] }; // env_allow: user の設定の env で子に渡す名前
   scope: { memory_max: string; tasks_max: number };
 };
 
@@ -25,7 +26,7 @@ const DEFAULTS: Omit<Config, "server_name"> = {
   approval_timeout_min: 15,
   accounts: { claude: "main" },
   webhook_url: "",
-  claude: { disable_hooks: true, model: null, effort: null },
+  claude: { disable_hooks: true, model: null, effort: null, env_allow: [] },
   scope: { memory_max: "2G", tasks_max: 256 },
 };
 
@@ -110,6 +111,9 @@ export function parseConfig(raw: unknown): Config {
   refuseUnknown(claudeRaw, Object.keys(DEFAULTS.claude), "claude.");
   const disable_hooks = "disable_hooks" in claudeRaw ? claudeRaw.disable_hooks : DEFAULTS.claude.disable_hooks;
   if (typeof disable_hooks !== "boolean") fail("claude.disable_hooks", "真偽値でない");
+  const env_allow = "env_allow" in claudeRaw ? claudeRaw.env_allow : DEFAULTS.claude.env_allow;
+  if (!Array.isArray(env_allow) || env_allow.some((n) => typeof n !== "string" || n === "")) fail("claude.env_allow", "空でない文字列の並びでない");
+  for (const n of env_allow as string[]) if (ROUTE_NAMES.includes(n)) fail("claude.env_allow", `${n} は認証と行き先の名前なので入れられない`);
 
   const scopeRaw = sub(raw, "scope");
   refuseUnknown(scopeRaw, Object.keys(DEFAULTS.scope), "scope.");
@@ -129,6 +133,7 @@ export function parseConfig(raw: unknown): Config {
       disable_hooks,
       model: strOrNull(claudeRaw, "model", "claude.", DEFAULTS.claude.model),
       effort: strOrNull(claudeRaw, "effort", "claude.", DEFAULTS.claude.effort),
+      env_allow: [...(env_allow as string[])],
     },
     scope: {
       memory_max,

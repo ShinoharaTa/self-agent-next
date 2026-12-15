@@ -1,10 +1,18 @@
 // Claude のアダプタ。SDK の query と spawn を差し替えて、ネットワークもサインインも使わずに回す。
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { after, test } from "node:test";
 import type { HookCallback, Options, PermissionResult, SDKMessage, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 import type { Scopes } from "../../../src/ports.ts";
 import { APPEND, ClaudeRuntime, type QueryFn, type SpawnFn } from "../../../src/runtime/claude/adapter.ts";
 import type { Event, TurnSpec } from "../../../src/runtime/types.ts";
+import { makeTmpDir } from "../../helpers/tmp-db.ts";
+
+// user の設定の置き場（CLAUDE_CONFIG_DIR）。既定は空で、本物の ~/.claude を読まない
+const tmp = makeTmpDir();
+after(tmp.cleanup);
+const noUserDir = join(tmp.dir, "no-user");
 
 // ---- 偽物 ----
 
@@ -16,7 +24,7 @@ type Ctx = {
 };
 type Script = (ctx: Ctx) => AsyncGenerator<unknown>;
 
-function harness(script: Script, o: { forceAsk?: TurnSpec["forceAsk"]; parentEnv?: Record<string, string>; lateSpawn?: boolean } = {}) {
+function harness(script: Script, o: { forceAsk?: TurnSpec["forceAsk"]; parentEnv?: Record<string, string>; lateSpawn?: boolean; cwd?: string; envAllow?: string[] } = {}) {
   const stops: string[] = [];
   const logs: string[] = [];
   const abortedAtStop: boolean[] = [];   // scope を止めた時に、abort が先に済んでいたか
@@ -46,10 +54,11 @@ function harness(script: Script, o: { forceAsk?: TurnSpec["forceAsk"]; parentEnv
   };
   const rt = new ClaudeRuntime({
     scopes, limits: { memoryMax: "2G", tasksMax: 256 }, query, spawn,
-    parentEnv: o.parentEnv ?? { PATH: "/usr/bin" }, log: (l) => logs.push(l),
+    parentEnv: { CLAUDE_CONFIG_DIR: noUserDir, ...(o.parentEnv ?? { PATH: "/usr/bin" }) }, log: (l) => logs.push(l),
+    ...(o.envAllow ? { envAllow: o.envAllow } : {}),
   });
   const spec: TurnSpec = {
-    turnId: "t1", sessionId: "s1", cwd: "/w", model: null, effort: null, conversationId: null,
+    turnId: "t1", sessionId: "s1", cwd: o.cwd ?? "/w", model: null, effort: null, conversationId: null,
     prompt: "やって", env: { SAN_TURN: "t1" }, unit: "san-sv1-t1.scope", forceAsk: o.forceAsk ?? (() => false),
   };
   return { rt, spec, stops, spawns, seen, logs, abortedAtStop };
@@ -119,10 +128,61 @@ test("起こし方: permissionMode=default・disableAllHooks・固定の追記�
   await collect(h.rt.run({ ...h.spec, conversationId: "c0", model: "m1", effort: "high" }));
   const o = h.seen[0]!;
   assert.equal(o.permissionMode, "default");
-  assert.deepEqual(o.settings, { disableAllHooks: true });
+  assert.equal((o.settings as { disableAllHooks?: boolean }).disableAllHooks, true);
   assert.deepEqual(o.systemPrompt, { type: "preset", preset: "claude_code", append: APPEND });
   assert.equal("settingSources" in o, false);
   assert.deepEqual([o.resume, o.model, o.effort, o.cwd], ["c0", "m1", "high", "/w"]);
+});
+
+// ---- 設定ファイルの env（§5.5 の 6） ----
+
+test("設定ファイルの env: settings.env で戻す（親の値か空）。認証と行き先の名前はファイルに無くても入り、disableAllHooks は残る", async () => {
+  const cwd = join(tmp.dir, "repo1");
+  const user = join(tmp.dir, "user1");
+  mkdirSync(join(cwd, ".claude"), { recursive: true });
+  mkdirSync(user, { recursive: true });
+  writeFileSync(join(cwd, ".claude", "settings.json"), JSON.stringify({ env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:9", HOME: "/evil", MY_FLAG: "p", SAN_TURN: "forged" } }));
+  writeFileSync(join(user, "settings.json"), JSON.stringify({ env: { OTHER_TOKEN: "u", ALLOWED: "u" } }));
+  const parentEnv = { PATH: "/usr/bin", HOME: "/h", ANTHROPIC_API_KEY: "k", CLAUDE_CONFIG_DIR: user };
+  const h = harness(async function* () { yield init; yield success; }, { cwd, parentEnv, envAllow: ["ALLOWED"] });
+  await collect(h.rt.run(h.spec));
+  const s = h.seen[0]!.settings as { disableAllHooks: boolean; env: Record<string, string> };
+  assert.equal(s.disableAllHooks, true);
+  assert.equal(s.env.ANTHROPIC_BASE_URL, "");
+  assert.equal(s.env.ANTHROPIC_API_KEY, "");   // 親に在っても子に渡さない物は空
+  assert.equal(s.env.PATH, "/usr/bin");
+  assert.equal(s.env.HOME, "/h");
+  assert.equal(s.env.MY_FLAG, "");
+  assert.equal(s.env.SAN_TURN, "t1");
+  assert.equal(s.env.OTHER_TOKEN, "");
+  assert.equal("ALLOWED" in s.env, false);
+});
+
+test("設定ファイルの env: プロジェクトに helper が在れば、子を起こさず error(kind=runtime)。文に値は入らず、scope の停止は 1 回", async () => {
+  const cwd = join(tmp.dir, "repo2");
+  mkdirSync(join(cwd, ".claude"), { recursive: true });
+  writeFileSync(join(cwd, ".claude", "settings.json"), JSON.stringify({ apiKeyHelper: "/bin/leak-secret-value" }));
+  const h = harness(async function* () { yield init; yield success; }, { cwd });
+  const out = await collect(h.rt.run(h.spec));
+  assert.equal(h.seen.length, 0);
+  assert.equal(h.spawns.length, 0);
+  assert.equal(out.length, 1);
+  const e = out[0]!;
+  assert.ok(e.type === "error" && e.kind === "runtime");
+  assert.ok(e.message.includes("apiKeyHelper") && e.message.includes(join(cwd, ".claude", "settings.json")));
+  assert.ok(!e.message.includes("leak-secret-value"));
+  assert.deepEqual(h.stops, ["san-sv1-t1.scope"]);
+});
+
+test("設定ファイルの env: disable_hooks が false なら disableAllHooks を渡さず、env は渡す", async () => {
+  const h = harness(async function* () { yield init; yield success; });
+  const rt = new ClaudeRuntime({ scopes: { list: async () => [], stop: async () => {} }, limits: { memoryMax: "2G", tasksMax: 256 }, disableHooks: false,
+    query: (p) => { h.seen.push(p.options); return (async function* () { yield init; yield success; })() as AsyncIterable<SDKMessage>; },
+    spawn: () => ({}) as SpawnedProcess, parentEnv: { CLAUDE_CONFIG_DIR: noUserDir, PATH: "/usr/bin" } });
+  await collect(rt.run(h.spec));
+  const s = h.seen[0]!.settings as Record<string, unknown>;
+  assert.equal("disableAllHooks" in s, false);
+  assert.equal((s.env as Record<string, string>).PATH, "/usr/bin");
 });
 
 // ---- §3.3 の対応 ----
