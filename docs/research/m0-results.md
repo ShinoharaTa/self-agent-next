@@ -241,3 +241,41 @@
 - メモリは 1 つで cgroup 約 200MB、プロセスの RSS の和で約 500MB。そのうち約 210〜230MB はユーザー設定の MCP サーバー 3 つなので、右腕で要る MCP だけに絞れば（SDK の `mcpServers`・`strictMcpConfig` など）半分近くまで減らせる【推】。unit の `MemoryMax` は 1G で足りる
 - CLAUDE.md の変更は上げたままでは効かない【確】。指示を変えたら、§3.3 の「会話の入れ替え」か resume でのプロセスの上げ直しが要る（道具とプロンプトの変更は区切りでだけ入れる、という §8.3 の方針と合う）
 - 子が落ちると `query` は即座に投げるので、それを合図に同じ session id で `resume` すれば会話は続く【確】。§3.3 の「落ちたら同じ会話の ID で再開」はそのまま作れる
+
+---
+
+# #18 の最初の確認: hooks を切った下で、必ず訊く型を allow の設定に勝たせられるか（issue #18。m1-core §5.5 の 3）
+
+- 測った日: 2026-12-15。版・認証・環境変数の落とし方は #11 と同じ（SDK 0.3.346、`apiKeySource=none`）。モデルは既定
+- 試しのスクリプト: `scripts/probe/claude-forceask.ts`（捨て。本体からは使わない）。一時 unit は `san-probe-18a`・`san-probe-18b`（`systemd-run --user --wait --pipe --collect -p RuntimeMaxSec=300`）。終わった後に `san-probe-*` の unit が 0 件なのを確かめた
+- 作業フォルダ: `mktemp -d` で `/tmp` の下に作った空のフォルダ（git のリポジトリではない）
+- 起こし方: `permissionMode:"default"`・`settings:{disableAllHooks:true}`・`settingsDelivery:"initialize"`・SDK の `hooks.PreToolUse` に呼び戻し 1 つ・`canUseTool`。`settingSources` は渡さない（= user の設定も読む）
+- allow の側: user の設定（`~/.claude/settings.json`。読んだだけ）の `permissions.allow` に在る `Bash(gh pr merge:*)` を使った。実害を避けて、呼ばせたのは help を出すだけの `gh pr merge --help` と `gh pr merge -h`（git のリポジトリでない所で）
+- session id は頭の 8 文字だけ書く
+
+## 使ったターン
+
+| 試し | 中身 | `num_turns` |
+|---|---|---|
+| fa1 | (1)〜(3)。Bash を 2 回呼ばせる | 3 |
+| q1 | (4)。AskUserQuestion を 1 問出させる | 2 |
+| 計 | 発言 2 つ | **5** |
+
+## 結果 — **a（PreToolUse の呼び戻しが走り、その ask が allow の設定に勝って `canUseTool` が呼ばれる）**
+
+| 項目 | 結果 |
+|---|---|
+| (1) `disableAllHooks:true` で user の設定の hooks が走らないか | **走らない**。`system/hook_started`・`hook_response` が 1 つも流れず（#11 の t1 では流れた）、記録の .jsonl にも `SessionStart` の hook の行が無い（#11 では在った） |
+| (2) その下で `canUseTool` が呼ばれるか | **呼ばれる**（fa1 の 1 回目・q1） |
+| (3) allow に在る命令を `forceAsk` で ask に倒すと `canUseTool` が呼ばれるか | **呼ばれる**。SDK の `hooks.PreToolUse` の呼び戻しは `disableAllHooks` の下でも走り（2 回とも）、`permissionDecision:"ask"` を返した `gh pr merge --help` は `canUseTool` に来た。何も返さなかった `gh pr merge -h` は `canUseTool` に来ずにそのまま走った（allow の設定で通る道が在る事と、ask がそれに勝つ事の両方が見えた） |
+| (4) AskUserQuestion の答えの返し方 | `canUseTool` に `AskUserQuestion` として来る。`{behavior:"allow", updatedInput:{...input, answers:{<問いの文>:<label>}}}` を返すと、tool_result が `"好きな色は？"="青"` になり、モデルは「青」と返した（2 つ目の選択肢を返したので、既定の取り違えではない） |
+
+- 設計への意味: §5.5 の 4 の **a** の形で作る（`forceAsk` が true の呼び出しは PreToolUse の呼び戻しで ask に倒し、`canUseTool` で permission_request にする）。AskUserQuestion の答えは `updatedInput.answers` で通る【確】
+- SDK の呼び戻しの hooks は、設定ファイルの hooks ではないので `disableAllHooks` で止まらない（型の説明「the hooks defined in settings files and by installed plugins」のとおり）
+
+## 仕上げの確認（アダプタの実物。`scripts/probe/claude-adapter-final.ts`、一時 unit `san-probe-18c`、子の scope は `san-probe-18-f1` / `-f2`）
+
+- 親の環境に偽の `ANTHROPIC_API_KEY` を置いたまま回した（子に渡れば認証で落ちる）。発言 2 つ（f1 は止めたので `num_turns` は 1 と数える。f2 は 2）
+- f1（Bash を `forceAsk` で必ず訊かせ、permission_request が来た所で `cancel`）: 止める前は scope が 1 つ在り、`cancel` は 0.8 秒で解決。`query` は `exited with code 143` で投げ、`error(kind=stopped)` になった。後に scope 0・作業フォルダを cwd に持つプロセス 0
+- f2（f1 の会話を `resume`。AskUserQuestion に 2 つ目の選択肢で答える）: `started` の会話の ID は f1 と同じ。返事は「`sleep 60 && echo done` / いいえ」で、止めた会話を読めており、答えも通った。`result` に usage が残った。後に scope 0・プロセス 0
+- 記録の .jsonl に `SessionStart` の行は 0（hooks は走っていない）

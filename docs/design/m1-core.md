@@ -264,6 +264,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 - **塞がっている** = その基盤・account のどれかの窓が `status='rejected'` かつ `resets_at` が在り、今 < `resets_at`。`blockedUntil` はその中の最も遅い時刻。その間、その基盤の queued は始めない。別の基盤へ付け替えない
 - **`error(kind=quota)` の解ける時刻**: (1) Event の `resetsAt`（そのターンの rejected の値）→ (2) 無ければ、台帳の同じ基盤・account の rejected の行のうち、10 分以内に見た物の最も遅い `resets_at` → (3) それも無いとき、`caps.quotaResetTime` が true の基盤（Claude）は **failed**（知らない形を枠待ちに入れない。#483 の決定「時刻が取れないときは自動にしない」）、false の基盤（M5）は既定の待ち 30 分（arch §2.3。M1 では偽の基盤のテストだけ）
 - **自動**にする条件: 今 − 10 分 ≤ 解ける時刻 ≤ 今 + 24 時間、かつ `attempt < 3`。合えば `retryDueAt = max(解ける時刻 + 60 秒, 今 + 5 分)` で quota_wait。鳴らさない・notices も作らない。合わなければ failed（`error_kind='quota'`）で、あなたの番に出る
+- 24 時間の判定に使う時刻は `max(解ける時刻, その基盤・account の blockedUntil)`（別の窓が先まで rejected なら、近い窓が解けても進めないので failed）
 - 放つのは **古い順に 1 件**（`created_at`）。前のやり直しのターンが **終わってから 10 分** は次を放たない。放つのは quota/retry のタイマーで、ターンを作るのは core（`TurnControl.retry`）。同じ会話を resume し、決まった文（「利用枠が解けました。止まった所から続けてください」）を origin=retry で送る（同じ発言の送り直しはしない）
 - 取り消し: ［やり直さない］・待ちの間のオーナーの発言・［止める］。予約は台帳（`turns.retry_due_at`）に在り、再起動をまたぐ（起動時に quota/retry が読み直す）。全体を止める設定は足さない
 
@@ -286,7 +287,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | unit | `self-agent-next.service`。**`Restart=always`**（SIGTERM での終了でも上がり直す。V1）・`RestartSec=5`・`MemoryMax=1G`・`CPUQuota=200%`・`StartLimitIntervalSec=300`・`StartLimitBurst=5`（移行の失敗などで回り続けない）。`ExecStart=<node の絶対パス> <リポジトリ>/src/main.ts`・`WorkingDirectory=<リポジトリ>`。node のパスは導入の手順が `command -v node` で埋めて unit を書き出す（unit の中で nvm.sh を読まない） |
 | scope | `san-<server_id>-<turn_id>.scope`（`MemoryMax`・`TasksMax` は設定）。ターンの終わりにも必ず止める |
 | コマンド | `san`（`bin/san` を `~/.local/bin/san` に symlink） |
-| 子の環境（R4） | 名前が `ANTHROPIC_` `CLAUDE_CODE_` `CODEX_` `OPENAI_` で始まる物と `CLAUDECODE` `GEMINI_API_KEY` `GOOGLE_API_KEY` を落とし、`SAN_TURN` を足す【確: m0 と同じ落とし方で `apiKeySource=none`】 |
+| 子の環境（R4） | 名前が `ANTHROPIC_` `CLAUDE_CODE_` `CODEX_` `OPENAI_` で始まる物と `CLAUDECODE` `GEMINI_API_KEY` `GOOGLE_API_KEY` を落とし、`SAN_TURN` を足す【確: m0 と同じ落とし方で `apiKeySource=none`】。#18 のレビューで `AWS_BEARER_TOKEN_BEDROCK` も落とし、`TurnSpec.env` で足せるのは `SAN_` で始まる名前だけにした |
 | 設定の項目（#16 が全部を一度に作る。後の issue は足さない） | `server_name`（文字列・必須）／`port`（8810）／`owner_login`（文字列。空なら TCP は全部 403）／`public_origin`（`https://…:9445`）／`timezone`（null = 機械の時刻帯）／`approval_timeout_min`（15）／`accounts`（`{"claude":"main"}`）／`webhook_url`（Discord の Webhook の形 `{content}` で POST。空なら送らない。ログに出さない）／`claude`（`{"disable_hooks":true,"model":null,"effort":null}`）／`scope`（`{"memory_max":"2G","tasks_max":256}`）。知らない鍵は起動時にエラー |
 | CLI の副コマンド（全部 `--json` 可。終了コード: 0 成功・1 失敗・2 使い方・3 印の在る所からの拒否） | `status`／`inbox`／`ack <notice>`／`project list\|add <name> <path>\|set <name> --policy <json>`／`session list\|new <project> [-m 文]\|show <id>`／`send <session> <文>`／`read <session> [--follow]`／`stop <session>`／`continue <session>`／`retry cancel <session>`／`approve <id> [--danger]`／`deny <id> [-m 理由]`／`answer <id> <答え…>`／`device pair\|list\|revoke <id>`／`cache-check`（Server の起動は unit の `ExecStart` で、CLI の副コマンドにしない） |
 
