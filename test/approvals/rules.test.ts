@@ -6,7 +6,7 @@ import type { Policy } from "../../src/ports.ts";
 import { judge, mustAsk, parseBash, type RuleEnv, type Verdict } from "../../src/approvals/rules.ts";
 import { makeTmpDir } from "../helpers/tmp-db.ts";
 import { bashItemProblem, effectivePolicy, toolItemProblem } from "../../src/approvals/policy.ts";
-import { BASH_CASES, BASH_CASES_2, ITEM_422, ITEM_OK, POLICY_CASES, TOOL_CASES, TOOL_CASES_2, TOOL_ITEM_422, TOOL_ITEM_OK } from "./cases.ts";
+import { BASH_CASES, BASH_CASES_2, ITEM_422, ITEM_OK, POLICY_CASES, POLICY_CASES_2, POLICY_ITEMS_2, TOOL_CASES, TOOL_CASES_2, TOOL_ITEM_422, TOOL_ITEM_OK } from "./cases.ts";
 
 const tmp = makeTmpDir();
 after(() => tmp.cleanup());
@@ -70,6 +70,16 @@ test(`許可の組の項目（p8）と、全部を入れた policy での判定�
   for (const it of TOOL_ITEM_422) if (toolItemProblem(it, env) === null) bad.push(`422 のはず: ${it}`);
   const eff = effectivePolicy({ bash_allow: [...ITEM_OK, "git rebase", "git config", "git"], tools_allow: ["WebFetch", "Skill", "mcp__x__run_command", "Monitor"] }, env);
   for (const [cmd, want] of POLICY_CASES) {
+    const got = b(place(cmd), eff);
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test(`p9: 許可の組の後ろの語（${POLICY_CASES_2.length} 件）`, () => {
+  const eff = effectivePolicy({ bash_allow: POLICY_ITEMS_2 }, env);
+  const bad: string[] = [];
+  for (const [cmd, want] of POLICY_CASES_2) {
     const got = b(place(cmd), eff);
     if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
   }

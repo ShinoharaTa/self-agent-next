@@ -413,12 +413,14 @@ const SAFE_ITEMS: Record<string, string[][]> = {
     ["run", "view"], ["run", "list"], ["repo", "view"], ["release", "view"], ["release", "list"], ["workflow", "view"], ["workflow", "list"]],
 };
 // 1 語だけでは許せない物（何でも走らせる処理系。node --test のように入口を決めれば許せる）
-const BARE_RUNNERS = ["node", "python", "python3", "perl", "ruby", "awk", "bash", "sh", "deno", "bun", "php", "lua"];
+const BARE_RUNNERS = ["node", "python", "python3", "perl", "ruby", "awk", "bash", "sh", "deno", "bun", "php", "lua",
+  "cargo", "go", "npm", "pnpm", "yarn", "pip", "uv", "gem", "brew", "apt", "kill", "pkill", "killall", "systemctl"];
 // 項目にできない物（外へつなぐ・中で走らせる・画面を開く）。後ろに何を書いても許さない
 const NEVER_ITEMS = [["ssh"], ["scp"], ["rsync"], ["curl"], ["wget"], ["nc"], ["docker", "exec"], ["docker", "run"], ["kubectl", "exec"],
-  ["vim"], ["vi"], ["nano"], ["emacs"]];
+  ["vim"], ["vi"], ["nano"], ["emacs"], ["man"], ["sqlite3"], ["psql"], ["mysql"], ["redis-cli"]];
 // 項目の語の並び（policyWords の後）が、命令の頭として使えない形か（包み・シェル・git と gh の書く副コマンド）。
-export function itemShapeProblem(words: string[]): string | null {
+export function itemShapeProblem(item: string[]): string | null {
+  const words = [basename(item[0]!), ...item.slice(1)];   // パスで書いた命令（/usr/bin/sudo）も名前で見る
   if (WRAPPER_NAMES.includes(words[0]!)) return `包みとシェル（${words[0]}）で始まる項目は使えない`;
   if (words.length === 1 && BARE_RUNNERS.includes(words[0]!)) return `${words[0]} だけの項目は使えない（node --test のように入口を書く）`;
   const never = NEVER_ITEMS.find((p) => p.every((x, k) => words[k] === x));
@@ -784,11 +786,26 @@ const SPECS: Record<string, ArgSpec> = {
     "--ignore-blank-lines", "--recursive", "--new-file", "--text", "--side-by-side", "--report-identical-files", "--color", "--color=auto", "--color=never", "--color=always"],
     pos: ["read", "read"] },
   sed: { short: "nErsz", shortVal: "e", script: ["-e"], pos: ["text"], rest: "read" },
-  echo: { any: true }, printf: { any: true }, true: { any: true }, false: { any: true }, test: { any: true }, "[": { any: true },
+  echo: { any: true }, printf: { any: true }, true: { any: true }, false: { any: true },
   basename: { any: true }, dirname: { any: true }, sleep: { any: true },
 };
 SPECS.egrep = SPECS.grep!;
 SPECS.fgrep = SPECS.grep!;
+
+// test・[ の通す語（演算子）。これ以外の - で始まる語（-v・-R など）は訊く
+const TEST_OPS = ["-e", "-f", "-d", "-s", "-r", "-w", "-x", "-n", "-z", "-L", "=", "==", "!=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "!", "-a", "-o"];
+function testPasses(name: string, ws: Word[]): boolean {
+  let words = ws;
+  if (name === "[") {
+    if (words.at(-1)?.text !== "]") return false;
+    words = words.slice(0, -1);
+  }
+  return words.every((w) => {
+    const t = w.text;
+    if (!w.lit || t.includes("$(") || t.includes("`") || (t.includes("[") && t.includes("$"))) return false;   // -v 'a[$(…)]' の添字は走る
+    return TEST_OPS.includes(t) || !t.startsWith("-") || t === "-";
+  });
+}
 
 // git の読むだけの副コマンド（大域オプションの後の語の並びで引く）
 const GIT_DIFF_SHORT = "pRwbsuMc";
@@ -826,9 +843,9 @@ const GH_READ: Record<string, string[]> = {
   release: ["view", "list"], workflow: ["view", "list"],
 };
 const GH_SPEC: ArgSpec = {
-  shortVal: "RLqtA",
-  exact: ["--comments", "--log", "--log-failed", "--exit-status", "--name-only", "--patch", "--required", "--json=", "--jq=", "--limit=", "--state=", "--repo="],
-  longVal: ["--json", "--jq", "--template", "--limit", "--state", "--author", "--label", "--assignee", "--search", "--base", "--head", "--repo", "--job",
+  shortVal: "RLA",
+  exact: ["--comments", "--log", "--log-failed", "--exit-status", "--name-only", "--patch", "--required", "--json=", "--limit=", "--state=", "--repo="],
+  longVal: ["--json", "--limit", "--state", "--author", "--label", "--assignee", "--search", "--base", "--head", "--repo", "--job",
     "--attempt", "--workflow", "--branch", "--user", "--status", "--event"],
   rest: "text",
 };
@@ -1049,6 +1066,12 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     if (g.some((t) => /^-c/.test(t) || t === "--config-env" || t.startsWith("--config-env=") || t.startsWith("--exec-path="))) hit(acc, "exec");
     if (g.some((t) => GIT_MOVE.includes(t.split("=")[0]!))) notPass = true;   // 場所を差し替えた git は通さない
     if (g.some((t) => t === "-p" || longIs(t, "paginate"))) notPass = true;   // ページャを走らせる
+    if (g.some((t) => t === "-h" || longIs(t, "help")) || sub === "help") notPass = true;   // 手引きはページャ・ブラウザを開く
+    if (after.some((t) => t.includes("%G"))) notPass = true;   // 署名の検査（gpg を走らせる）
+    for (const t of positional(after)) {   // <rev>:<path> の path（git show HEAD:.env）
+      const at = t.indexOf(":");
+      if (at > 0 && at < t.length - 1) checkPath(t.slice(at + 1), t.slice(at + 1), st, false);
+    }
     if (read.rest.length && rest[0] !== sub) opaque("git の副コマンドが読めない");
     if (after.some((t) => longIs(t, "exec") || longIs(t, "upload-pack") || longIs(t, "receive-pack"))) hit(acc, "exec");
     if (sub === "rebase" && after.some((t) => shortHas(t, "x"))) hit(acc, "exec");
@@ -1089,6 +1112,7 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     if (sub === "release" && sub2 === "create") hit(acc, "deploy");
     if (sub === "repo" && sub2 === "delete") hit(acc, "deploy", true);
     if (after.some((t) => longIs(t, "web") || (sub2 === "view" && shortHas(t, "w")))) notPass = true;   // ブラウザを開く（許可の組にも当てない）
+    if (after.some((t) => longIs(t, "jq") || longIs(t, "template") || /^-[qt]/.test(t))) notPass = true;   // jq・テンプレートは環境変数を出しうる
   } else if (name === "npm" || name === "pnpm" || name === "yarn") {
     if (sub === "npm" && sub2 === "publish") hit(acc, "deploy");
     if ((sub === "run" || sub === "run-script") && sub2 !== undefined && /^deploy/.test(sub2)) hit(acc, "deploy");
@@ -1177,10 +1201,10 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
 
   if (wrapped || !redirOk || notPass) return false;
   // 許可の組（読んだ後の語の並びの接頭辞）。足した語が走らせる物を差し替えるなら当てない
-  const norm = [name, ...rest];
+  const norm = [ws[0]!.text, ...rest];   // 命令はパスのまま比べる（./scripts/x.sh は scripts/x.sh・/tmp/x.sh に当てない）
   const globals = read.globals.map((w) => w.text);
   if (!nonLit && st.items.some((item) => item.length > 0 && item.length <= norm.length && item.every((x, k) => x === norm[k])
-    && !policyBlocked([...globals, ...norm.slice(item.length)], st))) {
+    && !policyBlocked([...globals, ...norm.slice(item.length)], st)) && !policyInstall(norm)) {
     acc.usedPolicy = true;
     return true;
   }
@@ -1195,6 +1219,7 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     if (sub === undefined || !GH_READ[sub]?.includes(rest[1] ?? "")) return false;
     return readArgs(GH_SPEC, read.rest.slice(2)) !== null;
   }
+  if (name === "test" || name === "[") return testPasses(name, args);
   const spec = SPECS[name];
   if (!spec) return false;
   if (spec.any) return !(name === "printf" && texts[0]?.startsWith("-v"));   // printf -v は変数に書く
@@ -1209,14 +1234,29 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
 }
 
 // 許可の組に足した語のうち、走らせる物を差し替える語（§5.4）。在れば項目を当てずに訊く。
-const POLICY_BAD = ["--eval", "--require", "--import", "--loader", "--userconfig", "--script-shell"];
+const POLICY_BAD = ["--eval", "--require", "--import", "-loader", "--userconfig", "--shell", "--script-shell", "--pager"];
 function policyBlocked(words: string[], st: State): boolean {
-  return words.some((t, k) => {
-    if (POLICY_BAD.some((b) => t.includes(b))) return true;   // --node-options=--require=… の中も
-    if (/^-[^-]/.test(t) && /[ecr]/.test(t.slice(1))) return true;   // -e・-c・-r（束とくっつき形も）
-    const v = t === "-f" || t === "--prefix" ? words[k + 1] : /^-f./.test(t) ? t.slice(2) : t.startsWith("--prefix=") ? t.slice(9) : undefined;
-    return v !== undefined && st.dirs.some((d) => !under(realLoose(resolve(d, expandTilde(v, st.at.home)), st.at.b), st.at.cwd));   // cwd の外（/tmp も）
+  return words.some((t) => {
+    if (POLICY_BAD.some((b) => t.includes(b))) return true;   // --node-options=--require=… の中も。-loader は --experimental-loader も
+    if (/^-[^-]/.test(t) && /[ecrEP]/.test(t.slice(1))) return true;   // -e・-c・-r・-E・-P（束とくっつき形も）
+    // 語か、--opt=値 の値が cwd の外（/tmp も）を指す（make -C /tmp/x・tsc --outDir ~・pytest --basetemp=/abs）
+    const cands = t.startsWith("--") ? (t.includes("=") ? [t.slice(t.indexOf("=") + 1)] : [])
+      : t.startsWith("-") ? (t.length > 2 ? [t.slice(2)] : [])
+      : [t, ...(t.includes("=") ? [t.slice(t.indexOf("=") + 1)] : [])];
+    return cands.some((v) => v !== "" && st.dirs.some((d) => !under(realLoose(resolve(d, expandTilde(v, st.at.home)), st.at.b), st.at.cwd)));
   });
+}
+
+// 許可の組の項目が当たっても、入れる・配る物は当てない（npm install -g・cargo publish・cargo install・go install・pip install --user）
+function policyInstall(norm: string[]): boolean {
+  const [n, sub] = norm;
+  const rest = norm.slice(2);
+  if ((n === "npm" || n === "pnpm" || n === "yarn") && ["install", "i", "add", "ci"].includes(sub ?? "") && rest.some((t) => t === "-g" || longIs(t, "global") || shortHas(t, "g"))) return true;
+  if (n === "yarn" && sub === "global") return true;
+  if (n === "cargo" && (sub === "publish" || sub === "install")) return true;
+  if (n === "go" && sub === "install") return true;
+  if ((n === "pip" || n === "pip3" || n === "uv") && norm.includes("install") && norm.some((t) => longIs(t, "user") || t.startsWith("/") || t.startsWith("~"))) return true;
+  return false;
 }
 
 function reparse(src: string, st: State, depth: number): void {
@@ -1233,7 +1273,7 @@ export function policyWords(item: string): string[] | null {
     const seg = segs[0]!;
     if (seg.redirs.length || seg.words.length === 0 || seg.words.some((w) => !w.lit || isAssign(w) || isGlob(w.uq))) return null;
     const r = readWords(seg.words);
-    return [r.name, ...r.rest.map((w) => w.text)];
+    return [seg.words[0]!.text, ...r.rest.map((w) => w.text)];
   } catch {
     return null;
   }
