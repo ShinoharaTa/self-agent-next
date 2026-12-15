@@ -49,7 +49,11 @@ test("san --help | true と san read <s> --follow --json | head -1 は 0 で静�
   await until(async () => (await san(app!, ["--json", "session", "show", sid])).json.session.status === "idle", "idle");
 
   const run = piped(`"$NODE" "$SAN" read ${sid} --follow --json | head -1`, app.env, 60_000);
-  await until(() => app!.running.http.hub.size === 1, "SSE", 30_000);   // 全件の並びでは子の起動が遅い
+  // 出し直しが 2 行以上在ると、head が閉じた直後の 2 行目で EPIPE になり、SSE を張る前後で san が終わる事がある。
+  // 「SSE が張られた」か「もう終わった」のどちらかを待つ（張られた瞬間だけを待つと、見逃して時間切れになる）。
+  let exited = false;
+  void run.done.then(() => (exited = true));
+  await until(() => exited || app!.running.http.hub.size === 1, "SSE か終了", 30_000);
   // head が閉じた後に行を足す → 書けずに EPIPE
   await san(app, ["send", sid, "もう一度"]);
   const r = await run.done;
