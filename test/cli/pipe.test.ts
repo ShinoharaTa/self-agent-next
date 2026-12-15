@@ -54,7 +54,7 @@ test("san --help | true と san read <s> --follow --json | head -1 は 0 で静�
   let exited = false;
   void run.done.then(() => (exited = true));
   await until(() => exited || app!.running.http.hub.size === 1, "SSE か終了", 30_000);
-  // head が閉じた後に行を足す → 書けずに EPIPE
+  // まだ SSE で追っているなら、行を足して EPIPE を起こす（出し直しの 2 行目でもう終わっている事が多い。そのときは何も起きない）
   await san(app, ["send", sid, "もう一度"]);
   const r = await run.done;
   assert.equal(r.status, "0", r.stderr);
