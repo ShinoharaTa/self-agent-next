@@ -1,5 +1,6 @@
 // 知らせの出口（docs/design/m1-core.md §8 webhook_url・§10 #22）。Bus の notice.created を聞き、Webhook へ 1 回だけ送る。
 // 形は Discord の Webhook の `{content}`（1 行・200 字まで。種類・Server の名前・セッションの題）。知らせの本文（返事の文・失敗の文）は載せない。
+// メンションは鳴らさない（allowed_mentions を空に）。転送には付いて行かない。
 // 送れなくても core は止めない。結果は notices の sent_at / send_error に残す。URL・本文・id はログにも例外の文にも出さない。
 import type { Bus } from "../ports.ts";
 import type { Ctx } from "../core/store.ts";
@@ -20,7 +21,7 @@ export type WebhookDeps = {
 };
 
 export type Webhook = {
-  stop(): void;
+  stop(): void;            // 聞くのをやめ、送っている最中の物も止める（send_error=stopped）
   idle(): Promise<void>;   // 送っている最中の物が全部済むまで待つ（テストと終了の時）
 };
 
@@ -37,7 +38,9 @@ export function startWebhook(deps: WebhookDeps): Webhook {
   const { ctx, bus, url } = deps;
   const send = deps.fetch ?? fetch;
   const inflight = new Set<Promise<void>>();
-  const seen = new Set<string>();   // この起動で送りに出した id（sent_at を書く前の 2 度目を防ぐ）
+  const seen = new Set<string>();   // 送っている最中の id（sent_at を書く前の 2 度目を防ぐ）。済んだら消す
+  const aborts = new Set<AbortController>();
+  let stopped = false;
   if (url === "") return { stop() {}, idle: async () => {} };
 
   async function deliver(noticeId: string): Promise<void> {
@@ -47,24 +50,27 @@ export function startWebhook(deps: WebhookDeps): Webhook {
       `SELECT n.kind, n.body, n.sent_at, s.title, v.name AS server FROM notices n
        JOIN servers v ON v.id = n.server_id LEFT JOIN sessions s ON s.id = n.session_id WHERE n.id = ?`,
     ).get(noticeId) as Row | undefined;
-    if (!row || row.sent_at !== null) return;
+    if (!row || row.sent_at !== null || stopped) return;
     const ac = new AbortController();
+    aborts.add(ac);
     const cancel = ctx.clock.setTimeout(() => ac.abort(), SEND_TIMEOUT_MS);
     let error: string | null = null;
     try {
       const res = await send(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ content: formatContent(row) }),
+        body: JSON.stringify({ content: formatContent(row), allowed_mentions: { parse: [] } }),
+        redirect: "error",
         signal: ac.signal,
       });
       if (!res.ok) error = `http ${res.status}`;
       await res.body?.cancel().catch(() => {});
     } catch {
       // 例外の文は URL や宛先の名前を含みうるので使わない
-      error = ac.signal.aborted ? "timeout" : "network";
+      error = stopped ? "stopped" : ac.signal.aborted ? "timeout" : "network";
     } finally {
       cancel();
+      aborts.delete(ac);
     }
     if (error === null) ctx.db.prepare("UPDATE notices SET sent_at = ?, send_error = NULL WHERE id = ?").run(ctx.clock.now(), noticeId);
     else {
@@ -76,16 +82,21 @@ export function startWebhook(deps: WebhookDeps): Webhook {
   const off = bus.on((e) => {
     if (e.type !== "notice.created" || seen.has(e.noticeId)) return;
     seen.add(e.noticeId);
-    const p = deliver(e.noticeId).catch((err: unknown) => {
+    const id = e.noticeId;
+    const p = deliver(id).catch((err: unknown) => {
       // 台帳が閉じた後など。値は出さず種類だけ
       console.error(`notify: 送りの後始末に失敗した（${err instanceof Error ? err.name : "unknown"}）`);
-    });
+    }).finally(() => seen.delete(id));
     inflight.add(p);
     void p.finally(() => inflight.delete(p));
   });
 
   return {
-    stop: off,
+    stop() {
+      stopped = true;
+      off();
+      for (const ac of aborts) ac.abort();
+    },
     async idle() {
       while (inflight.size > 0) await Promise.all([...inflight]);
     },

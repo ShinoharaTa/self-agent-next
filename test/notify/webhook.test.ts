@@ -16,7 +16,7 @@ import { openTmpDb, type TmpDb } from "../helpers/tmp-db.ts";
 // 偽の URL（本物のネットワークには出ない。fetch を差し替える）
 const URL_ = "https://hooks.invalid/api/webhooks/secret-token-xyz";
 
-type Sent = { url: string; body: { content: string } };
+type Sent = { url: string; body: { content: string; allowed_mentions?: unknown }; redirect?: RequestInit["redirect"] };
 type Env = { tmp: TmpDb; ctx: Ctx; clock: FakeClock; events: BusEvent[]; core: Sessions; quota: FakeQuota; hook: Webhook; sent: Sent[]; projectId: string };
 
 let env: Env | undefined;
@@ -41,7 +41,7 @@ function setup(script: FakeScript, reply: Reply = ok, url = URL_): Env {
   const ctx = createCtx(tmp.db, clock, bus, serverId);
   const sent: Sent[] = [];
   const fakeFetch = (async (u: string | URL | Request, init?: RequestInit) => {
-    sent.push({ url: String(u), body: JSON.parse(String(init?.body)) });
+    sent.push({ url: String(u), body: JSON.parse(String(init?.body)), redirect: init?.redirect });
     return reply();
   }) as typeof fetch;
   const hook = startWebhook({ ctx, bus, url, fetch: fakeFetch });
@@ -74,7 +74,9 @@ test("notices に行が入ると 1 回だけ送り、sent_at が残る。同じ 
   assert.equal(e.sent.length, 1);
   assert.equal(e.sent[0]!.url, URL_);
   assert.equal(e.sent[0]!.body.content, "[test] サインインの期限: test の Claude のサインインが 2026-12-21 に切れます（あと 6 日）");
-  assert.deepEqual(Object.keys(e.sent[0]!.body), ["content"]);
+  assert.deepEqual(e.sent[0]!.body.allowed_mentions, { parse: [] });
+  assert.deepEqual(Object.keys(e.sent[0]!.body), ["content", "allowed_mentions"]);
+  assert.equal(e.sent[0]!.redirect, "error");
   assert.deepEqual(row(e, id), { sent_at: e.clock.now(), send_error: null });
   // 同じ notice.created がもう一度流れても送らない
   e.ctx.emit({ type: "notice.created", noticeId: id });
@@ -177,4 +179,69 @@ test("1 行・200 字まで（改行を畳む）", () => {
   assert.ok(!c.includes("\n"));
   assert.ok(c.startsWith("[srv] 失敗: 一行目 二行目"));
   assert.ok(c.endsWith("…"));
+});
+
+test("題に @everyone が在っても、メンションは鳴らさない（allowed_mentions が空）", async () => {
+  const e = setup({ turns: [okTurn("c1")] });
+  const { turn } = e.core.createSession({ projectId: e.projectId, title: "@everyone 見て" }, WEB);
+  assert.equal(turn, null);
+  const s = e.tmp.db.prepare("SELECT id FROM sessions").get() as { id: string };
+  createNotice(e.ctx, { kind: "question", sessionId: s.id, dedupeKey: "q:1", body: "b" });
+  await waitFor(() => e.sent.length === 1, "送り");
+  await e.hook.idle();
+  assert.equal(e.sent[0]!.body.content, "[test] 質問: @everyone 見て");
+  assert.deepEqual(e.sent[0]!.body.allowed_mentions, { parse: [] });
+});
+
+test("approval・question・interrupted の知らせでも 1 回ずつ送る。同時の 2 件も 1 回ずつ", async () => {
+  const e = setup({ turns: [okTurn("c1")] });
+  e.core.createSession({ projectId: e.projectId, title: "題" }, WEB);
+  const s = e.tmp.db.prepare("SELECT id FROM sessions").get() as { id: string };
+  for (const kind of ["approval", "question", "interrupted"] as const) {
+    createNotice(e.ctx, { kind, sessionId: s.id, dedupeKey: `k:${kind}`, body: "中身" });
+  }
+  await waitFor(() => e.sent.length === 3, "送り");
+  await e.hook.idle();
+  assert.deepEqual(e.sent.map((x) => x.body.content).sort(), ["[test] 中断: 題", "[test] 承認待ち: 題", "[test] 質問: 題"].sort());
+  const rows = e.tmp.db.prepare("SELECT sent_at FROM notices").all() as { sent_at: number | null }[];
+  assert.ok(rows.every((r) => r.sent_at !== null));
+});
+
+test("起動前に在った未送信の行は送らない", async () => {
+  const e = setup({ turns: [okTurn("c1")] });
+  e.hook.stop();
+  const before = createCtx(e.tmp.db, e.clock, createBus(), e.ctx.serverId);
+  createNotice(before, { kind: "signin_expiry", dedupeKey: "old", body: "前の起動" });
+  const bus = createBus();
+  const ctx = createCtx(e.tmp.db, e.clock, bus, e.ctx.serverId);
+  const sent: string[] = [];
+  const hook = startWebhook({ ctx, bus, url: URL_, fetch: (async (_u: string | URL | Request, init?: RequestInit) => { sent.push(JSON.parse(String(init?.body)).content); return new Response(null, { status: 204 }); }) as typeof fetch });
+  createNotice(ctx, { kind: "signin_expiry", dedupeKey: "new", body: "今の起動" });
+  await waitFor(() => sent.length === 1, "送り");
+  await hook.idle();
+  assert.deepEqual(sent, ["[test] サインインの期限: 今の起動"]);
+  hook.stop();
+});
+
+test("stop は送っている最中の物も止め、send_error=stopped。以後は送らない", async (t) => {
+  quiet(t);
+  let calls = 0;
+  const hanging = (async (_u: string | URL | Request, init?: RequestInit) => {
+    calls++;
+    return new Promise<Response>((_res, rej) => init!.signal!.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError"))));
+  }) as typeof fetch;
+  const e = setup({ turns: [okTurn("c1")] });
+  e.hook.stop();
+  const bus = createBus();
+  const ctx = createCtx(e.tmp.db, e.clock, bus, e.ctx.serverId);
+  const hook = startWebhook({ ctx, bus, url: URL_, fetch: hanging });
+  const id = createNotice(ctx, { kind: "signin_expiry", dedupeKey: "s1", body: "b" })!;
+  await waitFor(() => calls === 1, "送り");
+  hook.stop();
+  await hook.idle();
+  assert.deepEqual(row(e, id), { sent_at: null, send_error: "stopped" });
+  createNotice(ctx, { kind: "signin_expiry", dedupeKey: "s2", body: "b" });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 1);
+  assert.equal(e.clock.pending(), 0);
 });
