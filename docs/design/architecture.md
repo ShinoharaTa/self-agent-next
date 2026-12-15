@@ -43,13 +43,16 @@
 
 ```
 interface Runtime {
-  probe(): 認証の状態・期限・版                   // モデルを呼ばない
-  start(spec): Handle                             // spec = cwd・モデル・effort・道具の組・再開する会話の ID
-  prompt(handle, 発言): AsyncIterable<Event>      // 1 ターン
-  cancel(handle)
+  probe(): 認証の状態・期限                       // モデルを呼ばない
+  fingerprint(モデル・effort): ハッシュ           // §8.3
+  run(spec): AsyncIterable<Event>                 // 1 ターン。spec = cwd・モデル・effort・道具の組・再開する会話の ID・発言
+  answer(ターン, 答え)                            // 許可の要求・質問への答え
+  cancel(ターン)
 }
-Event = text | tool | permission_request | question | quota | result(会話の ID・使用量) | error(種類)
+Event = started | text | tool | permission_request | question | quota | result(会話の ID・使用量) | error(種類)
 ```
+
+宣言は `m1-core.md` §3（作業セッションはターンごとに起こすので、`start` と `prompt` を `run` に畳んだ）。
 
 | | Claude Code | Codex | agy |
 |---|---|---|---|
@@ -112,7 +115,7 @@ task ──(0..n)── link ──(0..n)── session（Server の ID つき�
 ```
 
 - タスク・リマインドの登録と一覧は **モデルを通さない**（PWA・CLI・Discord から直接。T3）。右腕（§3.3）は、同じ台帳を MCP の道具で触る
-- **あなたの番** は表ではなく、台帳から導く見え方: 待っている承認・質問 / 終わったターンの報告 / 失敗・中断 / 期限の来たリマインドとタスク / サインインの期限 / Server の参加の承認
+- **あなたの番** は、台帳の「知らせ」の表の未処理の行（鳴らした記録と片付けた記録を同じ行に持つ。`m1-core.md` §1）。入る物: 待っている承認・質問 / 終わったターンの報告 / 失敗・中断 / 期限の来たリマインドとタスク / サインインの期限 / Server の参加の承認
 - 通知を鳴らすのは、あなたの番に新しい行が入ったときだけ。出すのはホームだけなので、Server が何台でも 1 通（T2）
 
 ### 3.3 右腕（常設サーバーでプロセスを上げたままにするエージェント。D14）
@@ -276,7 +279,7 @@ task ──(0..n)── link ──(0..n)── session（Server の ID つき�
 
 | | Linux | Mac |
 |---|---|---|
-| 常駐 | `systemd --user` の unit。`Restart=on-failure`・`MemoryMax`・`CPUQuota`（cpu・memory・pids が user に委任済み【確】）。linger 有効済み【確】 | launchd の LaunchAgent（`~/Library/LaunchAgents`。sudo 不要）【未】 |
+| 常駐 | `systemd --user` の unit。`Restart=always`（SIGTERM での終了でも上がり直す）・`MemoryMax`・`CPUQuota`（cpu・memory・pids が user に委任済み【確】）。linger 有効済み【確】 | launchd の LaunchAgent（`~/Library/LaunchAgents`。sudo 不要）【未】 |
 | 待ち受け | `127.0.0.1:<port>`（起動の前に `ss -ltnp` で衝突を確認）+ Unix ソケット（0600） | 同じ |
 | 外から | ホームだけ `tailscale serve`（tailnet だけ。N100 では 3 本が動いている【確】。足す操作に sudo が要るなら、コマンドを示してオーナーが実行） | ホームに繋ぎに行くだけなら不要。Mac をホームにする場合は【未】 |
 
@@ -286,7 +289,7 @@ task ──(0..n)── link ──(0..n)── session（Server の ID つき�
 
 - PWA: HTTPS（tailnet）→ `tailscale serve` → ホームの `127.0.0.1`。サーバーからの流れは SSE、操作は POST（WebSocket のサーバーを持たない）
 - CLI: 同じ機械では Unix ソケット。別の機械のホームへは tailnet の HTTPS + トークン
-- ブラウザ: `Tailscale-User-Login` がオーナーの物である事を必須にし（棚卸し §2-9）、最初の訪問で端末ごとの Cookie を出す（DB にはハッシュだけ）。承認・設定の操作は Cookie も要る
+- ブラウザ: `Tailscale-User-Login` がオーナーの物である事を必須にし（棚卸し §2-9）、端末ごとの Cookie は、SSH 先で `san device pair` が出す 1 回きりの URL を、その端末で開いたときにだけ出す（DB にはハッシュだけ。最初の訪問で黙って出さない。`m1-core.md` §7）。承認・設定の操作は Cookie も要る
 - `127.0.0.1` に直に繋げばヘッダは偽れる（同じ機械の同じ uid のプロセスなら）。だから承認の操作はヘッダだけで通さない
 - LLM が作ったページ・dev サーバとは別のオリジンに置く
 
