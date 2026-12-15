@@ -86,6 +86,7 @@ ss -ltnp | grep 8810                             # 127.0.0.1:8810 だけで、0.
 
 - 止めても、実行中のターンの子（`san-<server_id>-<turn_id>.scope`）は止まらない。次の起動でそのターンは「中断」になり、scope は止められる。［続ける］で続きから頼める
 - SIGTERM でも SIGKILL でも 5 秒後に上がり直す（`Restart=always`）。5 分に 5 回より多く落ちると止まる（移行の失敗など）。そのときは `journalctl` を見て直し、`systemctl --user reset-failed self-agent-next` の後に起こす
+- 5 分に 5 回より多く起こし直すと `start-limit-hit` で上がらなくなる。手で打った `restart` も数に入る。当たったら `systemctl --user reset-failed self-agent-next` の後に `systemctl --user start self-agent-next`
 
 ## 5. 外から開く（tailscale serve）
 

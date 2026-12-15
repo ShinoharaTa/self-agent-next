@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import type { HookCallback, Options, PermissionResult, SDKMessage, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 import type { Scopes } from "../../../src/ports.ts";
-import { APPEND, ClaudeRuntime, type QueryFn, type SpawnFn } from "../../../src/runtime/claude/adapter.ts";
+import { APPEND, ClaudeRuntime, NO_REPLY_TEXT, type QueryFn, type SpawnFn } from "../../../src/runtime/claude/adapter.ts";
 import type { Event, TurnSpec } from "../../../src/runtime/types.ts";
 import { makeTmpDir } from "../../helpers/tmp-db.ts";
 
@@ -25,7 +25,7 @@ type Ctx = {
 };
 type Script = (ctx: Ctx) => AsyncGenerator<unknown>;
 
-function harness(script: Script, o: { forceAsk?: TurnSpec["forceAsk"]; parentEnv?: Record<string, string>; lateSpawn?: boolean; cwd?: string; envAllow?: string[] } = {}) {
+function harness(script: Script, o: { forceAsk?: TurnSpec["forceAsk"]; parentEnv?: Record<string, string>; lateSpawn?: boolean; cwd?: string; envAllow?: string[]; staleWaitMs?: number } = {}) {
   const stops: string[] = [];
   const logs: string[] = [];
   const abortedAtStop: boolean[] = [];   // scope を止めた時に、abort が先に済んでいたか
@@ -57,6 +57,7 @@ function harness(script: Script, o: { forceAsk?: TurnSpec["forceAsk"]; parentEnv
     scopes, limits: { memoryMax: "2G", tasksMax: 256 }, query, spawn,
     parentEnv: { CLAUDE_CONFIG_DIR: noUserDir, ...(o.parentEnv ?? { PATH: "/usr/bin" }) }, log: (l) => logs.push(l),
     ...(o.envAllow ? { envAllow: o.envAllow } : {}),
+    ...(o.staleWaitMs !== undefined ? { staleWaitMs: o.staleWaitMs } : {}),
   });
   const spec: TurnSpec = {
     turnId: "t1", sessionId: "s1", cwd: o.cwd ?? "/w", model: null, effort: null, conversationId: null,
@@ -449,4 +450,74 @@ test("未知の rate limit の status は Event にせず、記録に回す", as
   assert.deepEqual(events.map((e) => e.type), ["started", "result"]);
   assert.equal(h.logs.length, 1);
   assert.match(h.logs[0]!, /something_new/);
+});
+
+// ---- #51: resume のターンで、前のターンの残りに対する result が先に届く ----
+
+// 実測（m0-results.md「#51」）: 止めた裏の仕事の知らせ → init → 知らせに対する result（num_turns=0・result が空）→ init → こちらの発言の処理 → result
+const notice = { type: "system", subtype: "task_notification", task_id: "b1", status: "stopped", session_id: "c1" };
+const staleOf = (o: Record<string, unknown> = { origin: { kind: "task-notification" } }) =>
+  ({ type: "result", subtype: "success", is_error: false, result: "", num_turns: 0, duration_ms: 27, session_id: "c1", usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, ...o });
+
+for (const [name, stale] of [["origin=task-notification", staleOf()], ["origin 無し・num_turns=0・assistant の行なし", staleOf({})]] as const) {
+  test(`#51: resume で先に来た前のターンの残りの result（${name}）は読み飛ばし、本物の result でターンが終わる`, async () => {
+    const h = harness(async function* () {
+      yield notice;
+      yield init;
+      yield stale;
+      yield init;
+      yield toolUse("u1", "Bash", { command: "mkdir x" });
+      yield toolResult("u1");
+      yield text("作りました");
+      yield success;
+    });
+    const events = await collect(h.rt.run({ ...h.spec, conversationId: "c0" }));
+    assert.deepEqual(events.filter((e) => e.type !== "started"), [
+      { type: "tool", callId: "u1", name: "Bash", summary: "mkdir x", ok: true },
+      { type: "text", text: "作りました" },
+      { type: "result", conversationId: "c1", usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 3, cacheWriteTokens: 2, modelCalls: 2, durationMs: 900 } },
+    ]);
+    assert.equal(h.stops.length, 1);
+    assert.equal(h.logs.filter((l) => l.includes("読み飛ばした")).length, 1);
+  });
+}
+
+test("#51: 前のターンの残りの result の後に次が来なければ、上限で abort して error(kind=runtime) で終わる。scope の停止は 1 回", async () => {
+  const h = harness(async function* (ctx) {
+    yield init;
+    yield staleOf();
+    yield init;   // init だけでは待つのを止めない
+    await new Promise<void>((r) => ctx.options.abortController!.signal.addEventListener("abort", () => r(), { once: true }));
+    const e = new Error("aborted");
+    e.name = "AbortError";
+    throw e;
+  }, { staleWaitMs: 20 });
+  const events = await collect(h.rt.run({ ...h.spec, conversationId: "c0" }));
+  const last = events.at(-1)!;
+  assert.equal(last.type, "error");
+  assert.deepEqual(last.type === "error" && [last.kind, last.message], ["runtime", NO_REPLY_TEXT]);
+  assert.equal(events.filter((e) => e.type === "result").length, 0);
+  assert.equal(h.stops.length, 1);
+  assert.ok(h.logs.some((l) => l.includes("返事が来なかった") && l.includes("result/success")));
+});
+
+test("#51: 前のターンの残りの result の後に反復が終わっても、done にせず error(kind=runtime)", async () => {
+  const h = harness(async function* () { yield init; yield staleOf(); });
+  const events = await collect(h.rt.run({ ...h.spec, conversationId: "c0" }));
+  const last = events.at(-1)!;
+  assert.deepEqual(last.type === "error" && [last.kind, last.message], ["runtime", NO_REPLY_TEXT]);
+});
+
+test("#51: 最初のターン（resume でない）の空の返事は今までどおり done。resume でも失敗の result は読み飛ばさない", async () => {
+  const first = harness(async function* () { yield init; yield staleOf({}); });
+  const a = await collect(first.rt.run(first.spec));
+  assert.deepEqual(a.at(-1), { type: "result", conversationId: "c1", usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, modelCalls: 0, durationMs: 27 } });
+  const failed = harness(async function* () {
+    yield init;
+    yield { type: "result", subtype: "error_during_execution", is_error: true, num_turns: 0, duration_ms: 5, session_id: "c1", errors: ["e"], startup_failure_reason: "org_signin_ended" };
+  });
+  const b = await collect(failed.rt.run({ ...failed.spec, conversationId: "c0" }));
+  const end = b.at(-1)!;
+  assert.equal(end.type === "error" && end.kind, "auth");
+  assert.equal(failed.logs.filter((l) => l.includes("読み飛ばした")).length, 0);
 });

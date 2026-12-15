@@ -147,6 +147,7 @@ export interface Bus { emit(e: BusEvent): void; on(fn: (e: BusEvent) => void): (
 ```
 ### 3.3 Claude のアダプタ（#18）と、偽の基盤（#17）
 - **対応**【確: 型】: `system/init` → started ／ assistant の text → text ／ tool_result → tool ／ `canUseTool` → permission_request（道具が `AskUserQuestion` なら question。答えは `updatedInput.answers`【確: sdk-tools の型。通るかは【未: #18】】）／ `rate_limit_event` → quota（`resetsAt` 秒 → ms、`rateLimitType` → window）／ result → result か error。`Usage.modelCalls` は result の `num_turns`
+- **前のターンの残りの result**【確: m0 #51】: resume のターンで、こちらの発言の処理より先に、止めた裏の仕事の知らせに対する result（`origin.kind=task-notification`、または成功で `num_turns=0`・assistant の行がまだ無い物）が届く。それはターンの終わりと読まずに次を待つ。次が 60 秒来ない・来ないまま反復が終わったら `error(kind=runtime)`（「基盤が返事を返さなかった」）
 - **起こし方**: `permissionMode:"default"` 固定・`settings:{disableAllHooks:true, env:<§5.5 の 6 で作る戻しの表>}`（`settingsDelivery:"initialize"`）・`systemPrompt:{type:"preset",preset:"claude_code",append:<固定の文>}`・`settingSources` は渡さない（D9）・`strictMcpConfig:true` 固定（外せない）と `mcpServers:<${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json の直下の mcpServers のうち形の正しい物>`（§5.7。ターンごとに読み直す）・`spawnClaudeCodeProcess` で scope に入れる・`forceAsk` の扱いは §5.5
 - **発言の頭**（core が付ける）: `[2026-12-15 16:40 +09:00 出どころ=owner 入口=web]` + 改行 + 本文。時刻帯は設定の `timezone`（IANA の名前。既定は null = 機械の時刻帯）。`signin` の日付も同じ時刻帯
 - **multiSelect の答え**: API は `answers:{<問いの文>:[label,…]}`（自由入力は 1 要素）。Runtime の `Answer.answers` は `", "` で繋いだ 1 つの文字列【確: sdk-tools の型のコメント】

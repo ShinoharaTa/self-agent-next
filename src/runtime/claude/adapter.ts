@@ -5,6 +5,8 @@
 // - MCP は常に strictMcpConfig: true で、渡すのは user 範囲の物だけ（§5.7。mcp-user.ts。プロジェクトの .mcp.json などは起きない）
 // - forceAsk が true の呼び出しは、PreToolUse の呼び戻しで ask に倒し、canUseTool で permission_request にする
 //   （user の設定の allow に当たる物でも。§5.5 の a。m0-results.md「#18 の最初の確認」）
+// - resume のターンでは、前のターンの残り（止めた裏の仕事の知らせ）に対する result がこちらの発言の処理より先に届く事がある。
+//   それは読み飛ばして次を待ち、来なければ failed にする（#51。m0-results.md「#51」）
 // - query と spawn は差し替えられる（テストでは偽物を渡す）
 import { spawn as nodeSpawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -42,7 +44,21 @@ export type ClaudeRuntimeOptions = {
   spawn?: SpawnFn;
   probeExec?: ProbeExec;
   log?: (line: string) => void;                     // 未知の形の記録。既定は console.warn
+  staleWaitMs?: number;                             // 前のターンの残りの result の後に、次を待つ上限（既定 60 秒）
 };
+
+const STALE_WAIT_MS = 60_000;
+export const NO_REPLY_TEXT = "基盤が返事を返さなかった";
+
+// resume のターンで、こちらの発言でなく前のターンの残りに対する result か（#51）。
+// 実測: 止めた裏の仕事の知らせ（origin.kind=task-notification）に対する物が、num_turns=0・result が空で、こちらの発言の処理の前に届く。
+// origin が無い版でも、モデルの呼び出しが 0 回で、このターンに assistant の行がまだ 1 つも無い成功は同じと見る（失敗は起動の失敗などなので読む）。
+function staleResult(m: Extract<SDKMessage, { type: "result" }>, assistantSeen: boolean): string | null {
+  const origin = (m as { origin?: { kind?: unknown } }).origin?.kind;
+  if (origin === "task-notification") return "origin=task-notification";
+  if (m.subtype === "success" && !m.is_error && m.num_turns === 0 && !assistantSeen) return "num_turns=0・assistant の行なし";
+  return null;
+}
 
 const defaultSpawn: SpawnFn = (command, args, o) =>
   nodeSpawn(command, args, { cwd: o.cwd, env: o.env, signal: o.signal, stdio: ["pipe", "pipe", "inherit"] });
@@ -155,6 +171,7 @@ export class ClaudeRuntime implements Runtime {
   readonly #spawn: SpawnFn;
   readonly #probeExec: ProbeExec;
   readonly #log: (line: string) => void;
+  readonly #staleWaitMs: number;
   readonly #turns = new Map<string, Turn>();
 
   constructor(o: ClaudeRuntimeOptions) {
@@ -168,6 +185,7 @@ export class ClaudeRuntime implements Runtime {
     this.#spawn = o.spawn ?? defaultSpawn;
     this.#probeExec = o.probeExec ?? execProbe;
     this.#log = o.log ?? ((line) => console.warn(line));
+    this.#staleWaitMs = o.staleWaitMs ?? STALE_WAIT_MS;
   }
 
   probe(): Promise<Probe> {
@@ -295,6 +313,12 @@ export class ClaudeRuntime implements Runtime {
     const calls = new Map<string, ToolCall>();
     let conversationId = spec.conversationId ?? "";
     let usage: Usage | null = null;
+    // #51: 読み飛ばした前のターンの残りの result の数と、次を待つ時計。届いた型の並びは、返事が来なかった時の記録に出す
+    let skipped = 0;
+    let assistantSeen = false;
+    let staleTimer: ReturnType<typeof setTimeout> | undefined;
+    let noReply = false;   // 待つ上限に当たって abort した
+    const seen: string[] = [];
     try {
       if (t.cancelled) throw new Error("ターンが止められた");   // 読み始める前に cancel された
       const env = childEnv(this.#parentEnv, spec.env);
@@ -310,10 +334,17 @@ export class ClaudeRuntime implements Runtime {
       if (mcp.state !== "ok" && mcp.state !== "absent") this.#log(`claude: user 範囲の MCP の設定を読めなかったので、MCP 無しで起こした（理由: ${UNREADABLE_TEXT[mcp.state]}）`);
       else if (mcp.dropped) this.#log(`claude: user 範囲の MCP の設定のうち ${mcp.dropped} 個は名前・型・形が違う・数の上限を超えるので渡さない`);
       for await (const m of this.#query({ prompt: spec.prompt, options: this.#options(spec, t, chan, env, guard.env, mcp) })) {
+        if (seen.length < 40) seen.push(m.type === "system" || m.type === "result" ? `${m.type}/${m.subtype}` : m.type);
+        // 読み飛ばした後に、こちらの発言の処理が進んだ印（init・裏の仕事の知らせ以外の物）が来たら待つのを止める
+        if (staleTimer && !(m.type === "system" && (m.subtype === "init" || m.subtype.startsWith("task_")))) {
+          clearTimeout(staleTimer);
+          staleTimer = undefined;
+        }
         if (m.type === "system" && m.subtype === "init") {
           conversationId = m.session_id;
           chan.push({ type: "started", conversationId });
         } else if (m.type === "assistant") {
+          assistantSeen = true;
           if (m.error) facts.assistantErrors.push(m.error);
           for (const c of m.message.content) {
             if (c.type === "tool_use") calls.set(c.id, { name: c.name, input: asRecord(c.input) });
@@ -336,6 +367,17 @@ export class ClaudeRuntime implements Runtime {
           if (i.status === "rejected") facts.rejectedResetsAt = resetsAt;
           chan.push({ type: "quota", status: QUOTA_STATUS[i.status], window: i.rateLimitType ?? "", resetsAt, raw: i });
         } else if (m.type === "result") {
+          const stale = spec.conversationId ? staleResult(m, assistantSeen) : null;
+          if (stale) {   // こちらの発言の処理はまだ。次の result を待つ（上限つき。来なければ abort して下で failed にする）
+            skipped++;
+            this.#log(`claude: 前のターンの残りの result を読み飛ばした（${stale}・duration_ms=${m.duration_ms}）`);
+            clearTimeout(staleTimer);
+            staleTimer = setTimeout(() => {
+              noReply = true;
+              t.abort.abort();
+            }, this.#staleWaitMs);
+            continue;
+          }
           facts.result = m;
           conversationId = m.session_id || conversationId;
           usage = toUsage(m);
@@ -344,10 +386,19 @@ export class ClaudeRuntime implements Runtime {
       }
     } catch (e) {
       facts.thrown = e;
+    } finally {
+      clearTimeout(staleTimer);
     }
     try {
       facts.cancelled = t.cancelled;
       this.#denyAll(t, "ターンが終わった");
+      // #51: 前のターンの残りの result だけで、こちらの発言への返事が来なかった（待つ上限に当たった・投げずに終わった）
+      if (!facts.cancelled && skipped > 0 && !facts.result && (noReply || facts.thrown === undefined)) {
+        this.#log(`claude: resume のターンで返事が来なかった（読み飛ばした result ${skipped} 個。届いた並び: ${seen.join(" ")}）`);
+        chan.push({ type: "error", kind: "runtime", message: NO_REPLY_TEXT, raw: { skippedResults: skipped, seen } });
+        await t.stopScope();
+        return;
+      }
       const out = classify(facts);
       if (out.kind === "ok") chan.push({ type: "result", conversationId, usage: usage! });
       else chan.push({ type: "error", kind: out.kind, message: out.message, ...(out.kind === "quota" ? { resetsAt: out.resetsAt ?? null } : {}), raw: out.raw });
