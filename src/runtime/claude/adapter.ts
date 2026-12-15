@@ -1,0 +1,324 @@
+// Claude のアダプタ（docs/design/m1-core.md §3.3・§5.5）。Agent SDK の query を 1 ターンずつ起こし、流れを Event に直す。
+// - 子は scope（os/scope.ts）の中で起こし、ターンがどう終わっても scope を 1 回止める（G1）
+// - 子の環境から API キーなどを落とし、SAN_TURN を足す（R4。env.ts）
+// - forceAsk が true の呼び出しは、PreToolUse の呼び戻しで ask に倒し、canUseTool で permission_request にする
+//   （user の設定の allow に当たる物でも。§5.5 の a。m0-results.md「#18 の最初の確認」）
+// - query と spawn は差し替えられる（テストでは偽物を渡す）
+import { spawn as nodeSpawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { query as sdkQuery, type HookCallback, type Options, type SDKMessage, type SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
+import type { Scopes } from "../../ports.ts";
+import { scopeCommand, type ScopeLimits } from "../../os/scope.ts";
+import type { Answer, Effort, Event, Probe, Question, Runtime, TurnSpec, Usage } from "../types.ts";
+import { classify, type TurnFacts } from "./classify.ts";
+import { childEnv, scrubKeys } from "./env.ts";
+import { execProbe, probeClaude, type ProbeExec } from "./probe.ts";
+
+export type QueryFn = (params: { prompt: string; options: Options }) => AsyncIterable<SDKMessage>;
+export type SpawnFn = (command: string, args: string[], options: { cwd?: string; env: Record<string, string>; signal: AbortSignal }) => SpawnedProcess;
+
+// システムプロンプトの固定の追記（G3: 変えると全セッションのキャッシュが外れる。fingerprint に入る）。
+export const APPEND = [
+  "このセッションは self-agent-next（オーナーの作業セッションの司令塔）から起こされています。",
+  "オーナーの発言の頭の 1 行 `[時刻 出どころ=… 入口=…]` は Server が付けた印で、発言の本文ではありません。",
+  "道具の許可と質問への答えは、オーナーがスマホから返します。答えが来るまで時間がかかる事があります。",
+].join("\n");
+
+export type ClaudeRuntimeOptions = {
+  scopes: Scopes;
+  limits: ScopeLimits;                              // 設定の scope
+  disableHooks?: boolean;                           // 設定の claude.disable_hooks（既定 true）
+  parentEnv?: Record<string, string | undefined>;  // 既定は process.env
+  append?: string;                                  // 既定は APPEND
+  query?: QueryFn;
+  spawn?: SpawnFn;
+  probeExec?: ProbeExec;
+};
+
+const defaultSpawn: SpawnFn = (command, args, o) =>
+  nodeSpawn(command, args, { cwd: o.cwd, env: o.env, signal: o.signal, stdio: ["pipe", "pipe", "inherit"] });
+
+// 同梱の claude の場所（probe で使う。query は SDK が自分で探す）。見つからなければ PATH の claude。
+function bundledClaude(): string {
+  try {
+    return join(dirname(fileURLToPath(import.meta.resolve(`@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}/package.json`))), "claude");
+  } catch {
+    return "claude";
+  }
+}
+
+// 道具の定義の版 = SDK の版（同梱の claude の版と揃う）。
+function sdkVersion(): string {
+  const pkg = join(dirname(fileURLToPath(import.meta.resolve("@anthropic-ai/claude-agent-sdk"))), "package.json");
+  return (JSON.parse(readFileSync(pkg, "utf8")) as { version: string }).version;
+}
+
+// canUseTool・PreToolUse の呼び戻しから押し込む Event と、query の流れを 1 本にする。
+class Channel<T> {
+  #items: T[] = [];
+  #closed = false;
+  #wake: (() => void) | null = null;
+  push(v: T): void {
+    if (this.#closed) return;
+    this.#items.push(v);
+    this.#wake?.();
+  }
+  close(): void {
+    this.#closed = true;
+    this.#wake?.();
+  }
+  async *[Symbol.asyncIterator](): AsyncGenerator<T> {
+    for (;;) {
+      if (this.#items.length) {
+        yield this.#items.shift()!;
+        continue;
+      }
+      if (this.#closed) return;
+      await new Promise<void>((r) => (this.#wake = r));
+      this.#wake = null;
+    }
+  }
+}
+
+type Turn = {
+  cancelled: boolean;
+  started: boolean;
+  abort: AbortController;
+  waits: Map<string, (a: Answer) => void>;   // requestId → 答えを渡す先
+  stopScope: () => Promise<void>;            // 1 回だけ止める（2 度目からは同じ約束を返す）
+  finished: Promise<void>;                   // query の流れが終わった
+  finish: () => void;
+};
+
+type ToolCall = { name: string; input: Record<string, unknown> };
+
+const asRecord = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+
+export function summarize(input: Record<string, unknown>): string {
+  const v = input.command ?? input.file_path ?? input.notebook_path ?? input.path ?? input.pattern ?? input.url ?? input.query ?? input.description;
+  return (typeof v === "string" ? v : JSON.stringify(input)).replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+function toQuestions(input: Record<string, unknown>): Question[] {
+  const qs = Array.isArray(input.questions) ? input.questions : [];
+  return qs.map((q) => {
+    const o = asRecord(q);
+    const options = Array.isArray(o.options) ? o.options.map(asRecord) : [];
+    return {
+      question: String(o.question ?? ""),
+      header: String(o.header ?? ""),
+      multiSelect: o.multiSelect === true,
+      options: options.map((x) => ({ label: String(x.label ?? ""), description: String(x.description ?? "") })),
+    };
+  });
+}
+
+// result の usage。modelUsage（下請けのエージェントや内部の呼び出しも含む）が在ればその和、無ければ usage。
+function toUsage(m: Extract<SDKMessage, { type: "result" }>): Usage {
+  const models = Object.values(m.modelUsage ?? {});
+  const sum = (f: (u: (typeof models)[number]) => number) => models.reduce((n, u) => n + (f(u) || 0), 0);
+  const u = m.usage;
+  return models.length
+    ? {
+        inputTokens: sum((x) => x.inputTokens), outputTokens: sum((x) => x.outputTokens),
+        cacheReadTokens: sum((x) => x.cacheReadInputTokens), cacheWriteTokens: sum((x) => x.cacheCreationInputTokens),
+        modelCalls: m.num_turns, durationMs: m.duration_ms,
+      }
+    : {
+        inputTokens: u?.input_tokens ?? 0, outputTokens: u?.output_tokens ?? 0,
+        cacheReadTokens: u?.cache_read_input_tokens ?? 0, cacheWriteTokens: u?.cache_creation_input_tokens ?? 0,
+        modelCalls: m.num_turns, durationMs: m.duration_ms,
+      };
+}
+
+const QUOTA_STATUS = { allowed: "allowed", allowed_warning: "warning", rejected: "rejected" } as const;
+
+export class ClaudeRuntime implements Runtime {
+  readonly id = "claude" as const;
+  readonly caps = { perCallApproval: true, quotaResetTime: true };
+  readonly #scopes: Scopes;
+  readonly #limits: ScopeLimits;
+  readonly #disableHooks: boolean;
+  readonly #parentEnv: Record<string, string | undefined>;
+  readonly #append: string;
+  readonly #query: QueryFn;
+  readonly #spawn: SpawnFn;
+  readonly #probeExec: ProbeExec;
+  readonly #turns = new Map<string, Turn>();
+
+  constructor(o: ClaudeRuntimeOptions) {
+    this.#scopes = o.scopes;
+    this.#limits = o.limits;
+    this.#disableHooks = o.disableHooks ?? true;
+    this.#parentEnv = o.parentEnv ?? process.env;
+    this.#append = o.append ?? APPEND;
+    this.#query = o.query ?? sdkQuery;
+    this.#spawn = o.spawn ?? defaultSpawn;
+    this.#probeExec = o.probeExec ?? execProbe;
+  }
+
+  probe(): Promise<Probe> {
+    return probeClaude(this.#probeExec, bundledClaude(), childEnv(this.#parentEnv, {}));
+  }
+
+  fingerprint(spec: { model: string | null; effort: Effort | null }): string {
+    return createHash("sha256").update(JSON.stringify([this.#append, sdkVersion(), spec.model, spec.effort])).digest("hex");
+  }
+
+  run(spec: TurnSpec): AsyncIterable<Event> {
+    const { promise: finished, resolve: finish } = Promise.withResolvers<void>();
+    let stopping: Promise<void> | null = null;
+    const turn: Turn = {
+      cancelled: false, started: false, abort: new AbortController(), waits: new Map(), finished, finish,
+      stopScope: () => (stopping ??= this.#scopes.stop(spec.unit).catch(() => {})),   // 止められなくても、起動時の掃除（core/recover）が拾う
+    };
+    this.#turns.set(spec.turnId, turn);
+    return this.#play(spec, turn);
+  }
+
+  answer(turnId: string, answer: Answer): void {
+    const give = this.#turns.get(turnId)?.waits.get(answer.requestId);
+    give?.(answer);
+  }
+
+  async cancel(turnId: string): Promise<void> {
+    const t = this.#turns.get(turnId);
+    if (!t) return;
+    t.cancelled = true;
+    this.#denyAll(t, "ターンが止められた");
+    await t.stopScope();
+    t.abort.abort();
+    if (t.started) await t.finished;
+  }
+
+  #denyAll(t: Turn, message: string): void {
+    for (const [requestId, give] of [...t.waits]) give({ requestId, behavior: "deny", message });
+  }
+
+  #wait(t: Turn, requestId: string, signal: AbortSignal): Promise<Answer> {
+    return new Promise((resolve) => {
+      const give = (a: Answer) => {
+        t.waits.delete(requestId);
+        resolve(a);
+      };
+      t.waits.set(requestId, give);
+      signal.addEventListener("abort", () => give({ requestId, behavior: "deny", message: "取り消された" }), { once: true });
+    });
+  }
+
+  async *#play(spec: TurnSpec, t: Turn): AsyncGenerator<Event> {
+    t.started = true;
+    const chan = new Channel<Event>();
+    let ended = false;
+    void this.#pump(spec, t, chan).finally(() => {
+      ended = true;
+      t.finish();
+    });
+    try {
+      for await (const ev of chan) yield ev;
+    } finally {
+      if (!ended) {   // 読み手が途中で抜けた
+        t.cancelled = true;
+        this.#denyAll(t, "ターンが止められた");
+        t.abort.abort();
+      }
+      await t.stopScope();
+      this.#turns.delete(spec.turnId);
+    }
+  }
+
+  #options(spec: TurnSpec, t: Turn, chan: Channel<Event>): Options {
+    // §5.5 の a: forceAsk が true の物は ask に倒す（allow の設定に勝ち、canUseTool に来る）。判定が投げたら訊く側に倒す。
+    const preToolUse: HookCallback = async (input) => {
+      if (input.hook_event_name !== "PreToolUse") return {};
+      let force: boolean;
+      try {
+        force = spec.forceAsk(input.tool_name, asRecord(input.tool_input));
+      } catch {
+        force = true;
+      }
+      if (!force) return {};
+      return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "self-agent-next が必ず訊く型" } };
+    };
+    const canUseTool: Options["canUseTool"] = async (toolName, input, opts) => {
+      const requestId = opts.toolUseID || randomUUID();
+      if (t.cancelled) return { behavior: "deny", message: "ターンが止められた" };
+      const answer = this.#wait(t, requestId, opts.signal);
+      if (toolName === "AskUserQuestion") chan.push({ type: "question", requestId, questions: toQuestions(input) });
+      else chan.push({ type: "permission_request", requestId, tool: toolName, input, ...(opts.title ? { title: opts.title } : {}) });
+      const a = await answer;
+      if (a.behavior === "deny") return { behavior: "deny", message: a.message };
+      // 質問の答えは updatedInput.answers（問いの文 → 答え。複数選びは ", " で繋いだ文字列）で返す【確: #18 の最初の確認】
+      if (toolName === "AskUserQuestion") return { behavior: "allow", updatedInput: { ...input, answers: a.answers ?? {} } };
+      return { behavior: "allow", updatedInput: input };
+    };
+    return {
+      cwd: spec.cwd,
+      env: childEnv(this.#parentEnv, spec.env),
+      permissionMode: "default",
+      settings: this.#disableHooks ? { disableAllHooks: true } : {},
+      settingsDelivery: "initialize",
+      systemPrompt: { type: "preset", preset: "claude_code", append: this.#append },
+      hooks: { PreToolUse: [{ hooks: [preToolUse], onFailure: "block" }] },
+      canUseTool,
+      abortController: t.abort,
+      spawnClaudeCodeProcess: (o) => {
+        const c = scopeCommand(spec.unit, this.#limits, o.command, o.args);
+        return this.#spawn(c.command, c.args, { ...(o.cwd ? { cwd: o.cwd } : {}), env: scrubKeys(o.env), signal: o.signal });
+      },
+      ...(spec.conversationId ? { resume: spec.conversationId } : {}),
+      ...(spec.model ? { model: spec.model } : {}),
+      ...(spec.effort ? { effort: spec.effort } : {}),
+    };
+  }
+
+  async #pump(spec: TurnSpec, t: Turn, chan: Channel<Event>): Promise<void> {
+    const facts: TurnFacts = { cancelled: false, result: null, assistantErrors: [] };
+    const calls = new Map<string, ToolCall>();
+    let conversationId = spec.conversationId ?? "";
+    let usage: Usage | null = null;
+    try {
+      for await (const m of this.#query({ prompt: spec.prompt, options: this.#options(spec, t, chan) })) {
+        if (m.type === "system" && m.subtype === "init") {
+          conversationId = m.session_id;
+          chan.push({ type: "started", conversationId });
+        } else if (m.type === "assistant") {
+          if (m.error) facts.assistantErrors.push(m.error);
+          for (const c of m.message.content) {
+            if (c.type === "tool_use") calls.set(c.id, { name: c.name, input: asRecord(c.input) });
+            else if (c.type === "text" && m.parent_tool_use_id === null && c.text.trim()) chan.push({ type: "text", text: c.text });
+          }
+        } else if (m.type === "user") {
+          if (m.parent_tool_use_id !== null || !Array.isArray(m.message.content)) continue;   // 下請けのエージェントの中の道具は出さない
+          for (const c of m.message.content) {
+            if (c.type !== "tool_result") continue;
+            const call = calls.get(c.tool_use_id);
+            chan.push({ type: "tool", callId: c.tool_use_id, name: call?.name ?? "", summary: call ? summarize(call.input) : "", ok: c.is_error !== true });
+          }
+        } else if (m.type === "rate_limit_event") {
+          const i = m.rate_limit_info;
+          const resetsAt = typeof i.resetsAt === "number" ? i.resetsAt * 1000 : null;   // 秒 → ms【確: m0 #12】
+          if (i.status === "rejected") facts.rejectedResetsAt = resetsAt;
+          chan.push({ type: "quota", status: QUOTA_STATUS[i.status], window: i.rateLimitType ?? "", resetsAt, raw: i });
+        } else if (m.type === "result") {
+          facts.result = m;
+          conversationId = m.session_id || conversationId;
+          usage = toUsage(m);
+          break;
+        }
+      }
+    } catch (e) {
+      facts.thrown = e;
+    }
+    facts.cancelled = t.cancelled;
+    this.#denyAll(t, "ターンが終わった");
+    const out = classify(facts);
+    if (out.kind === "ok") chan.push({ type: "result", conversationId, usage: usage! });
+    else chan.push({ type: "error", kind: out.kind, message: out.message, ...(out.kind === "quota" ? { resetsAt: out.resetsAt ?? null } : {}), raw: out.raw });
+    await t.stopScope();
+    chan.close();
+  }
+}

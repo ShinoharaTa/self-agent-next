@@ -300,7 +300,7 @@ test("import の拾い方: from・副作用だけ・動的 import を見る", ()
 test("#17 のファイルは node: と相対パスの .ts だけを import する", () => {
   const files = [
     "src/ports.ts", "src/runtime/types.ts", "src/lib/clock.ts", "src/runtime/fake.ts",
-    "test/helpers/fake-clock.ts", ...readdirSync(join(ROOT, "test/runtime")).map((f) => `test/runtime/${f}`),
+    "test/helpers/fake-clock.ts", ...readdirSync(join(ROOT, "test/runtime")).filter((f) => f.endsWith(".ts")).map((f) => `test/runtime/${f}`),
   ];
   for (const file of files) {
     for (const spec of importSpecs(readFileSync(join(ROOT, file), "utf8"))) {
