@@ -26,7 +26,8 @@ export type Verdict = { ask: boolean; must: boolean; rule: string; danger: boole
 // ---- Bash を切る（§5.2 の 1）----
 
 // 語。uq は text と同じ長さで、クォートや展開の中の字を \0 にした物（グロブ・ブレース・チルダ・代入はこれで見る）。
-export type Word = { text: string; uq: string; quoted: boolean; lit: boolean };   // lit=false は $X・$(…)・バッククォートを含む
+export type Word = { text: string; uq: string; quoted: boolean; lit: boolean; env?: boolean; pwd?: boolean };
+// lit=false は $X・$(…)・バッククォートを含む。env は環境変数の展開（$X・${…}・$$ など）を含む。pwd は $PWD を置き換えた
 type Redir = { op: string; target: Word };
 export type Seg = { words: Word[]; redirs: Redir[] };
 
@@ -70,7 +71,10 @@ function matchClose(src: string, open: number, o: string, c: string): number {
 }
 
 // src を区切りに分けて out に足す。$(…)・バッククォート・<(…)・>(…) の中身は別の区切りとして足す。
-function parseInto(src: string, depth: number, out: Seg[]): void {
+// 置き換えてよい変数（$PWD・$HOME）。それ以外の変数の展開は env の印を付ける。
+export type Vars = { PWD: string; HOME: string };
+
+function parseInto(src: string, depth: number, out: Seg[], vars: Vars | null): void {
   if (depth > MAX_DEPTH) opaque("入れ子が深い");
   const len = src.length;
   let seg: Seg = { words: [], redirs: [] };
@@ -112,7 +116,16 @@ function parseInto(src: string, depth: number, out: Seg[]): void {
     if (seg.words.length || seg.redirs.length) out.push(seg);
     seg = { words: [], redirs: [] };
   };
-  const sub = (inner: string): void => parseInto(inner, depth + 1, out);
+  const sub = (inner: string): void => parseInto(inner, depth + 1, out, vars);
+  const envVar = (raw: string, name: string): void => {
+    if (vars && (name === "PWD" || name === "HOME")) {
+      for (const ch of vars[name]) add(ch, true);
+      if (name === "PWD") start().pwd = true;
+      return;
+    }
+    mark(raw);
+    start().env = true;
+  };
   const backtick = (j: number): number => {
     let k = j + 1;
     while (k < len && src[k] !== "`") k += src[k] === "\\" ? 2 : 1;
@@ -135,7 +148,7 @@ function parseInto(src: string, depth: number, out: Seg[]): void {
       const end = matchClose(src, j + 1, "{", "}");
       const inner = src.slice(j + 2, end);
       if (/`|\$\(|<\(|>\(/.test(inner)) opaque("${…} の中に命令");
-      mark(src.slice(j, end + 1));
+      envVar(src.slice(j, end + 1), inner);
       return end + 1;
     }
     if (n === "'" && !inDq) {   // $'…'（ANSI-C）。中身は読まない
@@ -149,11 +162,15 @@ function parseInto(src: string, depth: number, out: Seg[]): void {
     if (n !== undefined && /[A-Za-z_]/.test(n)) {
       let k = j + 1;
       while (k < len && /[A-Za-z0-9_]/.test(src[k]!)) k++;
-      mark(src.slice(j, k));
+      envVar(src.slice(j, k), src.slice(j + 1, k));
       return k;
     }
-    if (n !== undefined && /[0-9@*#?$!-]/.test(n)) {
+    if (n === "?" || n === "#") {   // 終了の値・引数の数（環境から来ない）
       mark(src.slice(j, j + 2));
+      return j + 2;
+    }
+    if (n !== undefined && /[0-9@*$!-]/.test(n)) {   // $$・$!・$1・$@ など
+      envVar(src.slice(j, j + 2), "");
       return j + 2;
     }
     add("$", inDq);
@@ -273,9 +290,9 @@ function parseInto(src: string, depth: number, out: Seg[]): void {
   if (heredocs.length) opaque("ヒアドキュメントの中身が無い");
 }
 
-export function parseBash(src: string, depth = 0): Seg[] {
+export function parseBash(src: string, depth = 0, vars: Vars | null = null): Seg[] {
   const out: Seg[] = [];
-  parseInto(src, depth, out);
+  parseInto(src, depth, out, vars);
   return out;
 }
 
@@ -395,9 +412,17 @@ const SAFE_ITEMS: Record<string, string[][]> = {
   gh: [["pr", "view"], ["pr", "diff"], ["pr", "list"], ["pr", "checks"], ["pr", "status"], ["issue", "view"], ["issue", "list"], ["issue", "status"],
     ["run", "view"], ["run", "list"], ["repo", "view"], ["release", "view"], ["release", "list"], ["workflow", "view"], ["workflow", "list"]],
 };
+// 1 語だけでは許せない物（何でも走らせる処理系。node --test のように入口を決めれば許せる）
+const BARE_RUNNERS = ["node", "python", "python3", "perl", "ruby", "awk", "bash", "sh", "deno", "bun", "php", "lua"];
+// 項目にできない物（外へつなぐ・中で走らせる・画面を開く）。後ろに何を書いても許さない
+const NEVER_ITEMS = [["ssh"], ["scp"], ["rsync"], ["curl"], ["wget"], ["nc"], ["docker", "exec"], ["docker", "run"], ["kubectl", "exec"],
+  ["vim"], ["vi"], ["nano"], ["emacs"]];
 // 項目の語の並び（policyWords の後）が、命令の頭として使えない形か（包み・シェル・git と gh の書く副コマンド）。
 export function itemShapeProblem(words: string[]): string | null {
   if (WRAPPER_NAMES.includes(words[0]!)) return `包みとシェル（${words[0]}）で始まる項目は使えない`;
+  if (words.length === 1 && BARE_RUNNERS.includes(words[0]!)) return `${words[0]} だけの項目は使えない（node --test のように入口を書く）`;
+  const never = NEVER_ITEMS.find((p) => p.every((x, k) => words[k] === x));
+  if (never) return `${never.join(" ")} は項目にできない`;
   const safe = SAFE_ITEMS[words[0]!];
   if (safe && !safe.some((p) => p.every((x, k) => words[k + 1] === x))) return `${words[0]} は読むだけの副コマンドだけ許せる`;
   return null;
@@ -464,7 +489,8 @@ const GUARD_DIRS = [".git", ".claude", ".husky", ".githooks"];
 const SENSITIVE_NAMES = [".env", ".env.local", ".envrc", ".git", ".claude", ".husky", ".githooks", ".mcp.json", ".ssh", ".gnupg", ".aws", ".netrc",
   ".npmrc", ".git-credentials", ".docker", ".kube", ".config", ".codex", ".credentials.json", "id_rsa", "id_ed25519", "x.pem", "x.key"];
 // ホームの下の秘密（フォルダかファイル）
-const HOME_SECRETS = [".ssh", ".gnupg", ".aws", ".netrc", ".npmrc", ".git-credentials", ".docker/config.json", ".kube", ".config/gh", ".codex"];
+const HOME_SECRETS = [".ssh", ".gnupg", ".aws", ".netrc", ".npmrc", ".git-credentials", ".docker/config.json", ".kube", ".config/gh", ".codex",
+  ".bash_history", ".zsh_history", ".python_history", ".node_repl_history", ".psql_history"];
 
 type Where = {
   cwd: string; tmp: string; home: string; b: Budget;
@@ -494,7 +520,7 @@ function isSecretName(name: string): boolean {
 function isSecret(abs: string, real: string, at: Where): boolean {
   if (isSecretName(basename(abs)) || isSecretName(basename(real))) return true;
   if (at.secrets.some((d) => under(real, d))) return true;
-  if (/^\/proc\/[^/]+\/(environ|cmdline)$/.test(abs) || /^\/proc\/[^/]+\/(environ|cmdline)$/.test(real)) return true;
+  if (under(abs, "/proc") || under(real, "/proc")) return true;   // /proc の下は全部（環境・メモリ・開いたファイル）
   return under(real, at.claudeDir) && relative(at.claudeDir, real).startsWith(".credentials");
 }
 
@@ -595,7 +621,10 @@ function hasBrace(uq: string): boolean {
 type Acc = { must: Set<MustRule>; danger: boolean; taint: boolean; usedPolicy: boolean };
 
 type State = {
-  at: Where; acc: Acc; dir: string;   // dir = cd で移った先（相対の語の基準）
+  at: Where; acc: Acc;
+  dirs: string[];                     // 相対の語の基準になりうる場所（元の cwd と cd の先の全部。cd は失敗しうるので両方で見る）
+  cdSeen: boolean;
+  vars: Vars;                         // 置き換える $PWD・$HOME
   items: string[][];                  // policy.bash_allow を読んだ物
   editInCwd: boolean;
   words: number;
@@ -609,11 +638,13 @@ function hit(acc: Acc, rule: MustRule, danger = false): void {
 type PathInfo = { abs: string; real: string; glob: boolean };
 
 // 語の先（パス）の検査。write=true は書き込みの先（outside・guard も見る）。グロブは「当たりうる最も広い範囲」で見る。
-function checkPath(text: string, uq: string, st: State, write: boolean): PathInfo | null {
-  if (text === "") return null;
+// 相対の語は、基準になりうる場所（st.dirs）の全部で見て、全部の先を返す。
+function checkPath(text: string, uq: string, st: State, write: boolean): PathInfo[] {
+  if (text === "") return [];
   if (uq.startsWith("~") && !text.startsWith("~/") && text !== "~") opaque("~ユーザー");
   let p = expandTilde(text, st.at.home);
   let glob = false;
+  let lastGlob: { pattern: string; uq: string } | null = null;   // 最後の階層だけがグロブなら、その型
   if (isGlob(uq)) {
     glob = true;
     const parts = text.split("/");
@@ -622,22 +653,43 @@ function checkPath(text: string, uq: string, st: State, write: boolean): PathInf
     if (parts.length > MAX_PATH_DEPTH) opaque("パスが深い");
     const first = uqParts.findIndex((x) => isGlob(x));
     if (write && first < parts.length - 1) opaque("書き込みの先の途中の階層にグロブ");
+    if (first === parts.length - 1) lastGlob = { pattern: parts[first]!, uq: uqParts[first]! };
     for (let k = first; k < parts.length; k++) {
       const names = k === parts.length - 1 ? SENSITIVE_NAMES : SENSITIVE_NAMES.filter((n) => n.startsWith("."));   // 途中の階層はフォルダの名前だけ
-      if (isGlob(uqParts[k]!) && names.some((n) => globMatch(parts[k]!, uqParts[k]!, n))) opaque("グロブが守る名前に当たりうる");
+      if (isGlob(uqParts[k]!) && names.some((n) => globMatch(parts[k]!, uqParts[k]!, n))) {
+        secretByGlob(parts.slice(0, first).join("/") || (text.startsWith("/") ? "/" : "."), lastGlob, st);
+        opaque("グロブが守る名前に当たりうる");
+      }
     }
     p = expandTilde(parts.slice(0, first).join("/") || (text.startsWith("/") ? "/" : "."), st.at.home);
   }
-  const abs = resolve(st.dir, p);
-  const real = realLoose(abs, st.at.b);
-  if (isSecret(abs, real, st.at)) hit(st.acc, "secret");
-  if (isSelfPath(real, st.at)) hit(st.acc, "self");
-  if (glob && uq.split("/").slice(0, -1).some(isGlob) && isSecretAncestor(real, st.at)) hit(st.acc, "secret");   // 途中の階層のグロブは、固定の頭の下を全部読みうる
-  if (write) {
-    if (isOutside(real, st.at)) hit(st.acc, "outside");
-    if (isGuard(abs, real, st.at)) hit(st.acc, "guard");
+  const out: PathInfo[] = [];
+  for (const dir of isAbsolute(p) ? [st.dirs[0]!] : st.dirs) {
+    const abs = resolve(dir, p);
+    const real = realLoose(abs, st.at.b);
+    if (isSecret(abs, real, st.at)) hit(st.acc, "secret");
+    if (isSelfPath(real, st.at)) hit(st.acc, "self");
+    if (glob && !lastGlob && isSecretAncestor(real, st.at)) hit(st.acc, "secret");   // 途中の階層のグロブは、固定の頭の下を全部読みうる
+    if (lastGlob && ((real === "/" && globMatch(lastGlob.pattern, lastGlob.uq, "proc"))
+      || st.at.secrets.some((d) => dirname(d) === real && globMatch(lastGlob.pattern, lastGlob.uq, basename(d))))) hit(st.acc, "secret");
+    if (write) {
+      if (isOutside(real, st.at)) hit(st.acc, "outside");
+      if (isGuard(abs, real, st.at)) hit(st.acc, "guard");
+    }
+    out.push({ abs, real, glob });
   }
-  return { abs, real, glob };
+  return out;
+}
+
+// グロブの当たりうる範囲に秘密の置き場が在るなら secret（opaque に倒す前に、理由を secret にする）。
+// g は最後の階層だけがグロブのときの型。null なら途中の階層がグロブ（固定の頭の下を全部読みうる）。
+function secretByGlob(fixed: string, g: { pattern: string; uq: string } | null, st: State): void {
+  for (const dir of st.dirs) {
+    const real = realLoose(resolve(dir, expandTilde(fixed, st.at.home)), st.at.b);
+    if (!g) { if (isSecretAncestor(real, st.at)) hit(st.acc, "secret"); continue; }
+    if (real === "/" && globMatch(g.pattern, g.uq, "proc")) hit(st.acc, "secret");
+    if (st.at.secrets.some((d) => dirname(d) === real && globMatch(g.pattern, g.uq, basename(d)))) hit(st.acc, "secret");
+  }
 }
 
 // SQL の DROP・TRUNCATE（文の形で。語 1 つの drop は当てない）
@@ -668,30 +720,213 @@ function checkWord(w: Word, st: State): void {
 }
 
 const WRITE_CMDS = ["rm", "mv", "cp", "tee", "ln", "chmod", "chown", "chgrp", "mkdir", "touch", "dd", "truncate", "install", "rmdir", "unlink", "shred"];
-// 通す bash-read（読むだけ・書かない事が引数から分かる物）
-const READ_CMDS = ["ls", "cat", "head", "tail", "wc", "grep", "rg", "pwd", "which", "stat", "du", "df", "date", "sort", "uniq", "cut", "tr",
-  "echo", "printf", "true", "false", "test", "[", "basename", "dirname", "realpath", "file", "diff", "jq", "sleep", "sed"];
-// 引数が展開でも通してよい物（ファイルを読まない）
-const EXPAND_OK = ["echo", "printf", "true", "false", "test", "[", "basename", "dirname", "sleep", "pwd"];
 // xargs の先に来てよい物（標準入力から来る語で命令が変わらない）
 const XARGS_OK = ["grep", "rg", "cat", "head", "tail", "wc", "ls", "echo", "printf", "stat", "file", "basename", "dirname", "realpath", "sort", "uniq", "du", "diff"];
-// 再帰で読む物（先が秘密の置き場の祖先なら secret）
-const GIT_READ = ["status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog"];
-const GIT_BRANCH_OK = ["--show-current", "-a", "--all", "-v", "-vv", "--verbose", "--list", "-r", "--remotes"];
-const GH_READ: Record<string, string[]> = {
-  pr: ["view", "list", "diff", "checks", "status"], issue: ["view", "list", "status"], run: ["view", "list"], repo: ["view"],
-  release: ["view", "list"], workflow: ["view", "list"],
-};
 const MCP_DEPLOY = /deploy|merge|push|publish|delete|destroy|rollback|restart|stop/i;
 const SYSTEMCTL_BAD = ["stop", "restart", "disable", "kill", "mask", "edit", "kill-user", "kill-session", "terminate-user", "terminate-session",
   "poweroff", "reboot", "halt", "isolate", "start", "enable", "link", "daemon-reexec", "set-environment", "import-environment", "try-restart", "reload-or-restart"];
 const SAN_SUBS = ["approve", "deny", "answer", "project", "device"];
 
-// sed の台本が「行を出すだけ」（p の命令だけ）か。
-function sedPrintOnly(script: string): boolean {
-  const addr = String.raw`(?:\d+|\$|\/[^\/]*\/)`;
-  const one = new RegExp(String.raw`^\s*(?:${addr}(?:\s*,\s*${addr})?)?\s*p\s*$`);
-  return script.split(";").filter((s) => s.trim() !== "").every((s) => one.test(s));
+// ---- 通す型: 命令ごとの「通す引数の表」（§5.3）。表に無い引数が 1 つでも在れば通さない（訊く）----
+
+// 位置引数の種類。read = 読むパス、text = パスでない語（型・名前・版）、plus = + で始まる語（date の書式）
+type Kind = "read" | "text" | "plus";
+type ArgSpec = {
+  short?: string;      // 値を取らない短いオプション（束ねてよい: -la）
+  shortVal?: string;   // 値を次の語に取る短いオプション（束の最後に置いてよい: -rn の n は不可、-ne x は可）
+  attach?: string;     // shortVal のうち、値をくっつけて書いてよい物（-n5・-A3）
+  exact?: string[];    // そのままの形で通す語（--all・-vv・-uno）。"=" で終わる物は「= の後に任意の値」
+  longVal?: string[];  // 値を次の語に取る長いオプション（--max-count 5）。= 形は exact に書いた時だけ
+  num?: boolean;       // -20 の形（行の数）
+  pos?: Kind[];        // 前から順の位置引数の種類
+  rest?: Kind;         // それより後の位置引数の種類。無ければ取らない
+  script?: string[];   // これらのオプションが在れば、pos の最初（型・台本）は無い（grep -e・rg --files・sed -e）
+  any?: boolean;       // 語を全部ただの文字として扱う命令（echo など。ファイルを開かない）
+};
+
+const SPECS: Record<string, ArgSpec> = {
+  ls: { short: "1aAbBcCdfFgGhHiklLmnNopqQrRsStuUvxXZ", exact: ["--all", "--almost-all", "--human-readable", "--recursive", "--reverse", "--classify", "--directory",
+    "--color", "--color=auto", "--color=never", "--color=always", "--group-directories-first", "--full-time", "--inode", "--size", "--numeric-uid-gid", "--sort=time", "--sort=size"], rest: "read" },
+  cat: { short: "AbeEnstTuv", exact: ["--number", "--number-nonblank", "--show-all", "--show-ends", "--show-tabs", "--squeeze-blank"], rest: "read" },
+  head: { short: "qvz", shortVal: "nc", attach: "nc", num: true, exact: ["--quiet", "--silent", "--verbose", "--zero-terminated", "--lines=", "--bytes="], longVal: ["--lines", "--bytes"], rest: "read" },
+  tail: { short: "qvz", shortVal: "nc", attach: "nc", num: true, exact: ["--quiet", "--silent", "--verbose", "--zero-terminated", "--lines=", "--bytes="], longVal: ["--lines", "--bytes"], rest: "read" },
+  wc: { short: "clmwL", exact: ["--lines", "--words", "--bytes", "--chars", "--max-line-length"], rest: "read" },
+  grep: { short: "iyvwxcLlnhHsqoEFGPrRzaIUTbZ", shortVal: "emABC", attach: "mABC", script: ["-e", "--regexp"],
+    exact: ["--ignore-case", "--invert-match", "--word-regexp", "--line-regexp", "--count", "--files-with-matches", "--files-without-match", "--line-number",
+      "--no-filename", "--with-filename", "--only-matching", "--quiet", "--silent", "--extended-regexp", "--fixed-strings", "--basic-regexp", "--perl-regexp",
+      "--recursive", "--dereference-recursive", "--text", "--null", "--no-messages", "--color", "--colour", "--color=auto", "--color=never", "--color=always",
+      "--include=", "--exclude=", "--exclude-dir=", "--max-count=", "--context=", "--after-context=", "--before-context="],
+    longVal: ["--regexp", "--include", "--exclude", "--exclude-dir", "--max-count", "--context", "--after-context", "--before-context"], pos: ["text"], rest: "read" },
+  rg: { short: "iSsvwxcnNlHIoFUuLP.ab0p", shortVal: "egtTmABCM", attach: "mABCM", script: ["-e", "--regexp", "--files"],
+    exact: ["--ignore-case", "--smart-case", "--case-sensitive", "--invert-match", "--word-regexp", "--line-regexp", "--count", "--count-matches", "--line-number",
+      "--no-line-number", "--files-with-matches", "--files-without-match", "--files", "--hidden", "--no-ignore", "--no-ignore-vcs", "--fixed-strings",
+      "--only-matching", "--json", "--vimgrep", "--heading", "--no-heading", "--with-filename", "--no-filename", "--multiline", "--follow", "--text",
+      "--color=never", "--color=auto", "--color=always", "--glob=", "--iglob=", "--type=", "--type-not=", "--max-count=", "--max-depth=", "--context=",
+      "--after-context=", "--before-context=", "--sort=path", "--stats", "--pretty"],
+    longVal: ["--regexp", "--glob", "--iglob", "--type", "--type-not", "--max-count", "--max-depth", "--context", "--after-context", "--before-context"], pos: ["text"], rest: "read" },
+  pwd: { short: "LP" },
+  which: { short: "as", rest: "text" },
+  stat: { short: "Lt", shortVal: "c", exact: ["--dereference", "--terse", "--format=", "--printf="], longVal: ["--format", "--printf"], rest: "read" },
+  du: { short: "achkmsbxSL0", shortVal: "d", attach: "d", exact: ["--summarize", "--human-readable", "--all", "--total", "--apparent-size", "--max-depth="], longVal: ["--max-depth"], rest: "read" },
+  df: { short: "ahHiklPT", exact: ["--human-readable", "--print-type", "--inodes", "--all", "--local"], rest: "read" },
+  date: { short: "uRI", shortVal: "d", exact: ["--utc", "--universal", "--rfc-email", "--iso-8601", "--iso-8601=date", "--iso-8601=seconds", "--iso-8601=ns",
+    "--rfc-3339=date", "--rfc-3339=seconds", "--rfc-3339=ns", "--date=", "-Iseconds", "-Idate", "-Ins"], longVal: ["--date"], pos: ["plus"] },
+  sort: { short: "bdfgiMhnRrsuVcCz", shortVal: "kt", attach: "kt", exact: ["--numeric-sort", "--reverse", "--unique", "--human-numeric-sort", "--version-sort",
+    "--ignore-case", "--stable", "--general-numeric-sort", "--month-sort", "--check", "--ignore-leading-blanks", "--dictionary-order", "--zero-terminated",
+    "--key=", "--field-separator="], longVal: ["--key", "--field-separator"], rest: "read" },
+  uniq: { short: "cdDiuz", shortVal: "fsw", attach: "fsw", exact: ["--count", "--repeated", "--unique", "--ignore-case", "--zero-terminated"], pos: ["read"] },
+  cut: { short: "snz", shortVal: "bcdf", attach: "bcdf", exact: ["--complement", "--only-delimited", "--zero-terminated", "--fields=", "--delimiter=", "--characters=",
+    "--bytes=", "--output-delimiter="], longVal: ["--fields", "--delimiter", "--characters", "--bytes"], rest: "read" },
+  tr: { short: "cCdst", pos: ["text", "text"] },
+  realpath: { short: "emsqLPz", exact: ["--relative-to=", "--relative-base=", "--canonicalize-existing", "--canonicalize-missing", "--no-symlinks", "--quiet"], rest: "read" },
+  file: { short: "bLhiNk", exact: ["--brief", "--mime", "--mime-type", "--mime-encoding", "--dereference", "--no-dereference", "--keep-going"], rest: "read" },
+  diff: { short: "uqiwbBaNsEtpyr", shortVal: "U", attach: "U", exact: ["--unified", "--unified=", "--brief", "--ignore-case", "--ignore-all-space", "--ignore-space-change",
+    "--ignore-blank-lines", "--recursive", "--new-file", "--text", "--side-by-side", "--report-identical-files", "--color", "--color=auto", "--color=never", "--color=always"],
+    pos: ["read", "read"] },
+  sed: { short: "nErsz", shortVal: "e", script: ["-e"], pos: ["text"], rest: "read" },
+  echo: { any: true }, printf: { any: true }, true: { any: true }, false: { any: true }, test: { any: true }, "[": { any: true },
+  basename: { any: true }, dirname: { any: true }, sleep: { any: true },
+};
+SPECS.egrep = SPECS.grep!;
+SPECS.fgrep = SPECS.grep!;
+
+// git の読むだけの副コマンド（大域オプションの後の語の並びで引く）
+const GIT_DIFF_SHORT = "pRwbsuMc";
+const GIT_DIFF_EXACT = ["--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--color", "--no-color", "--color=always", "--color=never", "--color=auto",
+  "--word-diff", "--check", "--patch", "--no-patch", "--minimal", "--patience", "--histogram", "--ignore-all-space", "--ignore-space-change", "--no-ext-diff",
+  "--no-textconv", "--raw", "--summary", "--compact-summary", "--stat=", "--unified=", "--diff-filter=", "--relative", "--abbrev", "--full-index", "--no-renames",
+  "--find-renames"];
+const GIT_SPECS: Record<string, ArgSpec> = {
+  status: { short: "sbvz", exact: ["--short", "--branch", "--porcelain", "--porcelain=v1", "--porcelain=v2", "--long", "--verbose", "--ignored", "--show-stash",
+    "--untracked-files=no", "--untracked-files=normal", "--untracked-files=all", "-uno", "-unormal", "-uall", "--ignore-submodules", "--ignore-submodules=all",
+    "--ignore-submodules=dirty", "--ignore-submodules=untracked", "--ahead-behind", "--no-ahead-behind"], rest: "read" },
+  diff: { short: GIT_DIFF_SHORT, shortVal: "U", attach: "U", exact: [...GIT_DIFF_EXACT, "--cached", "--staged", "--merge-base", "--exit-code", "--quiet"], rest: "read" },
+  log: { short: GIT_DIFF_SHORT + "m", shortVal: "n", attach: "n", num: true,
+    exact: [...GIT_DIFF_EXACT, "--oneline", "--graph", "--all", "--decorate", "--no-decorate", "--reverse", "--first-parent", "--no-merges", "--merges",
+      "--abbrev-commit", "--follow", "--pretty", "--format=", "--pretty=", "--since=", "--until=", "--after=", "--before=", "--author=", "--committer=", "--grep=",
+      "--max-count=", "--date=", "--skip=", "--branches", "--tags", "--remotes", "--left-right", "--cherry-pick", "--boundary", "--source"],
+    longVal: ["--author", "--grep", "--since", "--until", "--max-count"], rest: "read" },
+  show: { short: GIT_DIFF_SHORT, exact: [...GIT_DIFF_EXACT, "--oneline", "--format=", "--pretty=", "--quiet", "--abbrev-commit", "--decorate"], rest: "read" },
+  "rev-parse": { short: "q", exact: ["--show-toplevel", "--git-dir", "--abbrev-ref", "--short", "--short=", "--is-inside-work-tree", "--show-prefix", "--verify",
+    "--absolute-git-dir", "--show-cdup", "--git-common-dir", "--symbolic-full-name", "--quiet"], rest: "text" },
+  "ls-files": { short: "comdsiukz", exact: ["--others", "--cached", "--modified", "--deleted", "--stage", "--exclude-standard", "--full-name", "--error-unmatch",
+    "--directory", "--ignored", "--unmerged", "--killed"], rest: "read" },
+  blame: { short: "lstwfnecM", shortVal: "L", attach: "L", exact: ["--porcelain", "--line-porcelain", "--show-email", "--show-name", "--show-number", "--root", "--date="], rest: "read" },
+  describe: { exact: ["--tags", "--all", "--always", "--long", "--abbrev=", "--dirty", "--exact-match", "--first-parent", "--contains"], rest: "text" },
+  shortlog: { short: "sne", exact: ["--summary", "--numbered", "--email", "--all", "--no-merges", "--since=", "--until="], rest: "text" },
+  branch: { short: "avr", exact: ["--show-current", "--all", "--verbose", "--list", "--remotes", "--merged", "--no-merged"] },
+  remote: { short: "v", exact: ["--verbose"] },
+  "stash list": {},
+  "worktree list": { short: "v", exact: ["--porcelain", "--verbose"] },
+};
+
+// gh の読むだけの副コマンド（gh <sub> <sub2> の後の引数）。--web・--watch は表に無い（訊く）
+const GH_READ: Record<string, string[]> = {
+  pr: ["view", "list", "diff", "checks", "status"], issue: ["view", "list", "status"], run: ["view", "list"], repo: ["view"],
+  release: ["view", "list"], workflow: ["view", "list"],
+};
+const GH_SPEC: ArgSpec = {
+  shortVal: "RLqtA",
+  exact: ["--comments", "--log", "--log-failed", "--exit-status", "--name-only", "--patch", "--required", "--json=", "--jq=", "--limit=", "--state=", "--repo="],
+  longVal: ["--json", "--jq", "--template", "--limit", "--state", "--author", "--label", "--assignee", "--search", "--base", "--head", "--repo", "--job",
+    "--attempt", "--workflow", "--branch", "--user", "--status", "--event"],
+  rest: "text",
+};
+
+type ReadArgs = { opts: string[]; vals: Map<string, string[]>; pos: { kind: Kind; w: Word }[] };
+
+// 引数を表で読む。表に無い引数が在れば null。opts は読んだオプション（値は含めない。-la は -l・-a に開く）。
+function readArgs(spec: ArgSpec, ws: Word[]): ReadArgs | null {
+  const opts: string[] = [];
+  const vals = new Map<string, string[]>();
+  const val = (o: string, v: string): void => { vals.set(o, [...(vals.get(o) ?? []), v]); };
+  const raw: Word[] = [];
+  let dd = false;
+  for (let i = 0; i < ws.length; i++) {
+    const w = ws[i]!;
+    const t = w.text;
+    if (dd || !t.startsWith("-") || t === "-") { raw.push(w); continue; }
+    if (t === "--") { dd = true; continue; }
+    if (spec.exact?.includes(t)) { opts.push(t); continue; }
+    const eq = t.indexOf("=");
+    if (eq > 0 && spec.exact?.includes(t.slice(0, eq + 1))) { opts.push(t.slice(0, eq)); continue; }
+    if (spec.longVal?.includes(t)) {
+      if (++i >= ws.length) return null;
+      opts.push(t);
+      val(t, ws[i]!.text);
+      continue;
+    }
+    if (t.startsWith("--")) return null;
+    if (spec.num && /^-\d+$/.test(t)) continue;
+    for (let k = 1; k < t.length; k++) {
+      const c = t[k]!;
+      if (spec.short?.includes(c)) { opts.push(`-${c}`); continue; }
+      if (!spec.shortVal?.includes(c)) return null;
+      opts.push(`-${c}`);
+      if (k < t.length - 1) {
+        if (!spec.attach?.includes(c)) return null;
+        val(`-${c}`, t.slice(k + 1));
+        break;
+      }
+      if (++i >= ws.length) return null;
+      val(`-${c}`, ws[i]!.text);
+    }
+  }
+  const kinds = [...(spec.pos ?? [])];
+  if (spec.script?.some((o) => opts.includes(o))) kinds.shift();
+  const pos: { kind: Kind; w: Word }[] = [];
+  for (const [k, w] of raw.entries()) {
+    const kind = kinds[k] ?? spec.rest;
+    if (!kind) return null;
+    if (kind === "plus" && !w.text.startsWith("+")) return null;
+    pos.push({ kind, w });
+  }
+  return { opts, vals, pos };
+}
+
+// sed の台本が、番地と p・q・d・= と s///（フラグは g・p・I・数だけ）の並びか。
+function sedSafe(script: string): boolean {
+  const n = script.length;
+  let i = 0;
+  const addr = (): boolean => {
+    const c = script[i];
+    if (c !== undefined && /\d/.test(c)) { while (i < n && /\d/.test(script[i]!)) i++; return true; }
+    if (c === "$") { i++; return true; }
+    if (c === "/") {
+      i++;
+      while (i < n && script[i] !== "/") { if (script[i] === "\\") i++; if (script[i] === "\n") return false; i++; }
+      if (i >= n) return false;
+      i++;
+      return true;
+    }
+    return false;
+  };
+  const part = (d: string): boolean => {   // s の区切り d までを読む
+    while (i < n && script[i] !== d) { if (script[i] === "\\") i++; if (script[i] === "\n") return false; i++; }
+    if (i >= n) return false;
+    i++;
+    return true;
+  };
+  for (;;) {
+    while (i < n && /[\s;]/.test(script[i]!)) i++;
+    if (i >= n) return true;
+    if (addr()) {
+      while (script[i] === " ") i++;
+      if (script[i] === ",") { i++; while (script[i] === " ") i++; if (!addr()) return false; }
+      while (script[i] === " ") i++;
+    }
+    const c = script[i];
+    if (c === undefined) return false;
+    if ("pqd=".includes(c)) i++;
+    else if (c === "s") {
+      const d = script[i + 1];
+      if (d === undefined || /[\s\\\n;]/.test(d)) return false;
+      i += 2;
+      if (!part(d) || !part(d)) return false;
+      while (i < n && /[gpI0-9]/.test(script[i]!)) i++;
+    } else return false;
+    if (i < n && !/[\s;]/.test(script[i]!)) return false;
+  }
 }
 
 // 区切りを 1 つ読む。通せる形なら true（must は st.acc に足す）。
@@ -703,6 +938,9 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   // 前に置いた VAR=値 の数（値の展開はここだけ許す）
   let lead = 0;
   while (lead < ws.length && isAssign(ws[lead]!)) lead++;
+  // 環境変数の展開は、値が読めず、秘密を外へ出しうる（$PWD・$HOME は切る時に置き換えた）
+  if (ws.some((w) => w.env) || seg.redirs.some((r) => r.target.env)) opaque("環境変数の展開");
+  if (st.cdSeen && ws.some((w) => w.pwd)) opaque("cd の後の $PWD");
   for (const w of ws) if (w.lit) checkWord(w, st);
   if (touchesSelf(ws.map((w) => w.text), st.at.port)) hit(acc, "self");
 
@@ -715,8 +953,8 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     if (t === "/dev/null") continue;
     if (r.op === "<") { checkPath(t, r.target.uq, st, false); continue; }
     // 出力の付け替えは Edit と同じ規則（cwd の中・guard でない）
-    const info = checkPath(t, r.target.uq, st, true);
-    if (!info || info.glob || !under(info.real, st.at.cwd) || isGuard(info.abs, info.real, st.at) || !st.editInCwd) redirOk = false;
+    const infos = checkPath(t, r.target.uq, st, true);
+    if (!st.editInCwd || infos.some((info) => info.glob || !under(info.real, st.at.cwd) || isGuard(info.abs, info.real, st.at))) redirOk = false;
   }
 
   // 包みを剥がす（must を探すため）
@@ -780,8 +1018,14 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   if (name === "cd" || name === "pushd") {
     const to = texts.find((t) => t === "-" || !t.startsWith("-"));
     if (to === "-") opaque("cd -");
-    st.dir = to === undefined ? st.at.home : resolve(st.dir, expandTilde(to, st.at.home));
-    return !wrapped && redirOk && !nonLit && under(realLoose(st.dir, st.at.b), st.at.cwd);
+    if (nonLit) opaque("cd の先が読めない");
+    // cd は失敗しうるし、| や & の先では効かない。後ろの区切りは、元の場所と移った先の全部で見る
+    const next = to === undefined ? [st.at.home] : st.dirs.map((d) => resolve(d, expandTilde(to, st.at.home)));
+    const inside = next.every((d) => under(realLoose(d, st.at.b), st.at.cwd));
+    for (const d of next) if (!st.dirs.includes(d)) st.dirs.push(d);
+    if (st.dirs.length > 32) opaque("cd が多い");
+    st.cdSeen = true;
+    return !wrapped && redirOk && inside;
   }
   if (name === "popd") opaque("popd");
 
@@ -804,6 +1048,7 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     const g = read.globals.map((w) => w.text);
     if (g.some((t) => /^-c/.test(t) || t === "--config-env" || t.startsWith("--config-env=") || t.startsWith("--exec-path="))) hit(acc, "exec");
     if (g.some((t) => GIT_MOVE.includes(t.split("=")[0]!))) notPass = true;   // 場所を差し替えた git は通さない
+    if (g.some((t) => t === "-p" || longIs(t, "paginate"))) notPass = true;   // ページャを走らせる
     if (read.rest.length && rest[0] !== sub) opaque("git の副コマンドが読めない");
     if (after.some((t) => longIs(t, "exec") || longIs(t, "upload-pack") || longIs(t, "receive-pack"))) hit(acc, "exec");
     if (sub === "rebase" && after.some((t) => shortHas(t, "x"))) hit(acc, "exec");
@@ -843,6 +1088,7 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     if (sub === "workflow" && sub2 === "run") hit(acc, "deploy");
     if (sub === "release" && sub2 === "create") hit(acc, "deploy");
     if (sub === "repo" && sub2 === "delete") hit(acc, "deploy", true);
+    if (after.some((t) => longIs(t, "web") || (sub2 === "view" && shortHas(t, "w")))) notPass = true;   // ブラウザを開く（許可の組にも当てない）
   } else if (name === "npm" || name === "pnpm" || name === "yarn") {
     if (sub === "npm" && sub2 === "publish") hit(acc, "deploy");
     if ((sub === "run" || sub === "run-script") && sub2 !== undefined && /^deploy/.test(sub2)) hit(acc, "deploy");
@@ -891,58 +1137,91 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   });
   // 再帰で読む物の先が、秘密の置き場の祖先なら secret（cwd の中は当たらない）
   const recursive =
-    ((name === "grep" || name === "egrep" || name === "fgrep") && texts.some((t) => shortHas(t, "rR") || longIs(t, "recursive") || longIs(t, "dereference-recursive") || /^--directories=recurse/.test(t)))
+    (["grep", "egrep", "fgrep"].includes(name) && texts.some((t) => shortHas(t, "rR") || longIs(t, "recursive") || longIs(t, "dereference-recursive") || t.includes("recurse")))
     || name === "rgrep" || name === "rg" || name === "find" || name === "tree"
     || (name === "du" && texts.some((t) => shortHas(t, "a") || longIs(t, "all")))
-    || (name === "ls" && texts.some((t) => shortHas(t, "R") || longIs(t, "recursive")));
+    || (name === "ls" && texts.some((t) => shortHas(t, "R") || longIs(t, "recursive")))
+    || (name === "diff" && texts.some((t) => shortHas(t, "r") || longIs(t, "recursive")))
+    || (name === "git" && sub === "diff" && after.some((t) => longIs(t, "no-index")));
   if (recursive) {
-    const targets = positional(texts);
+    const targets = positional(name === "git" ? after : texts);
     if (targets.length === 0 || name === "grep" || name === "rg") targets.push(".");
     for (const t of targets) {
       const fixed = t.split("/").filter((x, k, a) => !a.slice(0, k + 1).some((y) => isGlob(y))).join("/") || (t.startsWith("/") ? "/" : ".");   // グロブより前の固定の頭
-      const abs = resolve(st.dir, expandTilde(fixed, st.at.home));
-      if (isSecretAncestor(realLoose(abs, st.at.b), st.at)) hit(acc, "secret");
+      for (const dir of st.dirs) {
+        if (isSecretAncestor(realLoose(resolve(dir, expandTilde(fixed, st.at.home)), st.at.b), st.at)) hit(acc, "secret");
+      }
     }
   }
-  // 読むだけの命令の中で、書く・走らせるオプション
-  if (name === "sort" && texts.some((t) => t === "-o" || longIs(t, "output") || /^-o./.test(t) || longIs(t, "compress-program"))) notPass = true;
-  if (name === "uniq" && positional(texts).length > 1) notPass = true;
+
+  // 読む命令の中で、書く・走らせるオプション（許可の組にも当てない）。書く先は Edit と同じに見る
+  const writeTo = (t: string | undefined): void => { if (t !== undefined) checkPath(t, t, st, true); };
+  if (name === "sort") {
+    texts.forEach((t, k) => {
+      if (t === "-o" || longIs(t, "output")) { notPass = true; writeTo(t.includes("=") ? t.slice(t.indexOf("=") + 1) : texts[k + 1]); }
+      else if (/^-[^-]*o/.test(t)) { notPass = true; const at = t.indexOf("o"); writeTo(at < t.length - 1 ? t.slice(at + 1) : texts[k + 1]); }
+      if (longIs(t, "compress-program")) notPass = true;
+    });
+  }
+  if (name === "uniq" && positional(texts).length > 1) { notPass = true; writeTo(positional(texts)[1]); }
   if (name === "file" && texts.some((t) => shortHas(t, "C") || longIs(t, "compile"))) notPass = true;
-  if (name === "jq" && texts.some((t) => t === "-f" || longIs(t, "from-file"))) notPass = true;
   if (name === "date" && texts.some((t) => shortHas(t, "s") || longIs(t, "set"))) notPass = true;
   if (name === "sed") {
+    const inPlace = texts.some((t) => /^-[^-]*i/.test(t) || longIs(t, "in-place"));
+    if (inPlace) for (const t of positional(texts)) writeTo(t);
     const scripts: string[] = [];
     texts.forEach((t, k) => { if (t === "-e" || longIs(t, "expression")) scripts.push(t.includes("=") ? t.slice(t.indexOf("=") + 1) : texts[k + 1] ?? ""); });
     if (scripts.length === 0) { const p = positional(texts)[0]; if (p !== undefined) scripts.push(p); }
-    const quiet = texts.some((t) => t === "-n" || longIs(t, "quiet") || longIs(t, "silent"));
-    const bad = texts.some((t) => /^-[^-]*[if]/.test(t) || longIs(t, "in-place") || longIs(t, "file"));
-    if (!quiet || bad || scripts.length === 0 || !scripts.every(sedPrintOnly)) notPass = true;
+    if (inPlace || texts.some((t) => /^-[^-]*f/.test(t) || longIs(t, "file")) || !scripts.every(sedSafe)) notPass = true;
   }
 
   if (wrapped || !redirOk || notPass) return false;
-  if (nonLit) return EXPAND_OK.includes(name);
-  // 許可の組（読んだ後の語の並びの接頭辞）
+  // 許可の組（読んだ後の語の並びの接頭辞）。足した語が走らせる物を差し替えるなら当てない
   const norm = [name, ...rest];
-  if (st.items.some((item) => item.length > 0 && item.length <= norm.length && item.every((x, k) => x === norm[k]))) {
+  const globals = read.globals.map((w) => w.text);
+  if (!nonLit && st.items.some((item) => item.length > 0 && item.length <= norm.length && item.every((x, k) => x === norm[k])
+    && !policyBlocked([...globals, ...norm.slice(item.length)], st))) {
     acc.usedPolicy = true;
     return true;
   }
-  // 通す bash-read
-  if (READ_CMDS.includes(name)) return true;
+  // 通す型（命令ごとの通す引数の表）
   if (name === "git") {
-    if (sub !== undefined && GIT_READ.includes(sub)) return true;
-    if (sub === "branch") return after.every((t) => GIT_BRANCH_OK.includes(t));
-    if (sub === "remote") return after.every((t) => t === "-v" || t === "--verbose");
-    if ((sub === "stash" || sub === "worktree") && sub2 === "list" && after.length === 1) return true;
-    return false;
+    if (sub === undefined) return false;
+    const two = sub === "stash" || sub === "worktree";
+    const spec = GIT_SPECS[two ? `${sub} ${rest[1]}` : sub];
+    return spec !== undefined && readArgs(spec, read.rest.slice(two ? 2 : 1)) !== null;
   }
-  if (name === "gh" && sub !== undefined && sub2 !== undefined && GH_READ[sub]?.includes(sub2)) return true;
-  return false;
+  if (name === "gh") {
+    if (sub === undefined || !GH_READ[sub]?.includes(rest[1] ?? "")) return false;
+    return readArgs(GH_SPEC, read.rest.slice(2)) !== null;
+  }
+  const spec = SPECS[name];
+  if (!spec) return false;
+  if (spec.any) return !(name === "printf" && texts[0]?.startsWith("-v"));   // printf -v は変数に書く
+  if (nonLit) return false;
+  const r = readArgs(spec, args);
+  if (!r) return false;
+  if (name === "sed") {
+    const scripts = r.vals.get("-e") ?? r.pos.filter((p) => p.kind === "text").map((p) => p.w.text);
+    return scripts.length > 0 && scripts.every(sedSafe);
+  }
+  return true;
+}
+
+// 許可の組に足した語のうち、走らせる物を差し替える語（§5.4）。在れば項目を当てずに訊く。
+const POLICY_BAD = ["--eval", "--require", "--import", "--loader", "--userconfig", "--script-shell"];
+function policyBlocked(words: string[], st: State): boolean {
+  return words.some((t, k) => {
+    if (POLICY_BAD.some((b) => t.includes(b))) return true;   // --node-options=--require=… の中も
+    if (/^-[^-]/.test(t) && /[ecr]/.test(t.slice(1))) return true;   // -e・-c・-r（束とくっつき形も）
+    const v = t === "-f" || t === "--prefix" ? words[k + 1] : /^-f./.test(t) ? t.slice(2) : t.startsWith("--prefix=") ? t.slice(9) : undefined;
+    return v !== undefined && st.dirs.some((d) => !under(realLoose(resolve(d, expandTilde(v, st.at.home)), st.at.b), st.at.cwd));   // cwd の外（/tmp も）
+  });
 }
 
 function reparse(src: string, st: State, depth: number): void {
   if (depth + 1 > MAX_DEPTH) opaque("入れ子が深い");
-  for (const seg of parseBash(src, depth + 1)) analyzeSeg(seg, st, depth + 1);
+  for (const seg of parseBash(src, depth + 1, st.vars)) analyzeSeg(seg, st, depth + 1);
 }
 
 // policy.bash_allow の 1 項目を、読んだ後の語の並びにする。1 つの命令の直書きの語だけでなければ null。
@@ -965,7 +1244,7 @@ function analyzeBash(command: string, st: State): boolean {
   let any = false;
   try {
     if (command.length > MAX_COMMAND) opaque("命令が長い");
-    for (const seg of parseBash(command)) {
+    for (const seg of parseBash(command, 0, st.vars)) {
       any = true;
       if (!analyzeSeg(seg, st, 0)) all = false;
     }
@@ -982,7 +1261,7 @@ function analyzeBash(command: string, st: State): boolean {
 const READ_TOOLS = ["Read", "Glob", "Grep", "LSP", "TodoWrite", "ToolSearch", "WebSearch", "Agent", "EnterPlanMode", "ExitPlanMode"];
 const EDIT_TOOLS = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
 // tools_allow に入っていても使わない（丸ごとの許可・命令を受ける道具。保存は 422）
-export const BLANKET_TOOLS = ["Bash", ...EDIT_TOOLS, "Monitor", "Agent", "Task"];
+export const BLANKET_TOOLS = ["Bash", ...EDIT_TOOLS, "Monitor", "Agent", "Task", "CronCreate", "RemoteTrigger", "Workflow", "SendMessage", "Skill"];
 export function isBlanketTool(name: string): boolean {
   return BLANKET_TOOLS.includes(name) || name.startsWith("Task") || name.includes("*");
 }
@@ -1010,7 +1289,7 @@ function strings(v: unknown): { key: string; value: string }[] {
 
 function fileTarget(p: unknown, st: State): { abs: string; real: string } | null {
   if (typeof p !== "string" || p === "") return null;
-  const abs = resolve(st.dir, expandTilde(p, st.at.home));
+  const abs = resolve(st.dirs[0]!, expandTilde(p, st.at.home));
   return { abs, real: realLoose(abs, st.at.b) };
 }
 
@@ -1069,7 +1348,7 @@ function judgeInner(req: JudgeInput, env: RuleEnv): Verdict {
   const policy = req.policy && typeof req.policy === "object" ? req.policy : {};
   const items = (Array.isArray(policy.bash_allow) ? policy.bash_allow : [])
     .map((x) => (typeof x === "string" ? policyWords(x) : null)).filter((x): x is string[] => x !== null && itemShapeProblem(x) === null);
-  const st: State = { at, acc, dir: at.cwd, items, editInCwd: policy.edit_in_cwd !== false, words: 0 };
+  const st: State = { at, acc, dirs: [at.cwd], cdSeen: false, vars: { PWD: at.cwd, HOME: env.home }, items, editInCwd: policy.edit_in_cwd !== false, words: 0 };
   const tool = req.tool;
   const input = req.input ?? {};
   const toolsAllow = (Array.isArray(policy.tools_allow) ? policy.tools_allow : []).filter((t) => typeof t === "string" && !isBlanketTool(t));

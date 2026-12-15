@@ -5,7 +5,8 @@ import { after, test } from "node:test";
 import type { Policy } from "../../src/ports.ts";
 import { judge, mustAsk, parseBash, type RuleEnv, type Verdict } from "../../src/approvals/rules.ts";
 import { makeTmpDir } from "../helpers/tmp-db.ts";
-import { BASH_CASES, TOOL_CASES } from "./cases.ts";
+import { bashItemProblem, effectivePolicy, toolItemProblem } from "../../src/approvals/policy.ts";
+import { BASH_CASES, BASH_CASES_2, ITEM_422, ITEM_OK, POLICY_CASES, TOOL_CASES, TOOL_CASES_2, TOOL_ITEM_422, TOOL_ITEM_OK } from "./cases.ts";
 
 const tmp = makeTmpDir();
 after(() => tmp.cleanup());
@@ -49,9 +50,35 @@ test(`Bash の表（${BASH_CASES.length} 件）: 必ず訊く・opaque・通す�
   assert.deepEqual(bad, []);
 });
 
-test(`道具の表（${TOOL_CASES.length} 件）`, () => {
+test(`Bash の表 2（${BASH_CASES_2.length} 件）: p7 の探りと、通す命令ごとの表に無い引数 3 つ`, () => {
   const bad: string[] = [];
-  for (const [name, input, want] of TOOL_CASES) {
+  for (const [cmd, want] of BASH_CASES_2) {
+    const got = b(place(cmd));
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
+  }
+  assert.deepEqual(bad, []);
+  const notIn = BASH_CASES_2.slice(BASH_CASES_2.findIndex(([c]) => c === "ls --zzz"));
+  assert.ok(notIn.length >= 3 * 39);
+  for (const [cmd, want] of notIn) assert.notEqual(want.slice(0, 5), "PASS:", cmd);
+});
+
+test(`許可の組の項目（p8）と、全部を入れた policy での判定（${POLICY_CASES.length} 件）`, () => {
+  const bad: string[] = [];
+  for (const it of ITEM_OK) if (bashItemProblem(it, env) !== null) bad.push(`保存できるはず: ${it}`);
+  for (const it of ITEM_422) if (bashItemProblem(it, env) === null) bad.push(`422 のはず: ${it}`);
+  for (const it of TOOL_ITEM_OK) if (toolItemProblem(it, env) !== null) bad.push(`保存できるはず: ${it}`);
+  for (const it of TOOL_ITEM_422) if (toolItemProblem(it, env) === null) bad.push(`422 のはず: ${it}`);
+  const eff = effectivePolicy({ bash_allow: [...ITEM_OK, "git rebase", "git config", "git"], tools_allow: ["WebFetch", "Skill", "mcp__x__run_command", "Monitor"] }, env);
+  for (const [cmd, want] of POLICY_CASES) {
+    const got = b(place(cmd), eff);
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test(`道具の表（${TOOL_CASES.length + TOOL_CASES_2.length} 件）`, () => {
+  const bad: string[] = [];
+  for (const [name, input, want] of [...TOOL_CASES, ...TOOL_CASES_2]) {
     const got = t(name, JSON.parse(place(input)));
     if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
   }
@@ -231,7 +258,7 @@ test("12・13: 通す型に足した物と、単純な展開・グロブ", () =>
   const cases: [string, string][] = [
     ["cat a | sort | uniq -c", "PASS:bash-read"], ["cut -d, -f1 a | tr a b", "PASS:bash-read"], ["echo done", "PASS:bash-read"], ["printf '%s\\n' x", "PASS:bash-read"],
     ["test -f x && echo y", "PASS:bash-read"], ["[ -d src ]", "PASS:bash-read"], ["basename a/b", "PASS:bash-read"], ["realpath src", "PASS:bash-read"],
-    ["file src/a.ts", "PASS:bash-read"], ["diff a b", "PASS:bash-read"], ["jq . a.json", "PASS:bash-read"], ["sleep 1", "PASS:bash-read"],
+    ["file src/a.ts", "PASS:bash-read"], ["diff a b", "PASS:bash-read"], ["jq . a.json", "ask:default"], ["sleep 1", "PASS:bash-read"],
     ["sed -n '1,5p' f", "PASS:bash-read"], ["sed -n '/x/p' f", "PASS:bash-read"], ["git branch", "PASS:bash-read"], ["git branch -a", "PASS:bash-read"],
     ["git remote -v", "PASS:bash-read"], ["gh run list", "PASS:bash-read"], ["gh run view 1", "PASS:bash-read"], ["cd src && ls", "PASS:bash-read"],
     ["ls > out.txt", "PASS:bash-read"], ["ls >> out.txt", "PASS:bash-read"], ["echo \"$PWD\"", "PASS:bash-read"], ["echo $HOME", "PASS:bash-read"],
@@ -240,7 +267,7 @@ test("12・13: 通す型に足した物と、単純な展開・グロブ", () =>
     ["sed -i s/a/b/ f", "ask:default"], ["sed 'e x' f", "ask:default"], ["sed -n 'w out' f", "ask:default"], ["sed -n '1p;e x' f", "ask:default"],
     ["jq -f prog.jq a", "ask:default"], ["sort -o out a", "ask:default"], ["uniq a out", "ask:default"], ["date -s 2020-01-01", "ask:default"],
     ["git branch new", "ask:default"], ["git remote add x y", "ask:default"], ["cd /tmp && ls", "ask:default"], ["ls > .git/x", "MUST:guard"],
-    ["ls > /etc/x", "MUST:outside"], ["cat \"$f\"", "ask:default"], ["ls $X", "ask:default"], ["cat $HOME/.ssh/id", "ask:default"],
+    ["ls > /etc/x", "MUST:outside"], ["cat \"$f\"", "MUST:opaque"], ["ls $X", "MUST:opaque"], ["cat $HOME/.ssh/id", "MUST:secret"],
     ["$X", "MUST:opaque"], ["cp a $X", "MUST:opaque"], ["git log $X", "MUST:opaque"], ["cat ~/.config/*/hosts.yml", "MUST:secret"],
     ["ls > out.txt", "ask:default"],   // edit_in_cwd=false は下で
   ];
