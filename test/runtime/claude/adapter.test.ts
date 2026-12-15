@@ -1,0 +1,310 @@
+// Claude のアダプタ。SDK の query と spawn を差し替えて、ネットワークもサインインも使わずに回す。
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { HookCallback, Options, PermissionResult, SDKMessage, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
+import type { Scopes } from "../../../src/ports.ts";
+import { APPEND, ClaudeRuntime, type QueryFn, type SpawnFn } from "../../../src/runtime/claude/adapter.ts";
+import type { Event, TurnSpec } from "../../../src/runtime/types.ts";
+
+// ---- 偽物 ----
+
+type Ctx = {
+  options: Options;
+  // Claude Code の許可の流れを模す: PreToolUse の呼び戻し → ask なら canUseTool。何も返らず allow の設定に当たれば canUseTool を呼ばずに通す
+  tool(name: string, input: Record<string, unknown>, o?: { allowedBySettings?: boolean; id?: string }): Promise<PermissionResult | null | "allowed-by-settings">;
+  killed: Promise<void>;   // scope が止められた（子が SIGTERM を受けた）
+};
+type Script = (ctx: Ctx) => AsyncGenerator<unknown>;
+
+function harness(script: Script, o: { forceAsk?: TurnSpec["forceAsk"]; parentEnv?: Record<string, string>; lateSpawn?: boolean } = {}) {
+  const stops: string[] = [];
+  const logs: string[] = [];
+  const abortedAtStop: boolean[] = [];   // scope を止めた時に、abort が先に済んでいたか
+  const spawns: { command: string; args: string[]; env: Record<string, string> }[] = [];
+  let kill: () => void = () => {};
+  const killed = new Promise<void>((r) => (kill = r));
+  const scopes: Scopes = { list: async () => [], stop: async (u) => { stops.push(u); abortedAtStop.push(seen.at(-1)?.abortController?.signal.aborted ?? false); kill(); } };
+  const spawn: SpawnFn = (command, args, so) => (spawns.push({ command, args, env: so.env }), {} as SpawnedProcess);
+  const seen: Options[] = [];
+  const query: QueryFn = ({ options }) => {
+    seen.push(options);
+    // SDK は子を起こす時に options.env に自分の印を足して spawn に渡す（lateSpawn なら台本が自分で起こす）
+    if (!o.lateSpawn) options.spawnClaudeCodeProcess!({ command: "/x/claude", args: ["--output-format", "stream-json"], cwd: options.cwd, env: { ...options.env, CLAUDE_CODE_ENTRYPOINT: "sdk-ts" }, signal: new AbortController().signal });
+    const ctx: Ctx = {
+      options,
+      killed,
+      async tool(name, input, t = {}) {
+        const id = t.id ?? `toolu_${name}`;
+        const hook = options.hooks!.PreToolUse![0]!.hooks[0] as HookCallback;
+        const out = await hook({ hook_event_name: "PreToolUse", tool_name: name, tool_input: input, tool_use_id: id, session_id: "c1", transcript_path: "", cwd: "/w" } as never, id, { signal: new AbortController().signal });
+        const ask = (out as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision === "ask";
+        if (!ask && t.allowedBySettings) return "allowed-by-settings";
+        return options.canUseTool!(name, input, { signal: new AbortController().signal, toolUseID: id, requestId: `req_${id}` });
+      },
+    };
+    return script(ctx) as AsyncIterable<SDKMessage>;
+  };
+  const rt = new ClaudeRuntime({
+    scopes, limits: { memoryMax: "2G", tasksMax: 256 }, query, spawn,
+    parentEnv: o.parentEnv ?? { PATH: "/usr/bin" }, log: (l) => logs.push(l),
+  });
+  const spec: TurnSpec = {
+    turnId: "t1", sessionId: "s1", cwd: "/w", model: null, effort: null, conversationId: null,
+    prompt: "やって", env: { SAN_TURN: "t1" }, unit: "san-sv1-t1.scope", forceAsk: o.forceAsk ?? (() => false),
+  };
+  return { rt, spec, stops, spawns, seen, logs, abortedAtStop };
+}
+
+// SDK の生の形
+const init = { type: "system", subtype: "init", session_id: "c1" };
+const text = (t: string) => ({ type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "text", text: t }] } });
+const toolUse = (id: string, name: string, input: Record<string, unknown>) => ({ type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "tool_use", id, name, input }] } });
+const toolResult = (id: string, isError = false) => ({ type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: id, is_error: isError, content: "out" }] } });
+const rateLimit = (status: string, resetsAt?: number) => ({ type: "rate_limit_event", rate_limit_info: { status, ...(resetsAt ? { resetsAt } : {}), rateLimitType: "seven_day" } });
+const success = { type: "result", subtype: "success", is_error: false, result: "済", num_turns: 2, duration_ms: 900, session_id: "c1", usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, modelUsage: { m: { inputTokens: 10, outputTokens: 5, cacheReadInputTokens: 3, cacheCreationInputTokens: 2 } } };
+
+async function collect(events: AsyncIterable<Event>, onEvent?: (e: Event) => void): Promise<Event[]> {
+  const out: Event[] = [];
+  for await (const e of events) {
+    out.push(e);
+    onEvent?.(e);
+  }
+  return out;
+}
+
+// ---- R4 ----
+
+test("R4: 親の環境の API キー等は spawn が受ける env に入らず、SAN_TURN が入る", async () => {
+  const parentEnv = { PATH: "/usr/bin", ANTHROPIC_API_KEY: "k", ANTHROPIC_AUTH_TOKEN: "k", CLAUDE_CODE_OAUTH_TOKEN: "k", OPENAI_API_KEY: "k", CODEX_API_KEY: "k", CLAUDECODE: "1", GEMINI_API_KEY: "k", GOOGLE_API_KEY: "k" };
+  const h = harness(async function* () { yield init; yield success; }, { parentEnv });
+  await collect(h.rt.run(h.spec));
+  const env = h.spawns[0]!.env;
+  for (const k of Object.keys(parentEnv)) if (k !== "PATH") assert.equal(env[k], undefined, k);
+  assert.equal(env.SAN_TURN, "t1");
+  assert.equal(env.PATH, "/usr/bin");
+});
+
+// ---- §5.5 ----
+
+test("forceAsk: allow の設定で通る呼び出しも、true なら permission_request になる。false なら設定どおり通る", async () => {
+  const results: unknown[] = [];
+  const h = harness(async function* (ctx) {
+    yield init;
+    results.push(await ctx.tool("Bash", { command: "gh pr merge --help" }, { allowedBySettings: true, id: "u1" }));
+    results.push(await ctx.tool("Bash", { command: "gh pr merge -h" }, { allowedBySettings: true, id: "u2" }));
+    yield success;
+  }, { forceAsk: (tool, input) => tool === "Bash" && String(input.command).includes("--help") });
+  const events = await collect(h.rt.run(h.spec), (e) => {
+    if (e.type === "permission_request") h.rt.answer("t1", { requestId: e.requestId, behavior: "allow" });
+  });
+  const asks = events.filter((e) => e.type === "permission_request");
+  assert.deepEqual(asks, [{ type: "permission_request", requestId: "u1", tool: "Bash", input: { command: "gh pr merge --help" } }]);
+  assert.deepEqual(results, [{ behavior: "allow", updatedInput: { command: "gh pr merge --help" } }, "allowed-by-settings"]);
+});
+
+test("forceAsk が投げたら訊く側に倒す", async () => {
+  const h = harness(async function* (ctx) {
+    yield init;
+    await ctx.tool("Bash", { command: "ls" }, { allowedBySettings: true });
+    yield success;
+  }, { forceAsk: () => { throw new Error("x"); } });
+  const events = await collect(h.rt.run(h.spec), (e) => {
+    if (e.type === "permission_request") h.rt.answer("t1", { requestId: e.requestId, behavior: "deny", message: "だめ" });
+  });
+  assert.equal(events.filter((e) => e.type === "permission_request").length, 1);
+});
+
+test("起こし方: permissionMode=default・disableAllHooks・固定の追記・settingSources を渡さない・resume・model・effort", async () => {
+  const h = harness(async function* () { yield init; yield success; });
+  await collect(h.rt.run({ ...h.spec, conversationId: "c0", model: "m1", effort: "high" }));
+  const o = h.seen[0]!;
+  assert.equal(o.permissionMode, "default");
+  assert.deepEqual(o.settings, { disableAllHooks: true });
+  assert.deepEqual(o.systemPrompt, { type: "preset", preset: "claude_code", append: APPEND });
+  assert.equal("settingSources" in o, false);
+  assert.deepEqual([o.resume, o.model, o.effort, o.cwd], ["c0", "m1", "high", "/w"]);
+});
+
+// ---- §3.3 の対応 ----
+
+test("流れが §3.3 の Event になる（started・text・tool・quota は ms・result の usage）", async () => {
+  const h = harness(async function* () {
+    yield init;
+    yield text("やります");
+    yield toolUse("u1", "Bash", { command: "ls -la\n  /tmp" });
+    yield toolResult("u1");
+    yield toolUse("u2", "Read", { file_path: "/w/a.txt" });
+    yield toolResult("u2", true);
+    yield { type: "system", subtype: "hook_started" };   // 対応の無い物は出さない
+    yield rateLimit("allowed_warning", 1_797_508_800);
+    yield success;
+  });
+  assert.deepEqual(await collect(h.rt.run(h.spec)), [
+    { type: "started", conversationId: "c1" },
+    { type: "text", text: "やります" },
+    { type: "tool", callId: "u1", name: "Bash", summary: "ls -la /tmp", ok: true },
+    { type: "tool", callId: "u2", name: "Read", summary: "/w/a.txt", ok: false },
+    { type: "quota", status: "warning", window: "seven_day", resetsAt: 1_797_508_800_000, raw: { status: "allowed_warning", resetsAt: 1_797_508_800, rateLimitType: "seven_day" } },
+    { type: "result", conversationId: "c1", usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 3, cacheWriteTokens: 2, modelCalls: 2, durationMs: 900 } },
+  ]);
+});
+
+test("枠の上限: rejected の resetsAt（秒）を ms にして error(kind=quota) に載せる", async () => {
+  const h = harness(async function* () {
+    yield init;
+    yield rateLimit("rejected", 1_797_508_800);
+    yield { type: "result", subtype: "success", is_error: true, result: "limit", num_turns: 1, duration_ms: 1, session_id: "c1" };
+  });
+  const events = await collect(h.rt.run(h.spec));
+  const last = events.at(-1)!;
+  assert.equal(last.type, "error");
+  assert.equal(last.type === "error" && last.kind, "quota");
+  assert.equal(last.type === "error" && last.resetsAt, 1_797_508_800_000);
+});
+
+test("許可: allow で canUseTool は allow（入力そのまま）、deny は理由つきの deny", async () => {
+  const results: unknown[] = [];
+  const h = harness(async function* (ctx) {
+    yield init;
+    results.push(await ctx.tool("Write", { file_path: "/w/a" }, { id: "u1" }));
+    results.push(await ctx.tool("Write", { file_path: "/w/b" }, { id: "u2" }));
+    yield success;
+  });
+  await collect(h.rt.run(h.spec), (e) => {
+    if (e.type !== "permission_request") return;
+    h.rt.answer("t1", e.requestId === "u1" ? { requestId: "u1", behavior: "allow" } : { requestId: "u2", behavior: "deny", message: "だめ" });
+  });
+  assert.deepEqual(results, [{ behavior: "allow", updatedInput: { file_path: "/w/a" } }, { behavior: "deny", message: "だめ" }]);
+});
+
+test("質問: AskUserQuestion は question になり、答えは updatedInput.answers で返る", async () => {
+  const input = { questions: [{ question: "好きな色は？", header: "色", multiSelect: true, options: [{ label: "赤", description: "a" }, { label: "青", description: "b" }] }] };
+  let result: unknown;
+  const h = harness(async function* (ctx) {
+    yield init;
+    result = await ctx.tool("AskUserQuestion", input, { id: "q1" });
+    yield success;
+  });
+  const events = await collect(h.rt.run(h.spec), (e) => {
+    if (e.type === "question") h.rt.answer("t1", { requestId: e.requestId, behavior: "allow", answers: { "好きな色は？": "赤, 青" } });
+  });
+  assert.deepEqual(events.find((e) => e.type === "question"), { type: "question", requestId: "q1", questions: input.questions });
+  assert.deepEqual(result, { behavior: "allow", updatedInput: { ...input, answers: { "好きな色は？": "赤, 青" } } });
+});
+
+// ---- G1: scope ----
+
+test("spawn の引数が systemd-run --user --scope --unit=san-… で始まり、成功で scope の停止が 1 回", async () => {
+  const h = harness(async function* () { yield init; yield success; });
+  await collect(h.rt.run(h.spec));
+  assert.equal(h.spawns[0]!.command, "systemd-run");
+  assert.deepEqual(h.spawns[0]!.args.slice(0, 3), ["--user", "--scope", "--unit=san-sv1-t1.scope"]);
+  assert.deepEqual(h.spawns[0]!.args.slice(-3), ["/x/claude", "--output-format", "stream-json"]);
+  assert.deepEqual(h.stops, ["san-sv1-t1.scope"]);
+});
+
+test("失敗（is_error の result）でも、反復が投げても（crashed）、result 無しで終わっても、scope の停止が 1 回", async () => {
+  const cases: [Script, string][] = [
+    [async function* () { yield init; yield { type: "result", subtype: "error_during_execution", is_error: true, errors: ["x"], num_turns: 1, duration_ms: 1, session_id: "c1" }; }, "runtime"],
+    [async function* () { yield init; throw new Error("Claude Code process exited with code 1"); }, "crashed"],
+    [async function* () { yield init; }, "crashed"],
+  ];
+  for (const [script, kind] of cases) {
+    const h = harness(script);
+    const last = (await collect(h.rt.run(h.spec))).at(-1)!;
+    assert.equal(last.type === "error" && last.kind, kind);
+    assert.deepEqual(h.stops, ["san-sv1-t1.scope"], kind);
+  }
+});
+
+test("取り消し: 許可待ちの途中で cancel すると、待ちは deny になり、error(kind=stopped) で終わり、scope の停止は 1 回。cancel は止まった後に解決する", async () => {
+  let toolResult: unknown;
+  const h = harness(async function* (ctx) {
+    yield init;
+    toolResult = await ctx.tool("Bash", { command: "sleep 100" });
+    await ctx.killed;
+    throw new Error("Claude Code process exited with code 143");
+  });
+  let cancelled: Promise<void> | undefined;
+  const events = await collect(h.rt.run(h.spec), (e) => {
+    if (e.type === "permission_request") cancelled = h.rt.cancel("t1");
+  });
+  await cancelled;
+  assert.deepEqual(toolResult, { behavior: "deny", message: "ターンが止められた" });
+  assert.deepEqual(events.map((e) => e.type), ["started", "permission_request", "error"]);
+  assert.equal(events.at(-1)!.type === "error" && (events.at(-1) as { kind: string }).kind, "stopped");
+  assert.deepEqual(h.stops, ["san-sv1-t1.scope"]);
+  assert.deepEqual(h.abortedAtStop, [true]);   // abort が scope の停止より先
+});
+
+test("取り消し: 読み始める前に cancel すると、子を起こさず（scope が後から出来ない）stopped で終わる", async () => {
+  const h = harness(async function* () { yield init; yield success; });
+  const events = h.rt.run(h.spec);
+  await h.rt.cancel("t1");
+  const out = await collect(events);
+  assert.equal(h.spawns.length, 0);
+  assert.equal(h.seen.length, 0);
+  assert.deepEqual(out.map((e) => e.type === "error" && e.kind), ["stopped"]);
+});
+
+test("取り消し: query が子を起こそうとした時に既に cancel 済みなら、spawn を呼ばない", async () => {
+  let threw = "";
+  const { promise: gate, resolve: open } = Promise.withResolvers<void>();
+  const h = harness(async function* (ctx) {
+    await gate;   // この間に cancel が来る
+    try {
+      ctx.options.spawnClaudeCodeProcess!({ command: "/x/claude", args: [], env: {}, signal: new AbortController().signal });
+    } catch (e) {
+      threw = (e as Error).message;
+      throw e;
+    }
+    yield init;
+  }, { lateSpawn: true });
+  const iter = h.rt.run(h.spec)[Symbol.asyncIterator]();
+  const first = iter.next();   // 読み始める（query が呼ばれる）
+  await new Promise((r) => setImmediate(r));
+  const cancelled = h.rt.cancel("t1");
+  open();
+  const rest: Event[] = [];
+  for (let r = await first; !r.done; r = await iter.next()) rest.push(r.value);
+  await cancelled;
+  assert.equal(h.seen.length, 1);
+  assert.equal(h.spawns.length, 0);
+  assert.match(threw, /起こさない/);
+  assert.equal(rest.at(-1)!.type === "error" && (rest.at(-1) as { kind: string }).kind, "stopped");
+});
+
+test("終了コード 143 で投げたら（cancel していなくても）stopped", async () => {
+  const h = harness(async function* () { yield init; throw new Error("Claude Code process exited with code 143"); });
+  const last = (await collect(h.rt.run(h.spec))).at(-1)!;
+  assert.equal(last.type === "error" && last.kind, "stopped");
+});
+
+test("読み手が途中で抜けても scope の停止が 1 回", async () => {
+  const h = harness(async function* (ctx) { yield init; await ctx.killed; throw new Error("Claude Code process exited with code 143"); });
+  for await (const e of h.rt.run(h.spec)) if (e.type === "started") break;
+  assert.deepEqual(h.stops, ["san-sv1-t1.scope"]);
+});
+
+// ---- G3 ----
+
+test("fingerprint: 同じ入力で同じ値。モデル・effort・追記の文のどれかが変わると変わる", () => {
+  const scopes: Scopes = { list: async () => [], stop: async () => {} };
+  const a = new ClaudeRuntime({ scopes, limits: { memoryMax: "2G", tasksMax: 256 } });
+  const b = new ClaudeRuntime({ scopes, limits: { memoryMax: "2G", tasksMax: 256 }, append: APPEND + "。" });
+  const base = a.fingerprint({ model: "m1", effort: "high" });
+  assert.match(base, /^[0-9a-f]{64}$/);
+  assert.equal(a.fingerprint({ model: "m1", effort: "high" }), base);
+  assert.notEqual(a.fingerprint({ model: "m2", effort: "high" }), base);
+  assert.notEqual(a.fingerprint({ model: "m1", effort: "low" }), base);
+  assert.notEqual(a.fingerprint({ model: null, effort: "high" }), base);
+  assert.notEqual(b.fingerprint({ model: "m1", effort: "high" }), base);
+});
+
+test("未知の rate limit の status は Event にせず、記録に回す", async () => {
+  const h = harness(async function* () { yield init; yield rateLimit("something_new", 1); yield success; });
+  const events = await collect(h.rt.run(h.spec));
+  assert.deepEqual(events.map((e) => e.type), ["started", "result"]);
+  assert.equal(h.logs.length, 1);
+  assert.match(h.logs[0]!, /something_new/);
+});
