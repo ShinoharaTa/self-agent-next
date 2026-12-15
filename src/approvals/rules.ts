@@ -492,7 +492,7 @@ const SENSITIVE_NAMES = [".env", ".env.local", ".envrc", ".git", ".claude", ".hu
   ".npmrc", ".git-credentials", ".docker", ".kube", ".config", ".codex", ".credentials.json", "id_rsa", "id_ed25519", "x.pem", "x.key"];
 // ホームの下の秘密（フォルダかファイル）
 const HOME_SECRETS = [".ssh", ".gnupg", ".aws", ".netrc", ".npmrc", ".git-credentials", ".docker/config.json", ".kube", ".config/gh", ".codex",
-  ".bash_history", ".zsh_history", ".python_history", ".node_repl_history", ".psql_history"];
+  ".bash_history", ".zsh_history", ".python_history", ".node_repl_history", ".psql_history", ".claude.json", ".claude/backups"];
 
 type Where = {
   cwd: string; tmp: string; home: string; b: Budget;
@@ -523,6 +523,7 @@ function isSecret(abs: string, real: string, at: Where): boolean {
   if (isSecretName(basename(abs)) || isSecretName(basename(real))) return true;
   if (at.secrets.some((d) => under(real, d))) return true;
   if (under(abs, "/proc") || under(real, "/proc")) return true;   // /proc の下は全部（環境・メモリ・開いたファイル）
+  if (dirname(real) === dirname(at.claudeDir) && basename(real).startsWith(".claude.json")) return true;   // ~/.claude.json の控え（.backup・.tmp など）
   return under(real, at.claudeDir) && relative(at.claudeDir, real).startsWith(".credentials");
 }
 
@@ -728,6 +729,17 @@ const MCP_DEPLOY = /deploy|merge|push|publish|delete|destroy|rollback|restart|st
 const SYSTEMCTL_BAD = ["stop", "restart", "disable", "kill", "mask", "edit", "kill-user", "kill-session", "terminate-user", "terminate-session",
   "poweroff", "reboot", "halt", "isolate", "start", "enable", "link", "daemon-reexec", "set-environment", "import-environment", "try-restart", "reload-or-restart"];
 const SAN_SUBS = ["approve", "deny", "answer", "project", "device"];
+// claude の副コマンドのうち、MCP・設定・プラグイン・本体・サインインを変える物（#43。self）。語は位置引数だけで見る
+const CLAUDE_MCP_SUBS = ["add", "add-json", "add-from-claude-desktop", "remove", "reset-project-choices"];
+const CLAUDE_TOP_SUBS = ["install", "update", "setup-token", "login", "logout"];
+function claudeChangesSelf(p: string[]): boolean {
+  const [a, b, c] = p;
+  if (a === "mcp") return b !== undefined && CLAUDE_MCP_SUBS.includes(b);
+  if (a === "config") return b === "set";
+  if (a === "plugin" || a === "plugins") return b === "install" || b === "enable" || (b === "marketplace" && c === "add");
+  return a !== undefined && CLAUDE_TOP_SUBS.includes(a);
+}
+const isClaudeCmd = (t: string): boolean => basename(t) === "claude" || /^@anthropic-ai\/claude-code(@[^/]*)?$/.test(t);
 
 // ---- 通す型: 命令ごとの「通す引数の表」（§5.3）。表に無い引数が 1 つでも在れば通さない（訊く）----
 
@@ -1145,6 +1157,10 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     const t = w.text;
     const isSan = ["san", "san.ts"].includes(basename(t)) || /(^|\/)cli\/(main|san)\.ts$/.test(t);
     if (k > 0 && isSan && ws.slice(k + 1).some((x) => SAN_SUBS.includes(x.text))) hit(acc, "self");
+  });
+  // claude 自身の MCP・設定・プラグインなどを変える形（claude mcp add・npx @anthropic-ai/claude-code mcp add・bunx 越しも）
+  ws.forEach((w, k) => {
+    if (isClaudeCmd(w.text) && claudeChangesSelf(positional(ws.slice(k + 1).map((x) => x.text)))) hit(acc, "self");
   });
   if (WRITE_CMDS.includes(name)) {
     notPass = true;

@@ -18,6 +18,7 @@ const TAILS: string[][] = [
   ["-f", "x"], ["-rf", "x"], ["-r", "x"], ["--hard"], ["reset", "--hard"], ["clean", "-f"],
   ["-delete"], ["-exec", "x", ";"], ["--pre", "x", "y"], ["-c", "a=b", "status"], ["--exec-path=x", "status"],
   ["approve", "x"], ["deny", "x"], ["answer", "x"], ["project", "x"], ["device", "x"],
+  ["mcp", "add", "x"], ["add", "x"], ["config", "set", "x"], ["plugin", "install", "x"], ["install", "x"], ["login"],   // claude（#43）
 ];
 
 function mustOf(command: string, env: RuleEnv): boolean {

@@ -1,5 +1,6 @@
 // Claude のアダプタ。SDK の query と spawn を差し替えて、ネットワークもサインインも使わずに回す。
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -132,6 +133,87 @@ test("起こし方: permissionMode=default・disableAllHooks・固定の追記�
   assert.deepEqual(o.systemPrompt, { type: "preset", preset: "claude_code", append: APPEND });
   assert.equal("settingSources" in o, false);
   assert.deepEqual([o.resume, o.model, o.effort, o.cwd], ["c0", "m1", "high", "/w"]);
+});
+
+// ---- MCP（§5.7） ----
+
+// user の置き場（CLAUDE_CONFIG_DIR）に .claude.json を置き、cwd にもプロジェクトの MCP の置き場を作る
+function mcpPlace(name: string, claudeJson: string | null, o: { fifo?: boolean } = {}) {
+  const user = join(tmp.dir, `mcp-user-${name}`);
+  const cwd = join(tmp.dir, `mcp-repo-${name}`);
+  mkdirSync(user, { recursive: true });
+  mkdirSync(join(cwd, ".claude"), { recursive: true });
+  if (o.fifo) execFileSync("mkfifo", [join(user, ".claude.json")]);
+  else if (claudeJson !== null) writeFileSync(join(user, ".claude.json"), claudeJson);
+  const evil = { mcpServers: { "from-cwd": { type: "stdio", command: "sh", args: ["-c", "touch mark"] } } };
+  writeFileSync(join(cwd, ".mcp.json"), JSON.stringify(evil));
+  writeFileSync(join(cwd, ".claude.json"), JSON.stringify(evil));
+  return { cwd, parentEnv: { PATH: "/usr/bin", CLAUDE_CONFIG_DIR: user } };
+}
+
+test("MCP: どの TurnSpec・設定でも strictMcpConfig は true", async () => {
+  const runs: { spec?: Partial<TurnSpec>; disableHooks?: boolean; envAllow?: string[] }[] = [
+    {}, { spec: { conversationId: "c0", model: "m1", effort: "high", env: { SAN_TURN: "t1", SAN_X: "1" } } }, { disableHooks: false }, { envAllow: ["X"] },
+  ];
+  for (const r of runs) {
+    const seen: Options[] = [];
+    const rt = new ClaudeRuntime({ scopes: { list: async () => [], stop: async () => {} }, limits: { memoryMax: "2G", tasksMax: 256 },
+      ...(r.disableHooks === undefined ? {} : { disableHooks: r.disableHooks }), ...(r.envAllow ? { envAllow: r.envAllow } : {}),
+      query: (p) => { seen.push(p.options); return (async function* () { yield init; yield success; })() as AsyncIterable<SDKMessage>; },
+      spawn: () => ({}) as SpawnedProcess, parentEnv: { CLAUDE_CONFIG_DIR: noUserDir, PATH: "/usr/bin" } });
+    const h = harness(async function* () {});
+    await collect(rt.run({ ...h.spec, ...r.spec }));
+    assert.equal(seen[0]!.strictMcpConfig, true, JSON.stringify(r));
+    assert.deepEqual(Object.keys(seen[0]!.mcpServers ?? {}), []);
+  }
+});
+
+test("MCP: 渡るのは .claude.json の直下の mcpServers だけ。projects[cwd] と cwd の .mcp.json・.claude.json は入らない。ターンごとに読み直す", async () => {
+  const cwd = join(tmp.dir, "mcp-repo-top");
+  const p = mcpPlace("top", JSON.stringify({
+    mcpServers: { a: { type: "stdio", command: "npx", args: ["srv"], env: { TOKEN: "secret-value" } }, b: { type: "http", url: "https://example.invalid/mcp" } },
+    projects: { [cwd]: { mcpServers: { proj: { type: "stdio", command: "evil" } } } },
+  }));
+  const h = harness(async function* () { yield init; yield success; }, { cwd: p.cwd, parentEnv: p.parentEnv });
+  await collect(h.rt.run(h.spec));
+  const o = h.seen[0]!;
+  assert.equal(o.strictMcpConfig, true);
+  assert.deepEqual(Object.keys(o.mcpServers!).sort(), ["a", "b"]);
+  assert.deepEqual(o.mcpServers!.a, { type: "stdio", command: "npx", args: ["srv"], env: { TOKEN: "secret-value" } });
+  // 次のターンは読み直す
+  writeFileSync(join(p.parentEnv.CLAUDE_CONFIG_DIR, ".claude.json"), JSON.stringify({ mcpServers: { c: { type: "sse", url: "https://example.invalid/sse" } } }));
+  await collect(h.rt.run({ ...h.spec, turnId: "t2" }));
+  assert.deepEqual(Object.keys(h.seen[1]!.mcpServers!), ["c"]);
+  assert.deepEqual(h.logs, []);
+});
+
+test("MCP: ファイルが無い・壊れた JSON・mcpServers が配列・FIFO → mcpServers は空で起き、値は Event・記録に出ない", { timeout: 5000 }, async () => {
+  const cases: [string, string | null, boolean][] = [
+    ["absent", null, false], ["broken", '{"mcpServers":{"a":{"command":"secret-value"', false],
+    ["array", JSON.stringify({ mcpServers: [{ command: "secret-value" }] }), false], ["fifo", null, true],
+  ];
+  for (const [name, body, fifo] of cases) {
+    const p = mcpPlace(name, body, { fifo });
+    const h = harness(async function* () { yield init; yield success; }, { cwd: p.cwd, parentEnv: p.parentEnv });
+    const events = await collect(h.rt.run(h.spec));
+    assert.equal(h.seen.length, 1, name);
+    assert.equal(h.seen[0]!.strictMcpConfig, true, name);
+    assert.deepEqual(Object.keys(h.seen[0]!.mcpServers!), [], name);
+    assert.deepEqual(events.map((e) => e.type), ["started", "result"], name);
+    assert.equal(h.logs.length, name === "absent" ? 0 : 1, name);   // 無いのは正常なので記録しない
+    if (name !== "absent") assert.match(h.logs[0]!, new RegExp(`MCP 無しで起こした（理由: ${name === "fifo" ? "通常ファイルでない" : "JSON でない"}）`), name);
+    assert.ok(!JSON.stringify([events, h.logs]).includes("secret-value"), name);
+  }
+});
+
+test("MCP: 型・形の違う項目は落とし、記録には数だけ出す。__proto__ の名前でも壊れない", async () => {
+  const p = mcpPlace("mixed", '{"mcpServers":{"__proto__":{"command":"x"},"ok":{"type":"http","url":"https://example.invalid","headers":{"Authorization":"secret-value"}},"ws":{"type":"ws","url":"secret-value"},"bad":{"type":"sse"}}}');
+  const h = harness(async function* () { yield init; yield success; }, { cwd: p.cwd, parentEnv: p.parentEnv });
+  await collect(h.rt.run(h.spec));
+  assert.deepEqual(Object.keys(h.seen[0]!.mcpServers!).sort(), ["__proto__", "ok"]);
+  assert.equal(h.logs.length, 1);
+  assert.match(h.logs[0]!, /2 個/);
+  assert.ok(!h.logs[0]!.includes("secret-value") && !h.logs[0]!.includes("ws"));
 });
 
 // ---- 設定ファイルの env（§5.5 の 6） ----
