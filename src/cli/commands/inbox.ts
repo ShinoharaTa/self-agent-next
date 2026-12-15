@@ -1,10 +1,11 @@
 // inbox（A4）と ack（A5）。
-import { clip, emit, enc, left, paint, parse, type Cmd } from "./common.ts";
+import { approvalLines, type Approval } from "./approval.ts";
+import { block, clip, emit, enc, paint, parse, type Cmd } from "./common.ts";
 
 type Notice = {
   id: string; kind: string; body: string; due_at: number | null;
   session: { id: string; title: string; project: { name: string } } | null;
-  approval?: { id: string; summary: string; danger: boolean; status: string };
+  approval?: Approval;
 };
 
 const KIND: Record<string, string> = {
@@ -17,11 +18,15 @@ function noticeLines(c: Cmd, n: Notice): string[] {
   const out = [`${head} ${n.session ? clip(n.session.title, 24) : ""}`.trimEnd()];
   if (n.approval) {
     const a = n.approval;
-    out.push(`  ${a.danger ? paint(c, "red", "危険 ") : ""}${clip(a.summary, a.danger ? 30 : 36)}`);
-    // 待っている間は承認の id（approve・deny・answer に渡す）、決まった後は片付ける知らせの id
-    out.push(a.status === "pending" ? `  ${a.id} ${left(c, n.due_at)}` : `  ${n.id} ${a.status}`);
+    if (a.status === "pending") {
+      // 待っている承認は全文（id は approve・deny・answer に渡す）
+      out.push(...approvalLines(c, a, "  "));
+    } else {
+      // 決まった後は 1 行に切り、片付ける知らせの id と、全文を見る命令を出す
+      out.push(`  ${clip(a.summary, 36)}`, `  ${n.id} ${a.status}`, paint(c, "dim", `  全文: san approval show ${a.id}`));
+    }
   } else {
-    out.push(`  ${clip(n.body, 36)}`);
+    out.push(...block(n.body, "  ", c.width));
     out.push(`  ${n.id}`);
   }
   return out;

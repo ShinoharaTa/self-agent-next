@@ -11,7 +11,8 @@ export type Cmd = {
   json: boolean;        // 機械向け（JSON を 1 行で出す）
   color: boolean;       // 色を付ける（TTY で、NO_COLOR が無いとき）
   signal: AbortSignal;  // SIGINT（待つ命令が静かに終わる）
-  retryMs: number;      // read --follow の繋ぎ直しの間
+  retryMs: number;      // read --follow の繋ぎ直しの最初の間（失敗のたびに倍）
+  width: number;        // 折り返す幅（TTY の桁数。0 = 折り返さない）
 };
 
 // 使い方の誤り（終了コード 2）。
@@ -21,6 +22,10 @@ type Options = NonNullable<ParseArgsConfig["options"]>;
 
 // 引数を読む。知らないオプション・足りない引数は UsageError。
 export function parse<O extends Options>(args: string[], options: O, positionals: { min: number; max?: number; usage: string }) {
+  // -m=値 は parseArgs が「=値」を値に取るので断る（- で始まる値は --message=-x の形で渡す）
+  const dd = args.indexOf("--");
+  const bad = (dd < 0 ? args : args.slice(0, dd)).find((a) => /^-[A-Za-z]=/.test(a));
+  if (bad) throw new UsageError(`${bad.slice(0, 2)}=値 の形は使えない（- で始まる値は --message=-x の形で）\n使い方: ${positionals.usage}`);
   let r;
   try {
     r = parseArgs({ args, options: { json: { type: "boolean" }, ...options }, allowPositionals: true, strict: true });
@@ -44,10 +49,51 @@ export function paint(c: Cmd, color: keyof typeof CODES, s: string): string {
   return c.color ? `\x1b[${CODES[color]}m${s}\x1b[0m` : s;
 }
 
-// 端末の表示を書き換える制御文字を落とし、1 行にして max 字で切る。
+// 端末の表示を書き換える・向きを変える・見えない文字: C0・DEL・C1・幅の無い文字と向きの印・双方向の埋め込みと上書き・分離・BOM。
+const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+
+// 見える形に直す。multiline なら改行とタブを残し、ほかは改行を ⏎・タブを空白に。残りは <U+XXXX>。
+export function visible(s: unknown, multiline = false): string {
+  return String(s ?? "").replace(/\r\n/g, "\n").replace(HIDDEN, (ch) => {
+    if (ch === "\n") return multiline ? ch : "⏎";
+    if (ch === "\t") return multiline ? ch : " ";
+    return `<U+${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}>`;
+  });
+}
+
+// 1 行にして（制御文字は見える形に）max 字で切る。切ってよいのは一覧の見出しだけ。
 export function clip(s: unknown, max = 38): string {
-  const t = String(s ?? "").replace(/[\u0000-\u001f\u007f\u009b]+/g, " ").trim();
+  const t = visible(s).trim();
   return t.length > max ? t.slice(0, max - 1) + "…" : t;
+}
+
+// 端末の桁（全角は 2 と数える。目安）。
+function cols(ch: string): number {
+  return ch.codePointAt(0)! > 0xff ? 2 : 1;
+}
+
+// 本文を切らずに出す形: 改行ごと・幅ごとに分け、どの行の頭にも prefix を付ける（別の発言者の行を偽れない）。
+// rest は 2 行目からの頭（既定は prefix と同じ）。width が 0 なら幅では分けない。
+export function block(text: unknown, prefix: string, width: number, rest = prefix): string[] {
+  const out: string[] = [];
+  for (const raw of visible(text, true).split("\n")) {
+    const line = raw.replace(/\t/g, "  ");
+    const head = out.length === 0 ? prefix : rest;
+    const room = width > 0 ? Math.max(width - [...head].reduce((n, ch) => n + cols(ch), 0), 10) : Infinity;
+    let cur = "";
+    let w = 0;
+    for (const ch of line) {
+      if (w + cols(ch) > room) {
+        out.push((out.length === 0 ? prefix : rest) + cur);
+        cur = "";
+        w = 0;
+      }
+      cur += ch;
+      w += cols(ch);
+    }
+    out.push((out.length === 0 ? prefix : rest) + cur);
+  }
+  return out;
 }
 
 // 時刻（ms）を HH:MM に（機械の時刻帯）。

@@ -1,7 +1,9 @@
 // §10 の #24 の 3 つ目: Server が居ないときは終了コード 1 と 1 行の理由。
 // read --follow は SSE で続きの行を出し、切れたら続きから繋ぎ直す。SIGINT（signal）で静かに終わる。
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { run } from "../../src/cli/san.ts";
@@ -63,11 +65,11 @@ test("read --follow: 続きの行を出し、Server が上がり直したら続�
   const err: string[] = [];
   const ac = new AbortController();
   const following = run(["read", sid, "--follow"], { env: app.env, signal: ac.signal, retryMs: 300, io: { out: (s) => out.push(s), err: (s) => err.push(s) } });
-  await until(() => out.includes("一つ目"), "最初の行");
+  await until(() => out.includes("  一つ目"), "最初の行");
   // SSE が繋がるのを待ってから発言（hello を受ける前の行も出し直しで届くが、ここでは流れで受ける）
   await until(() => app!.running.http.hub.size === 1, "SSE");
   await san(app, ["send", sid, "2"]);
-  await until(() => out.includes("二つ目"), "SSE の続きの行");
+  await until(() => out.includes("  二つ目"), "SSE の続きの行");
 
   // Server を止め、同じ置き場で上げ直す。繋ぎ直す前に行を足す（Last-Event-ID の続きで届く）
   await app.running.close();
@@ -76,8 +78,8 @@ test("read --follow: 続きの行を出し、Server が上がり直したら続�
   second = await boot({ env: app.env, clock: app.clock, port: 0, webDir: join(app.tmp.dir, "web"), parts: { scopes: () => new FakeScopes(), runtimes: () => [asClaude(fake)] } });
   const sent = await san(null, ["send", sid, "3"], { env: app.env });
   assert.equal(sent.code, 0, sent.err.join("\n"));
-  await until(() => out.includes("三つ目"), "繋ぎ直した後の行", 10_000);
-  assert.deepEqual(out, ["> 1", "一つ目", "> 2", "二つ目", "> 3", "三つ目"]);
+  await until(() => out.includes("  三つ目"), "繋ぎ直した後の行", 10_000);
+  assert.deepEqual(out, ["> 1", "  一つ目", "> 2", "  二つ目", "> 3", "  三つ目"]);
   assert.ok(err.includes("繋ぎ直した"));
 
   ac.abort();
@@ -101,4 +103,44 @@ test("read --follow の --json は 1 行ごとに 1 つの JSON", async () => {
   const lines = out.map((l) => JSON.parse(l));
   assert.deepEqual(lines.map((l) => [l.kind, l.body.text]), [["user", "やあ"], ["assistant", "はい"]]);
   assert.ok(lines.every((l) => typeof l.seq === "number"));
+});
+
+test("通常の要求は時間切れで 1、1 回目の SIGINT（signal）で 130 に止まる。read --follow は 5 回繋ぎ直して戻らなければ 1", async () => {
+  const dir = join(tmpdir(), `san-cli-${process.pid}-${Date.now()}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const sock = join(dir, "api.sock");
+  const server = createServer(() => { /* 答えない */ });
+  await new Promise<void>((resolve) => server.listen(sock, resolve));
+  try {
+    const slow = await san(null, ["status"], { socketPath: sock, timeoutMs: 200 });
+    assert.equal(slow.code, 1);
+    assert.deepEqual(slow.err, ["san: Server が 0 秒答えない"]);
+
+    const ac = new AbortController();
+    const started = Date.now();
+    const pending = san(null, ["inbox"], { socketPath: sock, signal: ac.signal });
+    setTimeout(() => ac.abort(), 100);
+    const r = await pending;
+    assert.equal(r.code, 130);
+    assert.deepEqual([r.out, r.err], [[], []]);
+    assert.ok(Date.now() - started < 5000);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  app = await startApp({ turns: [okTurn("c1")] });
+  const pdir = join(app.workDir, "p");
+  mkdirSync(pdir, { recursive: true });
+  await san(app, ["project", "add", "p", pdir]);
+  const sid = (await san(app, ["--json", "session", "new", "p", "-m", "やあ"])).json.session.id as string;
+  const err: string[] = [];
+  const following = run(["read", sid, "--follow"], { env: app.env, retryMs: 10, io: { out() {}, err: (s) => err.push(s) } });
+  await until(() => app!.running.http.hub.size === 1, "SSE");
+  await app.running.close();
+  const started = Date.now();
+  assert.equal(await following, 1);
+  assert.deepEqual(err, ["切れた。繋ぎ直す…", "san: Server に繋げない（5 回繋ぎ直した）"]);
+  assert.ok(Date.now() - started >= 10 + 20 + 40 + 80 + 160, "間を倍ずつ広げる");
 });

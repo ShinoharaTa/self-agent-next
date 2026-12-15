@@ -1,5 +1,6 @@
 // session list（A9）・new（A10）・show（A11）、send（A13）・stop（A14）・continue（A15）・retry cancel（A16）。
-import { clip, emit, enc, findProject, hhmm, left, paint, parse, UsageError, type Cmd } from "./common.ts";
+import { approvalLines, type Approval } from "./approval.ts";
+import { clip, emit, enc, findProject, hhmm, paint, parse, UsageError, type Cmd } from "./common.ts";
 
 type Session = {
   id: string; title: string; project: { id: string; name: string }; runtime: string;
@@ -7,7 +8,6 @@ type Session = {
   last_line: { kind: string; body: unknown } | null; pending_approvals: number; retry_due_at?: number;
 };
 type Turn = { id: string; status: string; attempt: number; retry_due_at: number | null; error_kind: string | null };
-type Approval = { id: string; summary: string; danger: boolean; expires_at: number | null };
 
 const DISPLAY: Record<string, string> = {
   your_turn: "あなたの番", running: "実行中", quota_wait: "利用枠待ち", failed: "失敗", idle: "待機", offline: "オフライン",
@@ -47,9 +47,7 @@ export async function session(c: Cmd, args: string[]): Promise<void> {
     emit(c, r, () => {
       const out = sessionLines(c, r.session);
       if (r.turn) out.push(`  ターン ${r.turn.status}${r.turn.attempt > 1 ? ` ${r.turn.attempt}回目` : ""}${r.turn.error_kind ? ` ${r.turn.error_kind}` : ""}`);
-      for (const a of r.approvals) {
-        out.push(`  ${a.danger ? paint(c, "red", "危険 ") : ""}${clip(a.summary, 30)}`, `    ${a.id} ${left(c, a.expires_at)}`);
-      }
+      for (const a of r.approvals) out.push(...approvalLines(c, a, "  "));
       return out;
     });
   } else {

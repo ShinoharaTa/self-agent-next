@@ -19,10 +19,15 @@ export class ApiError extends Error {
 // Server が居ない・ソケットが無い。
 export class Unreachable extends Error {}
 
+// SIGINT（signal）で要求を止めた。
+export class Aborted extends Error {}
+
+export const TIMEOUT_MS = 30_000;   // 通常の要求の時間切れ（SSE には付けない）
+
 // SSE の 1 件（event・id・data）。
 export type Frame = { event: string; id?: string; data: unknown };
 
-export type ClientOptions = { socketPath: string; turn?: string | undefined };
+export type ClientOptions = { socketPath: string; turn?: string | undefined; signal?: AbortSignal; timeoutMs?: number };
 
 export class Client {
   readonly #o: ClientOptions;
@@ -36,15 +41,16 @@ export class Client {
     return { ...(this.#o.turn === undefined ? {} : { [TURN_HEADER]: this.#o.turn }), ...extra };
   }
 
-  #open(method: string, path: string, headers: Record<string, string>, body?: string): Promise<IncomingMessage> {
+  #open(method: string, path: string, headers: Record<string, string>, body?: string, signal?: AbortSignal): Promise<IncomingMessage> {
     return new Promise((resolve, reject) => {
-      const req = request({ socketPath: this.#o.socketPath, method, path, headers, agent: false }, (res) => {
+      const req = request({ socketPath: this.#o.socketPath, method, path, headers, agent: false, ...(signal ? { signal } : {}) }, (res) => {
         const now = Number(res.headers["x-server-now"]);
         if (Number.isFinite(now) && now > 0) this.serverNow = now;
         resolve(res);
       });
       req.on("error", (e: NodeJS.ErrnoException) => {
-        if (e.code === "ENOENT" || e.code === "ECONNREFUSED" || e.code === "ENOTSOCK") reject(new Unreachable("Server に繋げない（動いていないか、ソケットが無い）"));
+        if (signal?.aborted) reject(e);   // call が理由を読み分ける
+        else if (e.code === "ENOENT" || e.code === "ECONNREFUSED" || e.code === "ENOTSOCK") reject(new Unreachable("Server に繋げない（動いていないか、ソケットが無い）"));
         else reject(new Unreachable(`Server に繋げない（${e.code ?? e.message}）`));
       });
       if (body !== undefined) req.write(body);
@@ -57,10 +63,21 @@ export class Client {
     const send = body !== undefined && method !== "GET" && method !== "DELETE" ? JSON.stringify(body) : undefined;
     const headers = this.#headers(method === "GET" ? {} : { "Content-Type": "application/json" });
     if (send !== undefined) headers["Content-Length"] = String(Buffer.byteLength(send));
-    const res = await this.#open(method, path, headers, send);
-    const chunks: Buffer[] = [];
-    for await (const c of res) chunks.push(c as Buffer);
-    const text = Buffer.concat(chunks).toString("utf8");
+    const ms = this.#o.timeoutMs ?? TIMEOUT_MS;
+    const timeout = AbortSignal.timeout(ms);
+    const signal = this.#o.signal ? AbortSignal.any([this.#o.signal, timeout]) : timeout;
+    let res: IncomingMessage;
+    let text: string;
+    try {
+      res = await this.#open(method, path, headers, send, signal);
+      const chunks: Buffer[] = [];
+      for await (const c of res) chunks.push(c as Buffer);
+      text = Buffer.concat(chunks).toString("utf8");
+    } catch (e) {
+      if (this.#o.signal?.aborted) throw new Aborted("止めた");
+      if (timeout.aborted) throw new Unreachable(`Server が ${Math.round(ms / 1000)} 秒答えない`);
+      throw e;
+    }
     let json: any = undefined;
     try {
       json = text ? JSON.parse(text) : undefined;

@@ -4,9 +4,9 @@
 // ほかの命令は X-San-Turn を付けて送る（Server の側でも断る）。
 // 名前は承認の self 型（src/approvals/rules.ts）が当てている（san・san.ts・bin/san・cli/san.ts）。変えるなら rules.ts も合わせる。
 import { resolvePaths } from "../paths.ts";
-import { ApiError, Client, Unreachable } from "./client.ts";
-import { approve, answer, deny } from "./commands/approval.ts";
-import { NotFound, UsageError, type Cmd, type Io } from "./commands/common.ts";
+import { Aborted, ApiError, Client, Unreachable } from "./client.ts";
+import { approval, approve, answer, deny } from "./commands/approval.ts";
+import { clip, NotFound, UsageError, type Cmd, type Io } from "./commands/common.ts";
 import { device } from "./commands/device.ts";
 import { ack, inbox } from "./commands/inbox.ts";
 import { project } from "./commands/project.ts";
@@ -16,10 +16,10 @@ import { cacheCheck, status } from "./commands/status.ts";
 
 type Env = Record<string, string | undefined>;
 
-export const EXIT = { ok: 0, fail: 1, usage: 2, marked: 3 } as const;
+export const EXIT = { ok: 0, fail: 1, usage: 2, marked: 3, interrupted: 130 } as const;
 
 const COMMANDS: Record<string, (c: Cmd, args: string[]) => Promise<void>> = {
-  status, inbox, ack, project, session, send, read, stop, continue: cont, retry, approve, deny, answer, device, "cache-check": cacheCheck,
+  status, inbox, ack, project, session, send, read, stop, continue: cont, retry, approval, approve, deny, answer, device, "cache-check": cacheCheck,
 };
 
 export const USAGE = [
@@ -33,11 +33,13 @@ export const USAGE = [
   "  read <session> [--follow]",
   "  stop|continue <session>",
   "  retry cancel <session>",
+  "  approval show <id>",
   "  approve <id> [--danger]",
   "  deny <id> [-m 理由]",
   "  answer <id> <答え…>",
   "  device pair|list|revoke <id>",
   "  cache-check",
+  "- で始まる値は --message=-x の形で",
 ].join("\n");
 
 // 印の在る所から使えない命令（承認系・設定系。§5.5 の 5）。
@@ -52,7 +54,9 @@ export type RunOptions = {
   isTTY?: boolean;
   signal?: AbortSignal;
   socketPath?: string;   // 既定は resolvePaths(env).socket
-  retryMs?: number;      // read --follow の繋ぎ直しの間（既定 1 秒）
+  retryMs?: number;      // read --follow の繋ぎ直しの最初の間（既定 1 秒。失敗のたびに倍、5 回まで）
+  timeoutMs?: number;    // 通常の要求の時間切れ（既定 30 秒）
+  columns?: number;      // 折り返す幅（TTY の桁数。既定 0 = 折り返さない）
 };
 
 export async function run(argv: string[], o: RunOptions = {}): Promise<number> {
@@ -72,13 +76,17 @@ export async function run(argv: string[], o: RunOptions = {}): Promise<number> {
   }
   const name = argv[i];
   const args = argv.slice(i + 1);
-  if (name === undefined || name === "help") {
-    (name === undefined ? io.err : io.out)(USAGE);
-    return name === undefined ? EXIT.usage : EXIT.ok;
+  if (name === "help") {
+    io.out(USAGE);
+    return EXIT.ok;
+  }
+  if (name === undefined) {
+    fail(io, json, "usage", USAGE, false);
+    return EXIT.usage;
   }
   const command = Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : undefined;
   if (!command) {
-    io.err(`知らない命令 ${name.slice(0, 30)}\n${USAGE}`);
+    fail(io, json, "usage", `知らない命令 ${clip(name, 30)}\n${USAGE}`, false);
     return EXIT.usage;
   }
   const dd = args.indexOf("--");
@@ -100,17 +108,19 @@ export async function run(argv: string[], o: RunOptions = {}): Promise<number> {
       return EXIT.fail;
     }
   }
-  const client = new Client({ socketPath, ...(marked ? { turn: env.SAN_TURN } : {}) });
+  const signal = o.signal ?? new AbortController().signal;
+  const client = new Client({ socketPath, signal, ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}), ...(marked ? { turn: env.SAN_TURN } : {}) });
   const color = !json && (o.isTTY ?? false) && !env.NO_COLOR;
-  const cmd: Cmd = { client, io, json, color, signal: o.signal ?? new AbortController().signal, retryMs: o.retryMs ?? 1000 };
+  const cmd: Cmd = { client, io, json, color, signal, retryMs: o.retryMs ?? 1000, width: o.columns ?? 0 };
   try {
     await command(cmd, args);
     return EXIT.ok;
   } catch (e) {
     if (e instanceof UsageError) {
-      io.err(e.message);
+      fail(io, json, "usage", e.message, false);
       return EXIT.usage;
     }
+    if (e instanceof Aborted || signal.aborted) return EXIT.interrupted;   // SIGINT: 静かに
     if (e instanceof ApiError) {
       const hint = e.code === "confirm_required" ? "（危険の印: --danger を付けて承認する）" : "";
       fail(io, json, e.code, `${e.message}${hint}`);
@@ -128,20 +138,28 @@ export async function run(argv: string[], o: RunOptions = {}): Promise<number> {
   }
 }
 
-// 誤りは stderr に 1 行（--json なら {error:{code,message}}）。stdout には出さない。
-function fail(io: Io, json: boolean, code: string, message: string): void {
-  io.err(json ? JSON.stringify({ error: { code, message } }) : `san: ${message}`);
+// 誤りは stderr に（--json なら {error:{code,message}} の 1 行）。stdout には出さない。使い方の誤りは頭の「san: 」を付けない。
+function fail(io: Io, json: boolean, code: string, message: string, prefix = true): void {
+  io.err(json ? JSON.stringify({ error: { code, message } }) : prefix ? `san: ${message}` : message);
 }
 
 // 直に走らせた時（bin/san・node src/cli/san.ts）。SIGINT で待つ命令は静かに終わる。
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
+  // 読み手が先に閉じた（| head・| true）: EPIPE を受けて静かに終わる
+  for (const s of [process.stdout, process.stderr]) {
+    s.on("error", (e: NodeJS.ErrnoException) => {
+      if (e.code === "EPIPE") process.exit(EXIT.ok);
+      throw e;
+    });
+  }
   const ac = new AbortController();
   process.on("SIGINT", () => {
     if (ac.signal.aborted) process.exit(130);   // 2 度目は待たずに終わる
     ac.abort();
   });
   try {
-    process.exitCode = await run(argv, { isTTY: process.stdout.isTTY === true, signal: ac.signal });
+    const tty = process.stdout.isTTY === true;
+    process.exitCode = await run(argv, { isTTY: tty, signal: ac.signal, ...(tty && process.stdout.columns ? { columns: process.stdout.columns } : {}) });
   } catch (e) {
     process.stderr.write(`san: 内部の誤り: ${e instanceof Error ? e.message : String(e)}\n`);
     process.exitCode = EXIT.fail;

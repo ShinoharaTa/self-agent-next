@@ -68,12 +68,13 @@ test("1 周（人向けと --json）: 足す → 作る → 発言 → 行 → �
   const aid = notice.approval.id as string;
   r = await san(app, ["inbox"]);
   assert.equal(r.code, 0);
-  assert.ok(r.out.some((l) => l.includes("Bash: git push")), r.text);
-  assert.ok(r.out.some((l) => l.includes(aid) && l.includes("残り 15分")), r.text);
+  assert.ok(r.out.some((l) => l.endsWith("│ git push")), r.text);
+  assert.ok(r.out.some((l) => l.includes(aid) && l.includes("vcs")), r.text);
+  assert.ok(r.out.some((l) => l.includes("残り 15分")), r.text);
   assert.ok(r.out.every((l) => !l.includes("\x1b[")), "TTY でなければ色を付けない");
 
   r = await san(app, ["read", sid]);
-  assert.deepEqual(r.out, ["> push して", "push します"]);
+  assert.deepEqual(r.out, ["> push して", "  push します"]);
   r = await san(app, ["session", "show", sid]);
   assert.ok(r.out.some((l) => l.includes(aid)), r.text);
   r = await san(app, ["--json", "session", "list"]);
@@ -82,10 +83,11 @@ test("1 周（人向けと --json）: 足す → 作る → 発言 → 行 → �
   // 承認 → 終わる
   r = await san(app, ["approve", aid]);
   assert.equal(r.code, 0, r.err.join("\n"));
-  assert.match(r.out[0]!, /^許可した a/);
+  assert.ok(r.out.some((l) => l.endsWith("│ git push")), "決める前に全文");
+  assert.match(r.out.at(-1)!, /^許可した a/);
   await idle(app, sid);
   r = await san(app, ["read", sid]);
-  assert.deepEqual(r.out, ["> push して", "push します", "· 許可しました", "push しました"]);
+  assert.deepEqual(r.out, ["> push して", "  push します", "· 許可しました", "  push しました"]);
   r = await san(app, ["approve", aid]);
   assert.equal(r.code, 1, "2 度目は 409");
   assert.equal(r.err.length, 1);
@@ -128,7 +130,7 @@ test("1 周（人向けと --json）: 足す → 作る → 発言 → 行 → �
   assert.ok(r.json.turn.id);
   await idle(app, sid);
   r = await san(app, ["read", sid]);
-  assert.equal(r.out.at(-1), "続けました");
+  assert.equal(r.out.at(-1), "  続けました");
   r = await san(app, ["retry", "cancel", sid]);
   assert.equal(r.code, 1, "quota_wait でなければ 409");
   assert.equal(r.err.length, 1);
@@ -189,4 +191,27 @@ test("使い方の誤りは終了コード 2（Server に繋がない）", async
   const h = await san(null, ["--help"], none);
   assert.equal(h.code, 0);
   assert.match(h.text, /^使い方/);
+});
+
+test("--json のとき、使い方の誤り（2）も stderr に {error} の JSON で、stdout は空", async () => {
+  const none = { socketPath: "/nonexistent/san.sock" };
+  for (const argv of [["--json"], ["--json", "nope"], ["send", "s1", "--json"], ["--json", "project", "set", "p"], ["--json", "read", "s1", "--bogus"]]) {
+    const r = await san(null, argv, none);
+    assert.equal(r.code, 2, argv.join(" "));
+    assert.equal(r.text, "");
+    assert.equal(r.err.length, 1, argv.join(" "));
+    assert.equal(JSON.parse(r.err[0]!).error.code, "usage", argv.join(" "));
+  }
+});
+
+test("- で始まる値は --message=-x で渡せる。-m=-x は 2。使い方に書いてある", async () => {
+  const none = { socketPath: "/nonexistent/san.sock" };
+  assert.equal((await san(null, ["deny", "a1", "-m=-x"], none)).code, 2);
+  assert.equal((await san(null, ["session", "new", "p", "-m=-x"], none)).code, 2);
+  // 読めた（Server に繋ぎに行って 1）
+  assert.equal((await san(null, ["deny", "a1", "--message=-x"], none)).code, 1);
+  assert.equal((await san(null, ["session", "new", "p", "--message=-x"], none)).code, 1);
+  // -- の後ろは値として送る
+  assert.equal((await san(null, ["send", "s1", "--", "-m=-x"], none)).code, 1);
+  assert.match((await san(null, ["--help"], none)).text, /--message=-x/);
 });
