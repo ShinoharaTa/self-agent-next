@@ -1,0 +1,134 @@
+// 設定（docs/design/m1-core.md §8）。項目はここで全部を一度に決め、後の issue は足さない。知らない鍵はエラー。
+// エラーの文には鍵の名前だけを出し、値（webhook_url など）を出さない。
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { refuseUnderClaudeDir } from "./paths.ts";
+
+export type Config = {
+  server_name: string;
+  port: number;
+  owner_login: string; // 空なら TCP は全部 403
+  public_origin: string;
+  timezone: string | null; // IANA の名前。null = 機械の時刻帯
+  approval_timeout_min: number;
+  accounts: Record<string, string>; // 基盤 → 設定に書いた名前
+  webhook_url: string; // 空なら送らない。ログに出さない
+  claude: { disable_hooks: boolean; model: string | null; effort: string | null };
+  scope: { memory_max: string; tasks_max: number };
+};
+
+const DEFAULTS: Omit<Config, "server_name"> = {
+  port: 8810,
+  owner_login: "",
+  public_origin: "",
+  timezone: null,
+  approval_timeout_min: 15,
+  accounts: { claude: "main" },
+  webhook_url: "",
+  claude: { disable_hooks: true, model: null, effort: null },
+  scope: { memory_max: "2G", tasks_max: 256 },
+};
+
+type Obj = Record<string, unknown>;
+
+function isObj(v: unknown): v is Obj {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function fail(key: string, why: string): never {
+  throw new Error(`設定の ${key} が不正です: ${why}`);
+}
+
+function refuseUnknown(obj: Obj, known: string[], where: string): void {
+  for (const k of Object.keys(obj)) if (!known.includes(k)) fail(where + k, "知らない鍵");
+}
+
+function str(obj: Obj, key: string, where: string, def: string): string {
+  const v = key in obj ? obj[key] : def;
+  if (typeof v !== "string") fail(where + key, "文字列でない");
+  return v;
+}
+
+function strOrNull(obj: Obj, key: string, where: string, def: string | null): string | null {
+  const v = key in obj ? obj[key] : def;
+  if (v !== null && typeof v !== "string") fail(where + key, "文字列か null でない");
+  return v;
+}
+
+function int(obj: Obj, key: string, where: string, def: number, min: number, max: number): number {
+  const v = key in obj ? obj[key] : def;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max) fail(where + key, `${min}〜${max} の整数でない`);
+  return v;
+}
+
+function sub(obj: Obj, key: string): Obj {
+  const v = key in obj ? obj[key] : {};
+  if (!isObj(v)) fail(key, "オブジェクトでない");
+  return v;
+}
+
+export function parseConfig(raw: unknown): Config {
+  if (!isObj(raw)) fail("(全体)", "オブジェクトでない");
+  refuseUnknown(raw, ["server_name", ...Object.keys(DEFAULTS)], "");
+
+  const server_name = raw.server_name;
+  if (typeof server_name !== "string" || server_name === "") fail("server_name", "必須の文字列");
+
+  const timezone = strOrNull(raw, "timezone", "", DEFAULTS.timezone);
+  if (timezone !== null) {
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: timezone });
+    } catch {
+      fail("timezone", "IANA の時刻帯の名前でない");
+    }
+  }
+
+  const accountsRaw = "accounts" in raw ? raw.accounts : DEFAULTS.accounts;
+  if (!isObj(accountsRaw)) fail("accounts", "オブジェクトでない");
+  const accounts: Record<string, string> = {};
+  for (const [k, v] of Object.entries(accountsRaw)) {
+    if (typeof v !== "string" || v === "") fail(`accounts.${k}`, "空でない文字列でない");
+    accounts[k] = v;
+  }
+
+  const claudeRaw = sub(raw, "claude");
+  refuseUnknown(claudeRaw, Object.keys(DEFAULTS.claude), "claude.");
+  const disable_hooks = "disable_hooks" in claudeRaw ? claudeRaw.disable_hooks : DEFAULTS.claude.disable_hooks;
+  if (typeof disable_hooks !== "boolean") fail("claude.disable_hooks", "真偽値でない");
+
+  const scopeRaw = sub(raw, "scope");
+  refuseUnknown(scopeRaw, Object.keys(DEFAULTS.scope), "scope.");
+
+  return {
+    server_name,
+    port: int(raw, "port", "", DEFAULTS.port, 1, 65535),
+    owner_login: str(raw, "owner_login", "", DEFAULTS.owner_login),
+    public_origin: str(raw, "public_origin", "", DEFAULTS.public_origin),
+    timezone,
+    approval_timeout_min: int(raw, "approval_timeout_min", "", DEFAULTS.approval_timeout_min, 1, 24 * 60),
+    accounts,
+    webhook_url: str(raw, "webhook_url", "", DEFAULTS.webhook_url),
+    claude: {
+      disable_hooks,
+      model: strOrNull(claudeRaw, "model", "claude.", DEFAULTS.claude.model),
+      effort: strOrNull(claudeRaw, "effort", "claude.", DEFAULTS.claude.effort),
+    },
+    scope: {
+      memory_max: str(scopeRaw, "memory_max", "scope.", DEFAULTS.scope.memory_max),
+      tasks_max: int(scopeRaw, "tasks_max", "scope.", DEFAULTS.scope.tasks_max, 1, 1_000_000),
+    },
+  };
+}
+
+// path は paths.ts の resolvePaths().config。~/.claude の下なら読まずに断る。
+export function loadConfig(path: string, home: string = homedir()): Config {
+  refuseUnderClaudeDir("設定", path, home);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf8"));
+  } catch (e) {
+    const why = (e as NodeJS.ErrnoException).code === "ENOENT" ? "ファイルが無い" : "JSON として読めない";
+    throw new Error(`設定を読めません: ${why}`);
+  }
+  return parseConfig(raw);
+}
