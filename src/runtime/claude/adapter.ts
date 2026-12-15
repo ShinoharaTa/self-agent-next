@@ -2,6 +2,7 @@
 // - 子は scope（os/scope.ts）の中で起こし、ターンがどう終わっても scope を 1 回止める（G1）
 // - 子の環境から API キーなどを落とし、SAN_TURN を足す（R4。env.ts）
 // - 設定ファイルの env は flag 層の settings.env で戻し、プロジェクトの helper が在れば起こさない（§5.5 の 6。settings-guard.ts）
+// - MCP は常に strictMcpConfig: true で、渡すのは user 範囲の物だけ（§5.7。mcp-user.ts。プロジェクトの .mcp.json などは起きない）
 // - forceAsk が true の呼び出しは、PreToolUse の呼び戻しで ask に倒し、canUseTool で permission_request にする
 //   （user の設定の allow に当たる物でも。§5.5 の a。m0-results.md「#18 の最初の確認」）
 // - query と spawn は差し替えられる（テストでは偽物を渡す）
@@ -16,6 +17,7 @@ import { scopeCommand, type ScopeLimits } from "../../os/scope.ts";
 import type { Answer, Effort, Event, Probe, Question, Runtime, TurnSpec, Usage } from "../types.ts";
 import { classify, type TurnFacts } from "./classify.ts";
 import { childEnv, scrubKeys } from "./env.ts";
+import { readUserMcp, UNREADABLE_TEXT, userMcpPath, type UserMcp } from "./mcp-user.ts";
 import { execProbe, probeClaude, type ProbeExec } from "./probe.ts";
 import { guardSettingsEnv, settingsFiles } from "./settings-guard.ts";
 
@@ -238,7 +240,7 @@ export class ClaudeRuntime implements Runtime {
     }
   }
 
-  #options(spec: TurnSpec, t: Turn, chan: Channel<Event>, env: Record<string, string>, settingsEnv: Record<string, string>): Options {
+  #options(spec: TurnSpec, t: Turn, chan: Channel<Event>, env: Record<string, string>, settingsEnv: Record<string, string>, mcp: UserMcp): Options {
     // §5.5 の a: forceAsk が true の物は ask に倒す（allow の設定に勝ち、canUseTool に来る）。判定が投げたら訊く側に倒す。
     const preToolUse: HookCallback = async (input) => {
       if (input.hook_event_name !== "PreToolUse") return {};
@@ -282,6 +284,9 @@ export class ClaudeRuntime implements Runtime {
       ...(spec.conversationId ? { resume: spec.conversationId } : {}),
       ...(spec.model ? { model: spec.model } : {}),
       ...(spec.effort ? { effort: spec.effort } : {}),
+      // §5.7: 起きる MCP サーバーは渡した物だけ。TurnSpec・設定から外せない（上の展開より後に置く）
+      mcpServers: mcp.servers,
+      strictMcpConfig: true,
     };
   }
 
@@ -300,7 +305,11 @@ export class ClaudeRuntime implements Runtime {
         chan.close();
         return;
       }
-      for await (const m of this.#query({ prompt: spec.prompt, options: this.#options(spec, t, chan, env, guard.env) })) {
+      // §5.7: user 範囲の MCP をターンごとに読み直す。読めなければ空で起こす。Event に警告の種類が無い（§3.1）ので、理由と数を記録に出す（中身は書かない）
+      const mcp = await readUserMcp(userMcpPath(this.#parentEnv));
+      if (mcp.state !== "ok" && mcp.state !== "absent") this.#log(`claude: user 範囲の MCP の設定を読めなかったので、MCP 無しで起こした（理由: ${UNREADABLE_TEXT[mcp.state]}）`);
+      else if (mcp.dropped) this.#log(`claude: user 範囲の MCP の設定のうち ${mcp.dropped} 個は名前・型・形が違う・数の上限を超えるので渡さない`);
+      for await (const m of this.#query({ prompt: spec.prompt, options: this.#options(spec, t, chan, env, guard.env, mcp) })) {
         if (m.type === "system" && m.subtype === "init") {
           conversationId = m.session_id;
           chan.push({ type: "started", conversationId });

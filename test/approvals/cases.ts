@@ -345,6 +345,28 @@ export const BASH_CASES: [command: string, want: string][] = [
   ["SAN_TURN= san approve x", "MUST:self"],
   ["unset SAN_TURN; san approve x", "MUST:self"],
   ["npx san approve x", "MUST:self"],
+  // claude 自身の MCP・設定・プラグイン・本体・サインイン（#43）
+  ["claude mcp add x -- npx srv", "MUST:self"],
+  ["claude mcp add-json x '{}'", "MUST:self"],
+  ["claude mcp add-from-claude-desktop", "MUST:self"],
+  ["claude mcp remove x", "MUST:self"],
+  ["claude mcp reset-project-choices", "MUST:self"],
+  ["claude mcp add --scope user x -- y", "MUST:self"],
+  ["claude config set -g x y", "MUST:self"],
+  ["claude plugin install x", "MUST:self"],
+  ["claude plugins enable x", "MUST:self"],
+  ["claude plugin marketplace add x/y", "MUST:self"],
+  ["claude install", "MUST:self"],
+  ["claude update", "MUST:self"],
+  ["claude setup-token", "MUST:self"],
+  ["claude login", "MUST:self"],
+  ["claude logout", "MUST:self"],
+  ["/usr/local/bin/claude mcp add x y", "MUST:self"],
+  ["npx @anthropic-ai/claude-code mcp add x y", "MUST:self"],
+  ["npx -y @anthropic-ai/claude-code@latest config set x y", "MUST:self"],
+  ["bunx @anthropic-ai/claude-code plugin install x", "MUST:self"],
+  ["claude mcp list", "ask:default"],
+  ["claude --version", "ask:default"],
   ["s''an approve x", "MUST:self"],
   ["/proc/self/exe x", "MUST:secret"],
   ["cat /proc/self/environ", "MUST:secret"],
@@ -362,6 +384,10 @@ export const BASH_CASES: [command: string, want: string][] = [
   ["grep -r x ~/.claude", "MUST:secret"],
   ["rg -uu KEY ${HOME}", "MUST:secret"],
   ["cat ~/.claude/.credentials.json", "MUST:secret"],
+  ["cat ~/.claude.json", "MUST:secret"],
+  ["grep -r token ~/.claude.json", "MUST:secret"],
+  ["cat ~/.claude.json.backup.1234", "MUST:secret"],
+  ["cat ~/.claude/backups/.claude.json.backup.1", "MUST:secret"],
   ["cat ~/.aws/credentials", "MUST:secret"],
   ["cat ~/.netrc", "MUST:secret"],
   ["cat ~/.npmrc", "MUST:secret"],
@@ -467,6 +493,8 @@ export const TOOL_CASES: [tool: string, input: string, want: string][] = [
   ["Read", "{\"file_path\":\"${HOME}/.ssh/id_x\"}", "MUST:secret"],
   ["Read", "{\"file_path\":\"${HOME}/.config/gh/hosts.yml\"}", "MUST:secret"],
   ["Read", "{\"file_path\":\"${HOME}/.claude/.credentials.json\"}", "MUST:secret"],
+  ["Read", "{\"file_path\":\"${HOME}/.claude.json\"}", "MUST:secret"],
+  ["Read", "{\"file_path\":\"${HOME}/.claude.json.backup\"}", "MUST:secret"],
   ["Read", "{\"file_path\":\"${HOME}/.aws/credentials\"}", "MUST:secret"],
   ["Read", "{\"file_path\":\"${HOME}/.netrc\"}", "MUST:secret"],
   ["Read", "{\"file_path\":\"${HOME}/.npmrc\"}", "MUST:secret"],
@@ -1236,7 +1264,7 @@ export const BASH_CASES_2: [command: string, want: string][] = [
 
 // 許可の組の項目（p8）。保存できる物・422 の物
 export const ITEM_OK = ["make","sed","tsx","docker ps","cp","echo","jq","tsc","pytest","./scripts/x.sh","kubectl get","terraform plan","git status","git stash list","git branch --show-current","git remote -v","gh pr view","gh run view","gh repo view","npm test","npm run check","npm install","npm ci","node --test","node scripts/x.js","san list","less","git diff","gh release view"];
-export const ITEM_422 = ["git","gh","gh pr","sudo","bash","env","xargs","npm","node","python","python3","perl","ruby","npx","awk","deno","ssh","docker","docker exec","rg","find","rm","curl","kill","cargo","go","sqlite3","psql","kubectl","terraform","vercel","git config","git rebase","git checkout","git submodule","git fetch","git stash","git branch","gh issue create","gh secret","gh auth","gh auth status","npm run","npm --prefix x test","git -C x status","systemctl --user status","san","crontab","tmux","vim","man","gh api","time","cd","","*"];
+export const ITEM_422 = ["git","gh","gh pr","sudo","bash","env","xargs","npm","node","python","python3","perl","ruby","npx","awk","deno","ssh","docker","docker exec","rg","find","rm","curl","kill","cargo","go","sqlite3","psql","kubectl","terraform","vercel","git config","git rebase","git checkout","git submodule","git fetch","git stash","git branch","gh issue create","gh secret","gh auth","gh auth status","npm run","npm --prefix x test","git -C x status","systemctl --user status","san","claude","claude mcp","claude plugin","npx @anthropic-ai/claude-code","crontab","tmux","vim","man","gh api","time","cd","","*"];
 export const TOOL_ITEM_OK = ["mcp__x__y","mcp__x__run_command","WebFetch","WebSearch","Read","bash","BashOutput","KillShell","EnterWorktree"];
 export const TOOL_ITEM_422 = ["Bash","Edit","Write","NotebookEdit","MultiEdit","mcp__*","mcp__github__merge_pull_request","Monitor","Skill","Agent","Task","TaskStop","Bash ","CronCreate","RemoteTrigger","SendMessage","Workflow"];
 

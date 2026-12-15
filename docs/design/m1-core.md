@@ -147,7 +147,7 @@ export interface Bus { emit(e: BusEvent): void; on(fn: (e: BusEvent) => void): (
 ```
 ### 3.3 Claude のアダプタ（#18）と、偽の基盤（#17）
 - **対応**【確: 型】: `system/init` → started ／ assistant の text → text ／ tool_result → tool ／ `canUseTool` → permission_request（道具が `AskUserQuestion` なら question。答えは `updatedInput.answers`【確: sdk-tools の型。通るかは【未: #18】】）／ `rate_limit_event` → quota（`resetsAt` 秒 → ms、`rateLimitType` → window）／ result → result か error。`Usage.modelCalls` は result の `num_turns`
-- **起こし方**: `permissionMode:"default"` 固定・`settings:{disableAllHooks:true, env:<§5.5 の 6 で作る戻しの表>}`（`settingsDelivery:"initialize"`）・`systemPrompt:{type:"preset",preset:"claude_code",append:<固定の文>}`・`settingSources` は渡さない（D9）・`spawnClaudeCodeProcess` で scope に入れる・`forceAsk` の扱いは §5.5
+- **起こし方**: `permissionMode:"default"` 固定・`settings:{disableAllHooks:true, env:<§5.5 の 6 で作る戻しの表>}`（`settingsDelivery:"initialize"`）・`systemPrompt:{type:"preset",preset:"claude_code",append:<固定の文>}`・`settingSources` は渡さない（D9）・`strictMcpConfig:true` 固定（外せない）と `mcpServers:<${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json の直下の mcpServers のうち形の正しい物>`（§5.7。ターンごとに読み直す）・`spawnClaudeCodeProcess` で scope に入れる・`forceAsk` の扱いは §5.5
 - **発言の頭**（core が付ける）: `[2026-12-15 16:40 +09:00 出どころ=owner 入口=web]` + 改行 + 本文。時刻帯は設定の `timezone`（IANA の名前。既定は null = 機械の時刻帯）。`signin` の日付も同じ時刻帯
 - **multiSelect の答え**: API は `answers:{<問いの文>:[label,…]}`（自由入力は 1 要素）。Runtime の `Answer.answers` は `", "` で繋いだ 1 つの文字列【確: sdk-tools の型のコメント】
 - **終わり方と `ErrorKind`**（`classify.ts`。純関数。上から順に当てる。`subtype` だけでは決めない）:
@@ -236,9 +236,9 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | 必ず訊く `listen` | `0.0.0.0`・`[::]`・値が `127.0.0.1` `localhost` でない `--host` | — |
 | 必ず訊く `outside` | Edit・Write・NotebookEdit の先（realpath）が cwd と `/tmp` の外。Bash の書き込み系（`rm` `mv` `cp` `tee` `ln` `chmod` `chown` `mkdir` `touch` `dd` `truncate` `install`・`>` `>>`・git の `--output`）で、語の先が cwd と `/tmp` の外 | — |
 | 必ず訊く `guard` | cwd の中でも、`.git/`・`.claude/`・`.husky/`・`.githooks/` の下と `.mcp.json` への Edit・Write・NotebookEdit と Bash の書き込み系（フックと設定は、次の命令で任意実行になる） | — |
-| 必ず訊く `secret` | Read・Grep・Glob の先と Bash の語の先（realpath）が、`~/.ssh`・`~/.gnupg`・`~/.aws`・`~/.netrc`・`~/.npmrc`・`~/.git-credentials`・`~/.docker/config.json`・`~/.kube/`・`~/.config/gh`・`~/.codex`・`~/.claude/.credentials*`・`~/.bash_history` `~/.zsh_history` `~/.python_history` `~/.node_repl_history` `~/.psql_history`・`/proc` の下の全部（グロブは当たりうる最も広い範囲で見る）・Server のデータと設定の置き場の下、または名前が `.env` `.env.*` `.envrc` `*.pem` `*.key` `id_*` のファイル（場所を問わない）。再帰で読む物（`grep -r`・`rg`・`find`・`du -a`・`ls -R`・`tree`・Grep・Glob・途中の階層のグロブ）は、先が上の置き場の祖先（`~`・`~/.config`・`/` など）でも当たる | — |
+| 必ず訊く `secret` | Read・Grep・Glob の先と Bash の語の先（realpath）が、`~/.ssh`・`~/.gnupg`・`~/.aws`・`~/.netrc`・`~/.npmrc`・`~/.git-credentials`・`~/.docker/config.json`・`~/.kube/`・`~/.config/gh`・`~/.codex`・`~/.claude/.credentials*`・`~/.claude.json`（`~/.claude.json.*` の控えと `~/.claude/backups` も。#43）・`~/.bash_history` `~/.zsh_history` `~/.python_history` `~/.node_repl_history` `~/.psql_history`・`/proc` の下の全部（グロブは当たりうる最も広い範囲で見る）・Server のデータと設定の置き場の下、または名前が `.env` `.env.*` `.envrc` `*.pem` `*.key` `id_*` のファイル（場所を問わない）。再帰で読む物（`grep -r`・`rg`・`find`・`du -a`・`ls -R`・`tree`・Grep・Glob・途中の階層のグロブ）は、先が上の置き場の祖先（`~`・`~/.config`・`/` など）でも当たる | — |
 | 必ず訊く `exec` | 読むだけに見えて任意実行になる口: `git -c …`・`git --exec-path=…`・`find` の `-exec` `-execdir` `-ok` `-okdir` `-fprint` `-fprintf` `-fls`・`rg --pre` | — |
-| 必ず訊く `self` | 語の先（realpath）が Server のデータ・設定・ソケットの置き場の下（コードの置き場は含めない。自分自身の開発は普通の作業）・`san` の `approve` `deny` `answer` `project` `device`・自分の待ち受け（`127.0.0.1:<port>`・`localhost:<port>`・ソケットのパス）を含む命令（`curl` など） | — |
+| 必ず訊く `self` | 語の先（realpath）が Server のデータ・設定・ソケットの置き場の下（コードの置き場は含めない。自分自身の開発は普通の作業）・`san` の `approve` `deny` `answer` `project` `device`・`claude` 自身の MCP・設定・プラグイン・本体・サインインを変える副コマンド（§5.7。#43）・自分の待ち受け（`127.0.0.1:<port>`・`localhost:<port>`・ソケットのパス）を含む命令（`curl` など） | — |
 | 必ず訊く `destroy` | `rm` の再帰（`-r` `-R` `--recursive`。`-rf` などの束ねた形も）・`git reset --hard`・`git clean -f`・`find … -delete`・SQL の `DROP` `TRUNCATE` | 全部 |
 | 必ず訊く `opaque` | §5.2 の 4 | — |
 | 通す `read` | Read・Glob・Grep・LSP・TodoWrite・Task*・ToolSearch・WebSearch・Agent・EnterPlanMode・ExitPlanMode | — |
@@ -273,6 +273,14 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 - 時間切れは **Server のタイマー**: `expires_at = 作った時刻 + approval_timeout_min`（既定 15。設定で 1〜20。20 分までは待てる【確: m0】）。切れたら `expired`・via=timer・基盤に deny（「時間切れで拒否」）・audit。notices の行は残り、鳴らし直さない。起動時にも切れた行を掃く。答えと同時のときは §2 の先勝ち
 - 質問は同じ行（kind=question）。答えは `answers` で返し、lines に「オーナーの答え」として残す。時間切れは deny
 - 答え・拒否・時間切れ・取り消しは全部 audit に残す（`via`・`device_id`）
+### 5.7 MCP サーバーの起動（#43。`runtime/claude/mcp-user.ts`）
+- **目的**: 登録したリポジトリの `.mcp.json`（と local 範囲・プラグイン・エージェント定義の `mcpServers`）のサーバーが、承認なしで起きる経路を塞ぐ。今の起こし方では、未信頼の一時フォルダの `.mcp.json` の stdio のサーバーが確認なしで起きる【確: m0-results.md「#43」の T1】
+- **常に strict・外せない**: アダプタは `strictMcpConfig:true` を必ず渡す。設定・`TurnSpec`・API に切る口を作らない。起きるのはアダプタが `mcpServers` で渡した物だけ（strict で `.mcp.json` のサーバーは起きない【確: T1】。エージェント定義の frontmatter の物も strict では起きない【型: `strictMcpConfig` の説明「on-disk agent frontmatter — including subagent frontmatter MCP」。実測では strict 無しでも起きず、原因は未切り分け（T4）】）
+- **渡す物**: `${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json` の直下の `mcpServers`（user 範囲）のうち、名前が `^[A-Za-z0-9_-]{1,64}$` で、型が stdio（`type` 無しを含む）・http・sse で、要る項目（stdio は空でない `command`、http・sse は `http:`・`https:` の `url`（`new URL` で確かめる））と知っている項目（`args` は文字列の並び、`env`・`headers` は文字列の値の表、`timeout` は数、`alwaysLoad` は真偽）の型が合う物を全部。知らない項目はそのまま渡す。64 個まで（超えた分は落とす）。ターンごとに読み直す。相対の `CLAUDE_CONFIG_DIR` は使わず `$HOME` に倒す。`projects[…]` と cwd の下は読まない。渡した物は strict でも `connected` になり、http の物も `needs-auth` に落ちない【確: T2】
+- **読めないときは空**: ファイルが無い・読めない（通常のファイルでない・16MiB を超える。§5.5 の 6 と同じ読み方で、上限だけ大きい。頭の BOM は取り除く）・JSON でない（claude 自身が書いている最中に当たった時のため、50ms 空けて 1 回だけ読み直す）・`mcpServers` がオブジェクトでない → `mcpServers:{}` で起こす（断らない）。名前・型・形の違う項目は 1 つずつ落とす。読めなかったときは黙らず、記録（`log`。§3.1 の Event に警告の種類が無いため）に「user 範囲の MCP の設定を読めなかったので、MCP 無しで起こした（理由: 大きすぎる / JSON でない / 通常ファイルでない / 読めない）」を、落とした項目が在れば数を書き、中身（env・headers・URL・命令の引数）はログ・audit・Event・エラーの文に書かない。無いのは正常なので記録しない
+- **claude.ai のコネクタ**: strict では起きない（`mcpServerStatus()` から消える）【確: T3】。M1 はコネクタ無しで進める（オーナーの決定）。戻すなら後の段で（strict を外さずに戻す道は未確認）。手がかり: `mcpServers` に `claudeai-proxy` 型を明示で渡す形が SDK の型に在る（未確認。後の段）
+- **承認の側**（§5.3）: `claude`（`npx`・`bunx` 越しの `@anthropic-ai/claude-code` も）の `mcp add` `add-json` `add-from-claude-desktop` `remove` `reset-project-choices`・`config set`・`plugin`/`plugins` の `install` `enable` `marketplace add`・`install` `update` `setup-token` `login` `logout` は必ず訊く `self`。`claude` を 1 語で許可の組に入れられない（422）。`~/.claude.json`（と `~/.claude.json.*`・`~/.claude/backups`）を読むのは `secret`
+- **M2 以降**: プロジェクトの `.mcp.json` を承認つきで使う道・プラグインの MCP（M1 では失う）・コネクタ
 
 ## 6. 枠待ちとやり直し（#21。数値は arch §2.3・#21 の追記・今の self-agent の #483 の決定のまま）
 - 枠の行は `quota` の Event のたびに upsert（`QuotaPolicy.seen`。毎ターン 1 回来る【確: m0】）。鍵は「基盤・account・window」で、窓が複数在れば行も複数。account は設定の `accounts.<基盤>`
@@ -385,4 +393,5 @@ M1 で満たす範囲: G2 は前半（起こした物を scope で止める・`p
 ## 11. 未確認（オーナーが決める事は無い）
 - 【未 → #18 の最初の確認】`PreToolUse` の呼び戻しが `disableAllHooks` の下でも走り、ask が allow の設定に勝つか（§5.5）。【未 → #18 の仕上げ】`disableAllHooks` の効き目／`AskUserQuestion` の答えの返し方／途中で止めた会話の resume
 - 【確 → #38】設定ファイルの env: user・project の env は今の起こし方で子の Bash に入る／flag 層の `settings.env` が project の env に勝つ／project の `ANTHROPIC_BASE_URL`・`HTTPS_PROXY` は効き、§5.5 の 6 の表で戻すとサブスクのまま通る／worktree の中でも本体の根の `settings.local.json` の env が入る（m0-results.md「#38」。§5.5 の 6 は実測のとおり「戻す」で作った）
+- 【確 → #43】MCP: 今の起こし方では cwd の `.mcp.json` の stdio のサーバーが確認なしで起き、`strictMcpConfig:true` で起きない／strict + user 範囲を渡し直すと stdio・http とも `connected`／claude.ai のコネクタは strict で消える／エージェント定義の frontmatter の `mcpServers` は未信頼のフォルダでは strict の有無によらず起きなかった（信頼済みのフォルダでは試していない）（m0-results.md「#43」。§5.7）
 - 【未 → 当たった時】利用枠の上限の実際の形（`classify` は印が無ければ unknown に倒す）。【未 → #25】`tailscale serve` に 1 本足す操作に sudo が要るか／iOS Safari の実機
