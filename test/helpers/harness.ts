@@ -5,7 +5,7 @@ import { setImmediate as tick } from "node:timers/promises";
 import type { DatabaseSync } from "node:sqlite";
 import { createBus } from "../../src/core/bus.ts";
 import { addProject, Sessions } from "../../src/core/sessions.ts";
-import { ensureServer, type ProjectRow } from "../../src/core/store.ts";
+import { createCtx, ensureServer, type Ctx, type ProjectRow } from "../../src/core/store.ts";
 import { newId } from "../../src/lib/id.ts";
 import type { Ask, BusEvent, Clock, Gate, QuotaPolicy, Scopes } from "../../src/ports.ts";
 import { FakeRuntime, type FakeScript, type FakeStep } from "../../src/runtime/fake.ts";
@@ -30,15 +30,17 @@ export class FakeGate implements Gate {
   mode: "deny" | "pending" = "deny";
   readonly asks: Ask[] = [];
   readonly ended: string[] = [];
+  readonly #ctx: Ctx;
   readonly #db: DatabaseSync;
   readonly #clock: Clock;
   readonly #serverId: string;
   readonly #waiting = new Map<string, { turnId: string; requestId: string; resolve: (a: Answer) => void }>();
 
-  constructor(db: DatabaseSync, clock: Clock, serverId: string) {
-    this.#db = db;
-    this.#clock = clock;
-    this.#serverId = serverId;
+  constructor(ctx: Ctx) {
+    this.#ctx = ctx;
+    this.#db = ctx.db;
+    this.#clock = ctx.clock;
+    this.#serverId = ctx.serverId;
   }
 
   mustAsk(): boolean {
@@ -73,7 +75,9 @@ export class FakeGate implements Gate {
   endTurn(turnId: string): void {
     this.ended.push(turnId);
     // 前の起動で作られた行も、台帳から取り消す
-    this.#db.prepare("UPDATE approvals SET status = 'cancelled', decided_at = ?, via = 'system' WHERE turn_id = ? AND status = 'pending'").run(this.#clock.now(), turnId);
+    const rows = this.#db.prepare("UPDATE approvals SET status = 'cancelled', decided_at = ?, via = 'system' WHERE turn_id = ? AND status = 'pending' RETURNING id")
+      .all(this.#clock.now(), turnId) as { id: string }[];
+    for (const r of rows) this.#ctx.emit({ type: "approval", approvalId: r.id });   // 同じ Ctx で、core のトランザクションの確定後に流れる
     for (const [id, w] of this.#waiting) {
       if (w.turnId !== turnId) continue;
       this.#waiting.delete(id);
@@ -113,41 +117,47 @@ export class FakeScopes implements Scopes {
 
 export type Harness = {
   tmp: TmpDb; db: DatabaseSync; clock: FakeClock; events: BusEvent[];
+  inTx: BusEvent[];   // トランザクションの中で届いてしまった出来事（空であるべき）
   serverId: string; bootId: string; runtime: Runtime; gate: FakeGate; quota: FakeQuota; scopes: FakeScopes;
   core: Sessions; project: ProjectRow; home: string;
   addProject(name: string): ProjectRow;
   // 同じ DB で core を起こし直す（前の core は捨てる）。
-  reboot(script: FakeScript): Promise<Harness>;
+  reboot(script: FakeScript, opts?: Opts): Promise<Harness>;
   close(): void;
 };
 
-type Opts = { runtime?: Runtime; clock?: FakeClock; timezone?: string | null };
+type Opts = { runtime?: Runtime; clock?: FakeClock; timezone?: string | null; scopes?: FakeScopes };
 
 function build(tmp: TmpDb, script: FakeScript, opts: Opts, serverId: string): Harness {
   const db = tmp.db;
   const clock = opts.clock ?? createFakeClock(Date.UTC(2026, 11, 15, 7, 40));
   const bus = createBus();
   const events: BusEvent[] = [];
-  bus.on((e) => events.push(e));
+  const inTx: BusEvent[] = [];
+  bus.on((e) => {
+    events.push(e);
+    if (db.isTransaction) inTx.push(e);
+  });
+  const ctx = createCtx(db, clock, bus, serverId);
   const runtime = opts.runtime ?? new FakeRuntime(script, clock);
-  const gate = new FakeGate(db, clock, serverId);
+  const gate = new FakeGate(ctx);
   const quota = new FakeQuota();
-  const scopes = new FakeScopes();
+  const scopes = opts.scopes ?? new FakeScopes();
   const bootId = newId("b", clock.now());
-  const core = new Sessions({ db, clock, bus, serverId, bootId, runtimes: [runtime], scopes, gate, quota, timezone: opts.timezone ?? "Asia/Tokyo" });
+  const core = new Sessions({ ctx, bootId, runtimes: [runtime], scopes, gate, quota, timezone: opts.timezone ?? "Asia/Tokyo" });
   const home = join(tmp.dir, "home");
   const places = { home, dataDir: join(tmp.dir, "data"), configDir: join(tmp.dir, "config") };
   const h: Harness = {
-    tmp, db, clock, events, serverId, bootId, runtime, gate, quota, scopes, core, home,
+    tmp, db, clock, events, inTx, serverId, bootId, runtime, gate, quota, scopes, core, home,
     project: undefined as unknown as ProjectRow,
     addProject(name) {
       const dir = join(tmp.dir, "work", name);
       mkdirSync(dir, { recursive: true });
       return addProject(core.ctx, { name, path: dir, runtime: runtime.id }, places, WEB);
     },
-    async reboot(next) {
+    async reboot(next, more = {}) {
       core.close();
-      const h2 = build(tmp, next, { clock }, serverId);
+      const h2 = build(tmp, next, { clock, ...more }, serverId);
       h2.project = h.project;
       return h2;
     },

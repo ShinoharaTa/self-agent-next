@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { ackNotice } from "../../src/core/notices.ts";
@@ -107,6 +107,20 @@ test("プロジェクトの登録: ~/.claude の下・相対パス・無い所�
   for (const path of [claudeDir, join(h.home, ".claude"), "rel/path", join(h.tmp.dir, "nothing"), "/", h.home, dataSub]) {
     assert.throws(() => addProject(h.core.ctx, { name: "x", path }, places, WEB), { status: 422, code: "invalid_project" }, path);
   }
+  // symlink と末尾の /.. は realpath で解いてから比べる
+  const links = join(h.tmp.dir, "links");
+  mkdirSync(links, { recursive: true });
+  symlinkSync(claudeDir, join(links, "to-claude"));
+  symlinkSync(h.home, join(links, "to-home"));
+  symlinkSync(dataSub, join(links, "to-data"));
+  for (const path of [join(links, "to-claude"), join(links, "to-home"), join(links, "to-data"), `${claudeDir}/..`, `${h.home}/.claude/projects/..`, `${join(h.tmp.dir, "data", "x")}/..`]) {
+    assert.throws(() => addProject(h.core.ctx, { name: "x", path }, places, WEB), { status: 422, code: "invalid_project" }, path);
+  }
+  const target = join(h.tmp.dir, "work", "real");
+  mkdirSync(target, { recursive: true });
+  symlinkSync(target, join(links, "to-real"));
+  assert.equal(addProject(h.core.ctx, { name: "via-link", path: join(links, "to-real") }, places, WEB).path, target);
+  assert.throws(() => addProject(h.core.ctx, { name: "again", path: `${target}/../real` }, places, WEB), { status: 409, code: "project_exists" });
   assert.throws(() => addProject(h.core.ctx, { name: "proj", path: join(h.tmp.dir, "work", "proj") }, places, WEB), { status: 409, code: "project_exists" });
   const ok = h.addProject("other");
   assert.equal(ok.runtime, "fake");

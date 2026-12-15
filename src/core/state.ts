@@ -11,7 +11,7 @@ const FROM: Record<Exclude<TurnStatus, "queued">, TurnStatus[]> = {
   waiting_approval: ["running"],
   done: ["running", "waiting_approval"],
   quota_wait: ["running", "waiting_approval"],
-  failed: ["running", "waiting_approval"],
+  failed: ["running", "waiting_approval", "queued"],   // queued は順番待ちから始められなかった物（queue.ts）
   interrupted: ["running", "waiting_approval"],
   stopped: ["queued", "running", "waiting_approval", "quota_wait"],
   retried: ["quota_wait"],

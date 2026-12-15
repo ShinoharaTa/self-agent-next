@@ -2,10 +2,9 @@
 // ターンを走らせて Event を台帳に写す・一覧の display。基盤・scope・承認・枠は引数で受け、実装を import しない（§9）。
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import { newId } from "../lib/id.ts";
 import { isUnderClaudeDir } from "../paths.ts";
-import type { Ask, Bus, Clock, Gate, Policy, QuotaPolicy, Scopes, TurnControl } from "../ports.ts";
+import type { Ask, Gate, Policy, QuotaPolicy, Scopes, TurnControl } from "../ports.ts";
 import type { Answer, Effort, ErrorKind, Event, Runtime, RuntimeId, TurnSpec } from "../runtime/types.ts";
 import { audit, type Actor } from "./audit.ts";
 import { cacheCheck, type CacheCheck } from "./fingerprint.ts";
@@ -14,7 +13,7 @@ import { Queue } from "./queue.ts";
 import { recover, unitPrefix } from "./recover.ts";
 import { applyTurn } from "./state.ts";
 import {
-  appendLine, CoreError, createCtx, getProject, getSession, getTurn, lastTurn,
+  appendLine, CoreError, getProject, getSession, getTurn, lastTurn,
   type Ctx, type LineRow, type ProjectRow, type SessionRow, type SessionStatus, type TurnRow,
 } from "./store.ts";
 
@@ -82,6 +81,10 @@ export function promptHead(at: number, timezone: string | null, origin: string, 
   return `[${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute} ${offset} 出どころ=${origin} 入口=${via}]`;
 }
 
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
 function clip(s: string): string {
   const line = s.replace(/\s+/g, " ").trim();
   return line.length > NOTE_MAX ? line.slice(0, NOTE_MAX - 1) + "…" : line;
@@ -90,8 +93,8 @@ function clip(s: string): string {
 // ---- 芯 ----
 
 export type SessionsDeps = {
-  db: DatabaseSync; clock: Clock; bus: Bus;
-  serverId: string; bootId: string;   // bootId は main.ts が起動ごとに作る（turns.owner_boot）
+  ctx: Ctx;                           // main.ts が 1 つ作り、#20〜#22 にも同じ物を配る（トランザクションと確定後の emit を共有する）
+  bootId: string;                     // main.ts が起動ごとに作る（turns.owner_boot）
   runtimes: Runtime[]; scopes: Scopes; gate: Gate; quota: QuotaPolicy;
   timezone: string | null;            // 設定の timezone
 };
@@ -101,13 +104,18 @@ export class Sessions implements TurnControl {
   readonly #d: SessionsDeps;
   readonly #runtimes: Map<string, Runtime>;
   readonly #queue: Queue;
+  readonly #active = new Map<string, string>();   // 走らせているターン → プロジェクト。scope を止め終えるまで（台帳が終わっていても）同じ cwd を塞ぐ
   #closed = false;
 
   constructor(deps: SessionsDeps) {
     this.#d = deps;
-    this.ctx = createCtx(deps.db, deps.clock, deps.bus, deps.serverId);
+    this.ctx = deps.ctx;
     this.#runtimes = new Map(deps.runtimes.map((r) => [r.id as string, r]));
-    this.#queue = new Queue(this.ctx, deps.quota, (t, rt) => this.#begin(t, rt));
+    this.#queue = new Queue(this.ctx, deps.quota, {
+      start: (t, rt) => this.#begin(t, rt),
+      busy: () => this.#active.values(),
+      fail: (t, e) => this.#fail(t.id, "crashed", errText(e), null),
+    });
   }
 
   // 起動時: 持ち主のいないターンを中断に倒し、scope を掃いてから順番待ちを回す。
@@ -183,7 +191,7 @@ export class Sessions implements TurnControl {
   cancelRetry(sessionId: string, actor: Actor): SessionView {
     const last = this.#lastOf(sessionId);
     if (last?.status !== "quota_wait") throw new CoreError(409, "not_quota_wait", "利用枠待ちでない");
-    void this.#stopTurn(last.id, actor);
+    this.#stopTurn(last.id, actor).catch(() => {});   // quota_wait は基盤を止めないので、ここで投げる物は無い見込み
     return this.view(sessionId);
   }
 
@@ -203,7 +211,7 @@ export class Sessions implements TurnControl {
   }
 
   stop(turnId: string, via: string): void {
-    void this.#stopTurn(turnId, { via });
+    this.#stopTurn(turnId, { via }).catch(() => {});   // 基盤の cancel が断っても、ターンは既に stopped で、scope は #run の終わりで止める
   }
 
   pump(): void {
@@ -310,7 +318,10 @@ export class Sessions implements TurnControl {
       this.ctx.db.prepare("UPDATE sessions SET prompt_hash = ? WHERE id = ?").run(hash, session.id);
       return true;
     });
-    if (ok) void this.#run(turn.id, rt, unit);
+    if (ok) {
+      this.#active.set(turn.id, session.project_id);
+      this.#run(turn.id, rt, unit).catch(() => {});   // #run は中で受け止める。ここは念のため
+    }
     return ok;
   }
 
@@ -319,6 +330,7 @@ export class Sessions implements TurnControl {
     return s === "running" || s === "waiting_approval";
   }
 
+  // running / waiting_approval（順番待ちから始められなかった物は queued）→ failed。
   #fail(turnId: string, kind: ErrorKind, message: string, raw: unknown): void {
     applyTurn(this.ctx, this.#d.gate, {
       to: "failed", turnId, set: { error_kind: kind, error_raw: JSON.stringify(raw ?? { message }) },
@@ -328,17 +340,45 @@ export class Sessions implements TurnControl {
 
   // 1 ターンを走らせ、Event を台帳に写す。終わり方に関わらず scope を止め、順番待ちを回す。
   async #run(turnId: string, rt: Runtime, unit: string): Promise<void> {
-    const turn = getTurn(this.ctx.db, turnId)!;
-    const session = getSession(this.ctx.db, turn.session_id)!;
-    const project = getProject(this.ctx.db, session.project_id)!;
-    const policy = JSON.parse(project.policy) as Policy;
-    const spec: TurnSpec = {
-      turnId, sessionId: session.id, cwd: project.path, model: session.model, effort: session.effort as Effort | null,
-      conversationId: session.conversation_id,
-      prompt: `${promptHead(turn.created_at, this.#d.timezone, turn.origin, turn.via)}\n${turn.prompt}`,
-      env: { SAN_TURN: turnId }, unit,
-      forceAsk: (tool, input) => this.#d.gate.mustAsk(project.path, tool, input),
-    };
+    try {
+      await this.#play(turnId, rt);
+    } finally {
+      if (!this.#closed) {
+        await this.#d.scopes.stop(unit).catch(() => {});   // 止められなくても先へ進む（次の起動で recover が掃く）
+        this.#active.delete(turnId);
+        try {
+          this.pump();
+        } catch (e) {
+          console.error(`core: 順番待ちを回せない: ${errText(e)}`);
+        }
+      } else {
+        this.#active.delete(turnId);
+      }
+    }
+  }
+
+  // 基盤を走らせ、Event を台帳に写す。投げずに終わる（失敗はターンの failed にする）。
+  async #play(turnId: string, rt: Runtime): Promise<void> {
+    let spec: TurnSpec;
+    let session: SessionRow;
+    let project: ProjectRow;
+    let policy: Policy;
+    try {
+      const turn = getTurn(this.ctx.db, turnId)!;
+      session = getSession(this.ctx.db, turn.session_id)!;
+      project = getProject(this.ctx.db, session.project_id)!;
+      policy = JSON.parse(project.policy) as Policy;
+      spec = {
+        turnId, sessionId: session.id, cwd: project.path, model: session.model, effort: session.effort as Effort | null,
+        conversationId: session.conversation_id,
+        prompt: `${promptHead(turn.created_at, this.#d.timezone, turn.origin, turn.via)}\n${turn.prompt}`,
+        env: { SAN_TURN: turnId }, unit: turn.unit!,
+        forceAsk: (tool, input) => this.#d.gate.mustAsk(project.path, tool, input),
+      };
+    } catch (e) {
+      this.#failSafe(turnId, e);
+      return;
+    }
     const waiting = new Set<string>();   // 答えを待っている requestId
     const ask = (req: Omit<Ask, "turnId" | "sessionId" | "cwd" | "policy">): void => {
       const { pending, answer } = this.#d.gate.ask({ ...req, turnId, sessionId: session.id, cwd: project.path, policy });
@@ -352,10 +392,16 @@ export class Sessions implements TurnControl {
         if (!pending) return;
         waiting.delete(req.requestId);
         if (this.#live(turnId)) {
-          appendLine(this.ctx, session.id, turnId, "system", { text: a.behavior === "allow" ? "許可しました" : `拒否しました: ${a.message}` });
+          const text = a.behavior === "deny" ? `拒否しました: ${a.message}` : req.kind === "question" ? "答えました" : "許可しました";
+          appendLine(this.ctx, session.id, turnId, "system", { text });
           if (waiting.size === 0) applyTurn(this.ctx, this.#d.gate, { to: "running", turnId });
         }
-      }, () => {});
+      }).catch((e: unknown) => {
+        // 答えを基盤に返せない・台帳に書けない: そのターンを失敗にして基盤を止める（scope は #run の終わりで止める）
+        if (this.#closed) return;
+        this.#failSafe(turnId, e);
+        rt.cancel(turnId).catch(() => {});
+      });
     };
     let ended = false;
     let lastText = "";
@@ -409,12 +455,16 @@ export class Sessions implements TurnControl {
       }
       if (!this.#closed && !ended && this.#live(turnId)) this.#fail(turnId, "crashed", "終わりの Event 無しで終わった", null);
     } catch (e) {
-      if (!this.#closed && this.#live(turnId)) this.#fail(turnId, "crashed", e instanceof Error ? e.message : String(e), null);
-    } finally {
-      if (!this.#closed) {
-        await this.#d.scopes.stop(unit).catch(() => {});   // 止められなくても先へ進む（次の起動で recover が掃く）
-        this.pump();
-      }
+      if (!this.#closed) this.#failSafe(turnId, e);
+    }
+  }
+
+  // 生きていれば crashed で失敗にする。台帳に書けなくても投げない。
+  #failSafe(turnId: string, e: unknown): void {
+    try {
+      if (this.#live(turnId)) this.#fail(turnId, "crashed", errText(e), null);
+    } catch (e2) {
+      console.error(`core: ターンを失敗にできない: ${errText(e2)}`);
     }
   }
 }

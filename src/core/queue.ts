@@ -4,19 +4,25 @@ import type { QuotaPolicy } from "../ports.ts";
 import type { RuntimeId } from "../runtime/types.ts";
 import type { Ctx, TurnRow } from "./store.ts";
 
+export type QueueHooks = {
+  start: (turn: TurnRow, runtime: string) => boolean;   // queued → running に移せたら true
+  busy: () => Iterable<string>;                         // 台帳では終わっていても、まだ scope を止め終えていないプロジェクト
+  fail: (turn: TurnRow, e: unknown) => void;             // start が投げた（そのターンを failed に）
+};
+
 export class Queue {
   readonly #ctx: Ctx;
   readonly #quota: QuotaPolicy;
-  readonly #start: (turn: TurnRow, runtime: string) => boolean;   // queued → running に移せたら true
+  readonly #hooks: QueueHooks;
   #timer: { at: number; cancel: () => void } | null = null;
   #pumping = false;
   #again = false;
   #closed = false;
 
-  constructor(ctx: Ctx, quota: QuotaPolicy, start: (turn: TurnRow, runtime: string) => boolean) {
+  constructor(ctx: Ctx, quota: QuotaPolicy, hooks: QueueHooks) {
     this.#ctx = ctx;
     this.#quota = quota;
-    this.#start = start;
+    this.#hooks = hooks;
   }
 
   // ターンの終わり・起動時・発言・やり直し・塞がりの解ける時刻に呼ぶ。
@@ -53,6 +59,7 @@ export class Queue {
       `SELECT DISTINCT s.project_id AS project_id FROM turns t JOIN sessions s ON s.id = t.session_id
        WHERE t.status IN ('running', 'waiting_approval') AND s.server_id = ?`,
     ).all(serverId) as { project_id: string }[]).map((r) => r.project_id));
+    for (const p of this.#hooks.busy()) busy.add(p);
     let wake: number | null = null;
     for (const t of queued) {
       if (busy.has(t.project_id)) continue;
@@ -61,7 +68,15 @@ export class Queue {
         wake = wake === null ? until : Math.min(wake, until);
         continue;
       }
-      if (this.#start(t, t.runtime)) busy.add(t.project_id);
+      try {
+        if (this.#hooks.start(t, t.runtime)) busy.add(t.project_id);
+      } catch (e) {
+        try {
+          this.#hooks.fail(t, e);   // 1 件が投げても、ほかの順番待ちは回す
+        } catch {
+          // 失敗にも書けなければ queued のまま残す（次の pump で再び試す）
+        }
+      }
     }
     this.#arm(wake);
   }

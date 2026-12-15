@@ -191,6 +191,31 @@ test("waiting_approval → stopped: pending の承認は cancelled", async () =>
   assert.deepEqual(approvals(h, turn!.id).map((a) => a.status), ["cancelled"]);
 });
 
+test("Ctx の共有: 別の所（Gate）が core のトランザクションの中で emit した物は、確定の後に流れる", async () => {
+  h = makeHarness({ turns: [[START, ASK, { waitAnswer: "r1", allow: [], deny: [] }]] });
+  h.gate.mode = "pending";
+  const { session: s, turn } = session(h, "push して");
+  await waitFor(() => turnStatus(h, turn!.id) === "waiting_approval");
+  const id = approvals(h, turn!.id)[0]!.id;
+  await h.core.stopSession(s.id, WEB);
+  const i = h.events.findIndex((e) => e.type === "approval" && e.approvalId === id);
+  assert.ok(i >= 0, "approval が流れた");
+  assert.deepEqual(h.inTx, [], "トランザクションの中では流れない");
+});
+
+test("質問の答えは「答えました」の行（許可・拒否と分ける）", async () => {
+  const q: FakeStep = { emit: { type: "question", requestId: "q1", questions: [{ question: "どれ?", header: "選ぶ", multiSelect: false, options: [{ label: "A", description: "a" }] }] } };
+  h = makeHarness({ turns: [[START, q, { waitAnswer: "q1", allow: [{ hang: true }], deny: [] }]] });
+  h.gate.mode = "pending";
+  const { turn } = session(h, "選んで");
+  await waitFor(() => turnStatus(h, turn!.id) === "waiting_approval");
+  assert.deepEqual([h.gate.asks[0]!.kind, h.gate.asks[0]!.tool], ["question", "AskUserQuestion"]);
+  h.gate.decide(approvals(h, turn!.id)[0]!.id, "allow");
+  await waitFor(() => turnStatus(h, turn!.id) === "running");
+  const sys = h.db.prepare("SELECT body FROM lines WHERE turn_id = ? AND kind = 'system'").all(turn!.id).map((r) => JSON.parse(r.body as string).text);
+  assert.deepEqual(sys, ["答えました"]);
+});
+
 test("quota_wait → stopped: ［止める］", async () => {
   h = makeHarness({ turns: [[START, { emit: { type: "error", kind: "quota", message: "limit", raw: {} } }]] });
   h.quota.onError = { retryDueAt: h.clock.now() + 3_600_000 };
