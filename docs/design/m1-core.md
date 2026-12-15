@@ -1,0 +1,370 @@
+# M1 芯の詳細（台帳・状態・型・API・承認・置き場・分け方）
+- 書いた日: 2026-12-15（同日、PR #33 のレビューを受けて改訂）。issue #15。親は #3、実装は #16〜#25。上位は `architecture.md`（以下 arch）、実測は `docs/research/m0-results.md`（以下 m0）
+- **何のために**: N100 の 1 台で「頼む → 承認 → 結果」を 1 周させる（#3）。そのために #16〜#25 を、設計の判断を含まない粒度にする
+- 印: 【確】= 文書・m0・SDK の型（0.3.346）・この機械の出力で確かめた ／【推】= 見立て ／【未】= 確かめていない（確かめる場所を書く）。決めた事（理由 1 行）は各節の「決め」。依存は足さない: HTTP は `node:http`、SQLite は `node:sqlite`、テストは `node:test`。Agent SDK は #18 で `dependencies` に移す
+
+## 1. 台帳（SQLite。11 表。全部を #16 の移行 `001-m1.sql` 1 本で作る）
+共通: `STRICT`・`PRAGMA journal_mode=WAL`・`foreign_keys=ON`・`busy_timeout=5000`。時刻は UTC の ms（INTEGER）。JSON は TEXT。
+id は TEXT で `<接頭辞><ms の 36 進 9 桁><乱数 36 進 8 桁>`（`[a-z0-9]` だけ。接頭辞: sv p s t a n d）。機械をまたいでも衝突しない（M3 でホームに写せる）。
+M3 のために `server_id` を projects・sessions・approvals・quotas・notices・audit に持つ。turns・lines は session から辿る（本文はホームに上げない。arch §6.2）。
+```
+記法: 型の無い列は TEXT ／ int = INTEGER ／ ! = NOT NULL ／ PK = PRIMARY KEY ／ →x = REFERENCES x(id) ／ in(…) = CHECK(列 IN (…))
+schema_migrations(version int PK, name !, applied_at int !)
+servers(id PK, name !, created_at int !)                          -- M1 は自分の 1 行。初回の起動で作る
+projects(id PK, server_id ! →servers, name !, path !, runtime ! DEFAULT 'claude', policy ! DEFAULT '{}', created_at int !,
+  UNIQUE(server_id,name), UNIQUE(server_id,path))                 -- path は realpath 済みの絶対パス。policy は §5.4
+sessions(id PK, server_id ! →servers, project_id ! →projects, runtime !, conversation_id, title !, model, effort, prompt_hash, status_at int !, created_at int !,
+  status ! DEFAULT 'idle' in('idle','queued','running','waiting_approval','quota_wait','failed','interrupted'))
+  -- UNIQUE INDEX(server_id,runtime,conversation_id) WHERE conversation_id IS NOT NULL（arch §5.2-1）／INDEX(server_id,status)
+turns(id PK, session_id ! →sessions, status ! in('queued','running','waiting_approval','quota_wait','done','failed','stopped','interrupted','retried'),
+  origin ! in('owner','retry'), via !, prompt !, retry_of →turns, attempt int ! DEFAULT 0, retry_due_at int,
+  owner_boot, unit, error_kind, error_raw, usage, created_at int !, started_at int, ended_at int)   -- via: 'web'|'cli'（M4 で 'discord'）
+  -- INDEX(session_id,created_at)／INDEX(status)／UNIQUE INDEX(session_id) WHERE status IN ('queued','running','waiting_approval')
+lines(seq int PK AUTOINCREMENT, session_id ! →sessions, turn_id →turns, kind ! in('user','assistant','tool','system'), body !, created_at int !)
+  -- INDEX(session_id,seq)。追記だけ。user = 発言（ターンを作った時）／assistant = text／tool = tool の Event／system = 停止・中断・枠待ち・承認の結果。body は {text}、tool だけ {call_id,name,summary,ok}
+approvals(id PK, server_id ! →servers, session_id ! →sessions, turn_id ! →turns, request_id !, kind ! in('permission','question'),
+  tool !, input !, summary !, rule !, danger int ! DEFAULT 0, status ! DEFAULT 'pending' in('pending','allowed','denied','expired','cancelled'),
+  answer, expires_at int !, decided_at int, via, device_id →devices, created_at int !)
+  -- INDEX(status,expires_at)／INDEX(session_id)。rule = 当たった型の名前（§5.3）。via（決めた入口）: 'web'|'cli'|'timer'|'system'
+quotas(server_id ! →servers, runtime !, account !, window ! DEFAULT '', status ! in('allowed','warning','rejected'), resets_at int, seen_at int !, raw,
+  PRIMARY KEY(server_id,runtime,account,window))                  -- account = 設定に書いた名前（メールは持たない）。window = 'five_hour' など（無い基盤は ''）
+notices(id PK, server_id ! →servers, kind ! in('approval','question','failed','interrupted','done','signin_expiry'),
+  session_id →sessions, turn_id →turns, approval_id →approvals, dedupe_key ! UNIQUE, body !, due_at int, created_at int !,
+  handled_at int, sent_at int, send_error)                        -- INDEX(handled_at,due_at,created_at)
+devices(id PK, token_hash ! UNIQUE, label !, created_at int !, last_seen_at int, revoked_at int)
+audit(seq int PK AUTOINCREMENT, server_id !, at int !, via !, device_id, action !, target !, detail ! DEFAULT '{}')   -- 追記だけ。INDEX(target)
+```
+- **あなたの番 = `notices` の `handled_at IS NULL` の行**。`dedupe_key` の UNIQUE で「同じ行で 2 度鳴らさない」（T2）を守る。鍵: `approval:<id>` / `turn:<id>:<done|failed|interrupted>` / `signin:<基盤>:<その日>`（日付は設定の時刻帯）。決め: 鳴らした記録（`sent_at`）と片付けた記録の置き場が要るので 1 表にする（arch §3.2 も合わせた）
+- **片付く時**: 承認・質問は allowed / denied / cancelled になった時に自動で（cancelled は、ターンの終わりの知らせが代わりに出る）。expired は残り（S4）、`due_at` を NULL にして ［片付ける］で消える ／ done・failed・interrupted はそのセッションに次の発言・［続ける］を送った時か ［片付ける］／ signin_expiry は ［片付ける］
+- **移行**: `src/db/migrations/NNN-名前.sql` を番号順に、1 版 = 1 トランザクション。上げる前に `VACUUM INTO` で `ledger.sqlite.v<移行前の版 2 桁>.<UTC の yyyymmddThhmmssZ>.bak` を取る（新規 = 版 0 は取らない。名前に時刻が入るので、同じ版の控えが在っても上書きせず 1 つ増える。同じ秒なら `-2` を付ける。M1 では古い控えを消さない）。失敗したらロールバックして例外（DB は元の版のまま・控えは残る）。プロセスは終了コード 1 で止まり、元の版のコードならそのまま上がる
+- M1 で作らない: 借りの表（`turns.owner_boot` で足りる）・イベントの連番の表（§4.3）・プロセス・worktree・タスク・Server のトークン・読み込んだ指示のハッシュ・サインインの状態の表（メモリに持つ。§4.2 A3）
+
+## 2. 状態と移り方
+**ターン（9 つ）**。書き手は `core/state.ts` の 1 関数だけ（ターンと `sessions.status` を同じトランザクションで書く）。
+
+| 移り | 何で | 誰が |
+|---|---|---|
+| （無し）→ queued | 発言・［続ける］・やり直し。生きているターン（queued / running / waiting_approval）が在れば 409 | core/sessions（やり直しは quota/retry が `TurnControl.retry` を呼ぶ） |
+| queued → running | 同じプロジェクト（= 同じ cwd）に running / waiting_approval が無い、かつ `QuotaPolicy.blockedUntil` が null（§6）。古い順。`owner_boot`・`unit`・`sessions.prompt_hash` を書く | core/queue（ターンの終わり・起動時・`blockedUntil` の時刻に回す） |
+| running → waiting_approval | `Gate.ask` が `pending:true` を返した | core |
+| waiting_approval → running | そのターンの待っている答えが 0 になった（許可・拒否・時間切れ。拒否と時間切れは基盤に deny を返し、ターンは続く） | core |
+| running / waiting_approval → done | `result`。`usage` を残し、notices に done | core |
+| running / waiting_approval → quota_wait | `error(kind=quota)` で、`QuotaPolicy.onQuotaError` が `retryDueAt` を返した | core |
+| running / waiting_approval → failed | 上以外の `error`・反復が投げた（子が落ちた）・終わりの Event 無しで終わった。`error_kind`・`error_raw` を残し、notices に failed | core |
+| queued / running / waiting_approval / quota_wait → stopped | ［止める］。動いていれば `cancel`（scope を止める）。`error(kind=stopped)` は失敗にしない。知らせは作らない | core/sessions |
+| quota_wait → retried | やり直しを放った（新しいターン: origin=retry・`retry_of`・`attempt+1`） | core/sessions（`TurnControl.retry`） |
+| quota_wait → stopped | ［やり直さない］、または待ちの間にオーナーが発言した（その発言が新しいターンになる） | core/sessions |
+| running / waiting_approval → interrupted | **起動時**: `owner_boot` が今の起動の id と違う。`Scopes.list("san-<自分の server_id>-")` の全部を `stop`。notices に interrupted。自動では続けない（S6） | core/recover |
+
+- **ターンが終わる時の決まり**（done・failed・stopped・interrupted・quota_wait のどれでも。承認待ちの間に子が落ちた・反復が投げた・result が来た場合を含む）: 同じトランザクションで、そのターンの pending の承認を全部 `cancelled`（via=system）にする（`Gate.endTurn`）。その後に scope を止める
+- **承認の先勝ち**: 承認の行を決める書き込みは `UPDATE approvals SET status=?, … WHERE id=? AND status='pending'` の 1 文だけ。変わった行が 0 なら負け（答えは 409 `already_decided`、タイマーと `endTurn` は何もしない）。基盤に答えを返すのは勝った側だけ
+- `started` の `conversationId` を `sessions.conversation_id` に書く。queued と quota_wait は再起動をまたいで残る
+- **［続ける］**は interrupted / failed / stopped のセッションに新しいターンを作る。`conversation_id` が在れば resume して決まった文（「中断した所から続けてください」）を送る。無ければ（`started` の前に止まった）新しい会話として、止まったターンの `prompt` をそのまま送り直す
+- `sessions.status` は最後のターンの写し: 無し・done・stopped・retried → idle。ほか（queued・running・waiting_approval・quota_wait・failed・interrupted）は同じ名前
+
+**画面の状態（6 種。S2）**は API が `display` と `detail` で返す（クライアントは導かない）。上から順に当てる。
+
+| display | 条件 | detail |
+|---|---|---|
+| `your_turn` あなたの番 | そのセッションに未処理の notices が在る | `approval` `question` `expired` `failed` `interrupted` `done` |
+| `running` 実行中 | status = running / queued | `running` `queued`（順番待ち） |
+| `quota_wait` 利用枠待ち | status = quota_wait | `retry_due_at`（HH:MM ごろ再開） |
+| `failed` 失敗 | status = failed / interrupted（知らせを片付けた後） | `failed` `interrupted`（中断） |
+| `idle` 待機 | status = idle | — |
+| `offline` オフライン | M1 では出さない（値だけ決める。M3） | — |
+
+## 3. 型（`src/runtime/types.ts` と `src/ports.ts`。どちらも #17 が作り、実行時の文を持たない）
+決め: arch §2.1 の `start` + `prompt` は `run` 1 つに畳む（作業セッションはターンごとに起こすので、持ち手を持ち回らない。右腕は別プロセスで、この口を使わない）。許可と質問は Event で出し、答えは `answer()` で返す（流れが 1 本なので、偽の台本が 1 列で書け、記録もそのまま取れる）。
+### 3.1 `Runtime` と `Event`（`runtime/types.ts`）
+```ts
+export type RuntimeId = "claude" | "codex" | "agy" | "fake";
+export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+export type ErrorKind = "quota" | "auth" | "stopped" | "crashed" | "runtime" | "unknown";   // 対応は §3.3
+export type Usage = { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; modelCalls: number; durationMs: number };
+export type Question = { question: string; header: string; multiSelect: boolean; options: { label: string; description: string }[] };
+export type Probe = { signedIn: boolean; expiresAt: number | null };
+export type TurnSpec = {
+  turnId: string; sessionId: string; cwd: string; model: string | null; effort: Effort | null;
+  conversationId: string | null;   // 在れば再開
+  prompt: string;                  // 頭の 1 行（§3.3）を付け終えた文
+  env: Record<string, string>;     // Server が足す印（SAN_TURN）
+  unit: string;                    // 入れ物の名前（§8）
+  forceAsk: (tool: string, input: Record<string, unknown>) => boolean;  // true の物は、基盤の側の設定で通る物でも必ず permission_request にする（§5.5）
+};
+export type Event =
+  | { type: "started"; conversationId: string }
+  | { type: "text"; text: string }                                         // 返事の文（メッセージ単位。M1 は 1 字ずつは流さない）
+  | { type: "tool"; callId: string; name: string; summary: string; ok: boolean }   // 道具が終わった時に 1 回
+  | { type: "permission_request"; requestId: string; tool: string; input: Record<string, unknown>; title?: string }
+  | { type: "question"; requestId: string; questions: Question[] }
+  | { type: "quota"; status: "allowed" | "warning" | "rejected"; window: string; resetsAt: number | null; raw: unknown }  // resetsAt は ms。window が無い基盤は ""
+  | { type: "result"; conversationId: string; usage: Usage }
+  | { type: "error"; kind: ErrorKind; message: string; resetsAt?: number | null; raw: unknown };   // resetsAt は kind=quota のとき（ms）
+export type Answer = { requestId: string } & ({ behavior: "allow"; answers?: Record<string, string> } | { behavior: "deny"; message: string });  // answers は question のとき（問いの文 → 答え）
+export interface Runtime {
+  readonly id: RuntimeId;
+  readonly caps: { perCallApproval: boolean; quotaResetTime: boolean };   // 基盤の差。札に 1 行で出す。Codex の exec・agy は false で、permission_request を出さず resetsAt は null
+  probe(): Promise<Probe>;                                                 // モデルを呼ばない
+  fingerprint(spec: { model: string | null; effort: Effort | null }): string;  // G3。固定の追記 + 道具の定義の版 + モデル + effort の SHA-256
+  run(spec: TurnSpec): AsyncIterable<Event>;                               // 1 ターン。最後は result か error のどちらか 1 つ
+  answer(turnId: string, answer: Answer): void;
+  cancel(turnId: string): Promise<void>;                                   // 入れ物ごと止める。止まった後に解決する
+}
+```
+### 3.2 issue をまたぐ口（`ports.ts`。#18 以降は互いの実装でなく、この型にだけ依る）
+```ts
+export interface Clock { now(): number; setTimeout(fn: () => void, ms: number): () => void }   // 戻り値は取り消し。本物は lib/clock.ts（#17）
+export interface Scopes {                       // 実装は os/scope.ts（#18）。core（#19）は引数で受け、テストでは偽を渡す
+  list(prefix: string): Promise<string[]>;      // その接頭辞で生きている unit の名前
+  stop(unit: string): Promise<void>;            // 無ければ何もしない
+}
+export type Policy = { edit_in_cwd?: boolean; bash_allow?: string[]; tools_allow?: string[] };
+export type Ask = { turnId: string; sessionId: string; cwd: string; policy: Policy; requestId: string; kind: "permission" | "question"; tool: string; input: Record<string, unknown>; title?: string };
+export interface Gate {                         // 実装は approvals/gate.ts（#20）。core のテストでは「全部 deny」の偽
+  mustAsk(cwd: string, tool: string, input: Record<string, unknown>): boolean;   // §5.1 の (1)。core が TurnSpec.forceAsk に束ねて渡す
+  ask(req: Ask): { pending: boolean; answer: Promise<Answer> };                  // pending=false は行を作らずに通した。answer は必ず 1 回だけ解決する
+  endTurn(turnId: string): void;                                                 // 残った pending を cancelled にし、answer を deny で解決する
+}
+export interface QuotaPolicy {                  // 実装は quota/*（#21）。core のテストでは「見ない・塞がない・常に fail」の偽
+  seen(runtime: RuntimeId, ev: Extract<Event, { type: "quota" }>): void;         // 枠の行の upsert
+  blockedUntil(runtime: RuntimeId): number | null;                               // 塞がっていれば解ける時刻（ms）
+  onQuotaError(turn: { id: string; attempt: number }, runtime: RuntimeId, resetsAt: number | null): { retryDueAt: number } | "fail";
+}
+export interface TurnControl {                  // 実装は core/sessions.ts（#19）。#21 が呼ぶ。ターンを作る・状態を書くのは core の側
+  retry(turnId: string): void;                  // quota_wait → retried と、新しいターン（queued）
+  stop(turnId: string, via: string): void;      // ［やり直さない］
+  pump(): void;                                 // 順番待ちを回す
+}
+export type BusEvent =                          // プロセス内の出来事。SSE（#23）と知らせ（#22）の元。中身は id だけで、受けた側が台帳から読む
+  | { type: "line"; seq: number; sessionId: string }
+  | { type: "session"; sessionId: string }                                      // 状態が変わった
+  | { type: "turn.ended"; turnId: string; sessionId: string; status: string }   // done・failed・stopped・interrupted・quota_wait・retried
+  | { type: "approval"; approvalId: string }                                    // 出来た・決まった
+  | { type: "notice.created"; noticeId: string } | { type: "notice.handled"; noticeId: string }
+  | { type: "quota"; runtime: RuntimeId; account: string; window: string };
+export interface Bus { emit(e: BusEvent): void; on(fn: (e: BusEvent) => void): () => void }   // 実装は core/bus.ts（#19）
+```
+### 3.3 Claude のアダプタ（#18）と、偽の基盤（#17）
+- **対応**【確: 型】: `system/init` → started ／ assistant の text → text ／ tool_result → tool ／ `canUseTool` → permission_request（道具が `AskUserQuestion` なら question。答えは `updatedInput.answers`【確: sdk-tools の型。通るかは【未: #18】】）／ `rate_limit_event` → quota（`resetsAt` 秒 → ms、`rateLimitType` → window）／ result → result か error。`Usage.modelCalls` は result の `num_turns`
+- **起こし方**: `permissionMode:"default"` 固定・`settings:{disableAllHooks:true}`・`systemPrompt:{type:"preset",preset:"claude_code",append:<固定の文>}`・`settingSources` は渡さない（D9）・`spawnClaudeCodeProcess` で scope に入れる・`forceAsk` の扱いは §5.5
+- **発言の頭**（core が付ける）: `[2026-12-15 16:40 +09:00 出どころ=owner 入口=web]` + 改行 + 本文。時刻帯は設定の `timezone`（IANA の名前。既定は null = 機械の時刻帯）。`signin` の日付も同じ時刻帯
+- **multiSelect の答え**: API は `answers:{<問いの文>:[label,…]}`（自由入力は 1 要素）。Runtime の `Answer.answers` は `", "` で繋いだ 1 つの文字列【確: sdk-tools の型のコメント】
+- **終わり方と `ErrorKind`**（`classify.ts`。純関数。上から順に当てる。`subtype` だけでは決めない）:
+
+| SDK の終わり方 | kind |
+|---|---|
+| `cancel` の後の終わり（`aborted_streaming`・`aborted_tools`）・`query` が終了コード 143 / SIGTERM で投げた | stopped |
+| result が `is_error=true` で、そのターンに (a) `rate_limit_event` の `status=rejected` (b) assistant の `error=rate_limit` (c) `terminal_reason` が `blocking_limit` `five_hour_line_reached` `rapid_refill_breaker` のどれかが在る。`resetsAt` はそのターンの rejected の値（無ければ null） | quota |
+| assistant の `error` が `authentication_failed` `oauth_org_not_allowed` `account_on_hold` `verification_required` `billing_error`・起動の失敗の `startup_failure_reason` がサインイン系（`org_signin_ended` など） | auth |
+| `query` がほかの形で投げた（SIGKILL・ほかの終了コード）・result 無しで反復が終わった | crashed |
+| `error_during_execution`・`error_max_turns`・`error_max_structured_output_retries`・`terminal_reason` が `api_error` `model_error` `prompt_too_long`・assistant の `error` が `overloaded` `server_error` `invalid_request` `model_not_found` `max_output_tokens` | runtime |
+| 上のどれでもない `is_error=true`（`budget_exhausted`・`error_max_budget_usd` を含む。`maxBudgetUsd` を渡さないので来ない見込み【推】）。生の形を `raw` に入れる。自動でやり直さない | unknown |
+
+- 上限に当たった時の実際の形は【未】。当たったら `error_raw` を見て、この表に足す
+- **偽の基盤の台本**（`src/runtime/fake.ts`）。正規化した後の Event を返す。SDK の生の形（`subtype=success`・`is_error=true` など）は `classify.ts` のテストの入力に置く
+```ts
+export type FakeStep =
+  | { emit: Event }
+  | { waitAnswer: string; allow: FakeStep[]; deny: FakeStep[] }   // requestId の答えを待って枝を選ぶ
+  | { sleep: number }                                            // 偽の時計で ms 進むまで待つ
+  | { hang: true }                                               // cancel されるまで止まる（cancel で error(kind=stopped)）
+  | { throw: string };                                           // 反復が投げる（途中で落ちる）
+export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[][] };  // n 回目の run が turns[n] を使う。足りなければ最後を繰り返す
+```
+
+## 4. API（`/api`。JSON。振る舞いの台帳を兼ねる）
+### 4.1 待ち受けと段
+| | TCP `127.0.0.1:8810` | Unix ソケット（0600） |
+|---|---|---|
+| 相手 | ブラウザ（`tailscale serve` 越し） | 同じ機械の CLI |
+| 段 0 | `GET /api/health` だけ | 同じ |
+| 段 1（読む・頼む・止める） | `Tailscale-User-Login` が設定の `owner_login` と一致（無い・違う・設定が空 → 403） | 繋げた時点で満たす |
+| 段 2（承認・許可の組・端末） | 段 1 + 端末の Cookie（無い・失効 → 403 `device_required`） | 繋げた時点で満たす（印の在る所からは CLI が断る。§5.5） |
+| ほか | `Host` が `public_origin` か `127.0.0.1:8810` 以外 → 403。書き込みは `Origin` 一致と `Content-Type: application/json` を必須 | 静的ファイルは出さない。`via='cli'` で記録 |
+### 4.2 一覧（25 本）
+| 番号 | メソッド・パス | 段 | 要求 → 応答 |
+|---|---|---|---|
+| A1 | GET `/api/health` | 0 | → `{ok}` |
+| A2 | GET `/api/me` | 1 | → `{level:1\|2, device?:{id,label}}` |
+| A3 | GET `/api/status` | 1 | → `{server:{id,name,version,boot_at}, quotas:[{runtime,account,window,status,resets_at,seen_at}], signin:[{runtime,signed_in,expires_at,checked_at}], counts:{inbox,running,queued,quota_wait}}`（最初の画面の上の 1 行）。signin は `notify/signin` がメモリに持つ最後の `probe` の結果（起動の 30 秒後に 1 回、以後 24 時間ごと。まだ無ければ `[]`） |
+| A4 | GET `/api/inbox` | 1 | → `{waiting:[Notice], info:[Notice]}`。waiting = approval・question・failed・interrupted、info = done・signin_expiry。各組は「`due_at` の在る物を近い順 → 無い物を古い順」（時間切れ済みの承認は `due_at` が NULL なので、生きている承認より前に来ない）。Notice = `{id,kind,session:{id,title,project,runtime,server},approval?,body,due_at,created_at}`。留め具の「ほかに N」は、開いているセッションの分を除いてクライアントが数える |
+| A5 | POST `/api/notices/:id/ack` | 1 | → 204（片付ける。pending の承認の行は 409） |
+| A6 | GET `/api/projects` | 1 | → `[Project]` = `{id,name,path,runtime,policy}` |
+| A7 | POST `/api/projects` | 2 | `{name,path,policy?}` → Project。422: 絶対パスでない・無い・`~/.claude` の下・Server の置き場の下・`/`・`$HOME` そのもの・`policy` が §5.4 に反する |
+| A8 | PATCH `/api/projects/:id` | 2 | `{name?,policy?}` → Project。422: `policy` が §5.4 に反する |
+| A9 | GET `/api/sessions?project=&display=` | 1 | → `[Session]` = `{id,title,project,runtime,server,status,display,detail,status_at,last_line,pending_approvals,retry_due_at?,caps}`。あなたの番が先頭 |
+| A10 | POST `/api/sessions` | 1 | `{project_id,title?,model?,effort?,text?}` → `{session,turn?}`。モデルと effort は後から変えられない |
+| A11 | GET `/api/sessions/:id` | 1 | → `{session, approvals:[pending], turn?:{id,status,attempt,retry_due_at,error_kind,usage}}` |
+| A12 | GET `/api/sessions/:id/lines?after=&before=&limit=` | 1 | → `{lines:[{seq,turn_id,kind,body,created_at}], more}`（既定 100・上限 500） |
+| A13 | POST `/api/sessions/:id/messages` | 1 | `{text}` → `{turn}`。409 `turn_active`。quota_wait のときは受けて、待ちを取り消す |
+| A14 | POST `/api/sessions/:id/stop` | 1 | → `{session}`。queued・running・waiting_approval・quota_wait に効く。ほかは 409 |
+| A15 | POST `/api/sessions/:id/continue` | 1 | → `{turn}`。interrupted・failed・stopped 以外は 409 `not_resumable` |
+| A16 | POST `/api/sessions/:id/cancel-retry` | 1 | → `{session}`（［やり直さない］。quota_wait 以外は 409） |
+| A17 | GET `/api/approvals/:id` | 1 | → Approval = `{id,kind,session_id,tool,summary,input,questions?,rule,danger,status,expires_at,decided_at,via}` |
+| A18 | POST `/api/approvals/:id/decision` | 2 | `{behavior:"allow"\|"deny", confirm?:true, answers?, message?}` → Approval。409 `already_decided`（時間切れ・取り消しの後を含む）・409 `confirm_required`（`danger` で allow なのに `confirm` が無い） |
+| A19 | GET `/api/events` | 1 | SSE（§4.3） |
+| A20 | GET `/api/cache-check` | 1 | → `{total,changed,sessions:[{id,title}]}`（G3。今の版で `prompt_hash` が変わるセッション） |
+| A21 | POST `/api/devices/pair` | 1 | `{code,label}` → 204 + `Set-Cookie`。違う・切れた・使用済み → 403 |
+| A22 | GET `/api/devices` | 2 | → `[{id,label,created_at,last_seen_at,current}]` |
+| A23 | DELETE `/api/devices/:id` | 2 | → 204 |
+| A24 | POST `/api/devices/pair-code` | ソケットだけ | → `{code,url,expires_at}`（§7） |
+| A25 | GET `/`・`/assets/*` | 1 | 仮の Web の静的ファイル（TCP だけ。`Content-Security-Policy: default-src 'self'`） |
+
+- 誤りは `{error:{code,message}}`。**全応答のヘッダ `X-Server-Now`** と SSE の `hello` に Server の今（ms）を入れる（残り時間を実時間で減らす元。本文には入れない）
+### 4.3 SSE（`GET /api/events`。全セッション分を 1 本で）
+- イベント: `hello` `{server_id,boot_id,line_seq,server_now}`（繋いだ直後に 1 回）／`line`（lines の 1 行。**`id:` = seq**。ほかのイベントに `id:` は付けない）／`session`（Session）／`approval`（Approval）／`notice` `{id,kind,session_id,handled}`／`quota`（quotas の 1 行）／`reset` `{}`。#23 は `BusEvent` の id で台帳を読んでから流す
+- 25 秒ごとに `: ping`。**繋ぎ直し**: `Last-Event-ID`（= 最後に受けた行の seq）より後の行を、古い順に 1000 行まで出し直す。超えたら `reset`
+- 状態（session・approval・notice・quota）は出し直さない。クライアントは `hello` のたびに A3・A4・A9 を取り直す。**取り直しの間に届いたイベントは溜め、取り直しの応答を当てた後に、届いた順に当てる**（SSE が後勝ち。取り直しの応答で新しい状態を上書きしない）。`line` は手元の最大の seq 以下なら捨てる。決め: 状態は台帳から引き直せば足り、連番の表を M1 に足さない（M3 で足す）
+- `boot_id` は `main.ts` が起動ごとに `lib/id.ts` で作り、core に引数で渡す（`turns.owner_boot` と同じ値）
+
+## 5. 承認
+### 5.1 判定の順（`src/approvals/rules.ts`。先に当たった物で決まる）
+(1) **必ず訊く型**（コードの定数）→ 訊く。`danger` の印もここで付く → (2) 許可の組（プロジェクトの `policy`）→ 通す → (3) **通す型**（コードの定数）→ 通す → (4) どれにも当たらない → 訊く。柵ではなく鳴子（arch §8.2）だが、文字列の一致ではなく下の手順で読む。
+### 5.2 Bash の読み方（命令を文字列の一致で見ない）
+1. **切る**: クォートを追いながら `;` `&&` `||` `|` `|&` `&` 改行で区切る。`$(…)`・バッククォート・`<(…)`・`>(…)` の中身は、別の区切りとして足す。語のクォートと `\` を外してから命令の名前と副コマンドを読む（`\git push`・`git 'push'` も vcs に当たる）
+2. **包みを剥がす**（剥がすのは **必ず訊く型を探すときだけ**。先頭に `VAR=値` か `env` が付いた区切りは、通す側に当てない = 訊く。例: `GIT_EXTERNAL_DIFF='sh ./x.sh' git diff`・`LD_PRELOAD=… ls`・`PATH=.:$PATH ls`。`VAR=値` だけの区切りは後ろの区切りに効くので、その命令の全体を通す側に当てない）: 先頭の `VAR=値`、`env`・`sudo`・`nohup`・`time`・`timeout`・`nice`・`command`・`exec`・`xargs`（とそのオプション・値）は剥がし、残りを命令として読む（`sudo` は剥がした上で priv にも当たる）。`bash` / `sh` / `zsh` の `-c '<文字列>'` と `eval '<文字列>'` は、文字列を 1 から読み直す
+3. **命令と副コマンド**: 命令の名前は basename（`/usr/bin/git` → `git`）。`git` `gh` `npm` `pnpm` `yarn` `docker` `systemctl` `loginctl` `tailscale` は **大域オプションを飛ばして** 副コマンドを見る。`-` で始まる語を飛ばし、値を取る物（git の `-C` `-c` `--git-dir` `--work-tree` `--namespace`／gh の `-R` `--repo`／npm の `--prefix` `-w` `--workspace`／docker の `-H` `--context` `--config`／systemctl の `-M` `-H`）は次の語も飛ばす。例: `git -C x push`・`git -c a=b commit`・`gh -R o/r pr merge` は vcs に当たる
+4. **読めない形は `opaque`（必ず訊く）**: クォートが閉じない・命令の位置が変数や展開（`$X` `${…}`・`$(…)`・バッククォート）・`-c` / `eval` / `xargs` の中身が直書きの文字列でない・シェルに流し込む形（`| sh`・`| bash`・`bash <<EOF`・`sh < file`・`source` / `.`）・関数や alias の定義・剥がしが 5 段を超える
+5. **決める**: 区切りの 1 つでも必ず訊く型 → 訊く（危険が 1 つでも在れば `danger`）。**全部の区切り**が許可の組か通す型 → 通す。ほかは訊く。`/dev/null`・`&1`・`&2` 以外へのリダイレクトが在る区切りは通さない
+### 5.3 最初の表
+| 型 | 当たる物 | 危険（2 段階） |
+|---|---|---|
+| 必ず訊く `vcs` | `git commit`・`git push`・`gh pr merge`・`gh pr create`・`gh api` のうち `-X` / `--method` が GET 以外か `-f` `-F` `--field` `--raw-field` `--input` 付き | `git push` に `--force` `-f` `--force-with-lease` `--delete` `--mirror` `+<ref>` |
+| 必ず訊く `deploy` | `gh workflow run`・`gh release create`・`npm` / `pnpm` / `yarn` の `publish`・`docker push`・任意の命令の副コマンド `deploy`・`tailscale` の `serve` `funnel` `up` `down` `set`・名前に `deploy` `merge` `push` `publish` `delete` `destroy` `rollback` `restart` `stop` を含む `mcp__*` の道具 | `gh repo delete` |
+| 必ず訊く `priv` | `sudo`・`pkill`・`killall`・`pgrep -f`・`systemctl` / `loginctl` の `stop` `restart` `disable` `kill` `mask` `edit` | `sudo` |
+| 必ず訊く `listen` | `0.0.0.0`・`[::]`・値が `127.0.0.1` `localhost` でない `--host` | — |
+| 必ず訊く `outside` | Edit・Write・NotebookEdit の先（realpath）が cwd と `/tmp` の外。Bash の書き込み系（`rm` `mv` `cp` `tee` `ln` `chmod` `chown` `mkdir` `touch` `dd` `truncate` `install`・`>` `>>`・git の `--output`）で、語の先が cwd と `/tmp` の外 | — |
+| 必ず訊く `guard` | cwd の中でも、`.git/`・`.claude/`・`.husky/`・`.githooks/` の下と `.mcp.json` への Edit・Write・NotebookEdit と Bash の書き込み系（フックと設定は、次の命令で任意実行になる） | — |
+| 必ず訊く `secret` | Read・Grep・Glob の先と Bash の語の先（realpath）が、`~/.ssh`・`~/.gnupg`・`~/.aws`・`~/.netrc`・`~/.config/gh`・`~/.codex`・`~/.claude/.credentials*`・Server のデータと設定の置き場の下、または名前が `.env` `.env.*` のファイル（場所を問わない） | — |
+| 必ず訊く `exec` | 読むだけに見えて任意実行になる口: `git -c …`・`git --exec-path=…`・`find` の `-exec` `-execdir` `-ok` `-okdir` `-fprint` `-fprintf` `-fls`・`rg --pre` | — |
+| 必ず訊く `self` | 語の先（realpath）が Server のデータ・設定・ソケットの置き場の下（コードの置き場は含めない。自分自身の開発は普通の作業）・`san` の `approve` `deny` `answer` `project` `device`・自分の待ち受け（`127.0.0.1:<port>`・`localhost:<port>`・ソケットのパス）を含む命令（`curl` など） | — |
+| 必ず訊く `destroy` | `rm` の再帰（`-r` `-R` `--recursive`。`-rf` などの束ねた形も）・`git reset --hard`・`git clean -f`・`find … -delete`・SQL の `DROP` `TRUNCATE` | 全部 |
+| 必ず訊く `opaque` | §5.2 の 4 | — |
+| 通す `read` | Read・Glob・Grep・LSP・TodoWrite・Task*・ToolSearch・WebSearch・Agent・EnterPlanMode・ExitPlanMode | — |
+| 通す `edit` | Edit・Write・NotebookEdit の先が cwd の中（`policy.edit_in_cwd` が false なら訊く） | — |
+| 通す `bash-read` | `ls` `cat` `head` `tail` `wc` `grep` `rg` `pwd` `which` `stat` `du` `df` `date`・`git` の `status` `diff` `log` `show` `rev-parse` `ls-files`・`gh pr` の `view` `list` `diff` `checks`・`gh issue` の `view` `list`。`find` は入れない（抜け道が多い）。git の `--output` 付きは通さない（書き込みとして訊く） | — |
+| 危険の基準 | 戻せない消去か上書き（履歴の書き換え・再帰の削除・リポジトリや表の削除）と `sudo`。危険は必ず訊く型の部分集合。カードに `danger:true` が付き、許可には `confirm:true` が要る（Server が守る。2 段目のボタンの位置は画面の決まり。#26） | — |
+### 5.4 許可の組（`policy`）と、保存で断る物
+- 形は `Policy`（§3.2）。`bash_allow` は「命令 + 副コマンド」の接頭辞（例 `npm test`・`npm run check`）で、§5.2 の 3 で読んだ後の語の並びと比べる（文字列の頭の一致ではない）。`tools_allow` は道具の名前そのまま（例 `WebFetch`）
+- **422 で断る**（A7・A8）: 空・`*` ／ 必ず訊く型に当たる項目 ／ **必ず訊く型の接頭辞になる項目**（`git`・`gh`・`gh pr`・`gh api`・`npm`・`pnpm`・`yarn`・`docker`・`systemctl`・`loginctl`・`tailscale`・`rm`・`find`・`san` など、語を足すと必ず訊く型に届く物）／ 包みとシェル（`sudo` `env` `xargs` `bash` `sh` `zsh` `eval` `nohup` `time` `timeout` `nice` `command` `exec`）で始まる項目 ／ `tools_allow` の `Bash`・`Edit`・`Write`・`NotebookEdit`（丸ごとの許可）と、必ず訊く型に当たる `mcp__*` の名前
+### 5.5 必ず訊く型を外せなくする守り（S5）
+1. 表はコードの定数。設定ファイル・DB・API から読まない。判定は必ず訊く型が先なので、`policy` に何が入っていても（DB に直に書かれても）通らない。保存の 422（§5.4）は 2 枚目
+2. **基盤の側の設定で先に通ってしまう道を塞ぐ**: Claude Code の allow の規則に当たる呼び出しは `canUseTool` に来ない【推: 型の `allowedTools` の説明】。この機械の user の設定には、必ず訊く型に当たる allow が 1 件在る【確: 2026-12-15 に見た】。`TurnSpec.forceAsk`（= `Gate.mustAsk`）が true の呼び出しを、アダプタが必ず permission_request にする
+3. **#18 の最初の作業は実物の確認**（アダプタを書く前。2〜3 ターン）: 一時リポジトリの `.claude/settings.local.json` に `Bash(git commit:*)` を許した上で `git commit --allow-empty` を頼み、(i) SDK の `hooks.PreToolUse` の呼び戻しが `disableAllHooks:true` の下でも走るか (ii) そこで返した `permissionDecision:"ask"` が allow の設定に勝って `canUseTool` が呼ばれるか、を見る
+4. 結果ごとのアダプタの形（**どれでも `Runtime`・`TurnSpec`・`Event` は変わらない**。変わるのは `runtime/claude/` の中だけ）: (a) 両方通る → PreToolUse で ask に倒し、`canUseTool` で受ける ／ (b) 呼び戻しは走るが ask が勝たない → PreToolUse の呼び戻しの中で permission_request を出して答えを待ち、allow / deny を返す（matcher の `timeout` を承認の時間切れより長くする）／ (c) 呼び戻しが走らない → `disableAllHooks` をやめ、`settingSources` から user を外して要る物（CLAUDE.md・MCP）を渡し直す（arch §9 の案 b。D9 から外れるので設計に戻して決める）。`settings.permissions.ask` に接頭辞を渡す形は、§5.2 の読み方を表せないので使わない
+5. 自分で自分を承認しない: 子の環境に `SAN_TURN=<turn_id>` を置く。CLI は `SAN_TURN` が在ると `approve` `deny` `answer` `project add|set` `device *` を終了コード 3 で断る。命令の側も `self` の型で必ず訊く
+### 5.6 窓口の流れと時間切れ
+- `permission_request` → core が `Gate.ask`（Claude Code が自分の規則で通した物は来ない。来た物と `forceAsk` で倒した物だけを見る）。通す → その場で allow（行は作らない。lines に道具の行だけ残る）。訊く → approvals の行 + notices の行（鳴る）+ `BusEvent`
+- 時間切れは **Server のタイマー**: `expires_at = 作った時刻 + approval_timeout_min`（既定 15。設定で 1〜20。20 分までは待てる【確: m0】）。切れたら `expired`・via=timer・基盤に deny（「時間切れで拒否」）・audit。notices の行は残り、鳴らし直さない。起動時にも切れた行を掃く。答えと同時のときは §2 の先勝ち
+- 質問は同じ行（kind=question）。答えは `answers` で返し、lines に「オーナーの答え」として残す。時間切れは deny
+- 答え・拒否・時間切れ・取り消しは全部 audit に残す（`via`・`device_id`）
+
+## 6. 枠待ちとやり直し（#21。数値は arch §2.3・#21 の追記・今の self-agent の #483 の決定のまま）
+- 枠の行は `quota` の Event のたびに upsert（`QuotaPolicy.seen`。毎ターン 1 回来る【確: m0】）。鍵は「基盤・account・window」で、窓が複数在れば行も複数。account は設定の `accounts.<基盤>`
+- **塞がっている** = その基盤・account のどれかの窓が `status='rejected'` かつ `resets_at` が在り、今 < `resets_at`。`blockedUntil` はその中の最も遅い時刻。その間、その基盤の queued は始めない。別の基盤へ付け替えない
+- **`error(kind=quota)` の解ける時刻**: (1) Event の `resetsAt`（そのターンの rejected の値）→ (2) 無ければ、台帳の同じ基盤・account の rejected の行のうち、10 分以内に見た物の最も遅い `resets_at` → (3) それも無いとき、`caps.quotaResetTime` が true の基盤（Claude）は **failed**（知らない形を枠待ちに入れない。#483 の決定「時刻が取れないときは自動にしない」）、false の基盤（M5）は既定の待ち 30 分（arch §2.3。M1 では偽の基盤のテストだけ）
+- **自動**にする条件: 今 − 10 分 ≤ 解ける時刻 ≤ 今 + 24 時間、かつ `attempt < 3`。合えば `retryDueAt = max(解ける時刻 + 60 秒, 今 + 5 分)` で quota_wait。鳴らさない・notices も作らない。合わなければ failed（`error_kind='quota'`）で、あなたの番に出る
+- 放つのは **古い順に 1 件**（`created_at`）。前のやり直しのターンが **終わってから 10 分** は次を放たない。放つのは quota/retry のタイマーで、ターンを作るのは core（`TurnControl.retry`）。同じ会話を resume し、決まった文（「利用枠が解けました。止まった所から続けてください」）を origin=retry で送る（同じ発言の送り直しはしない）
+- 取り消し: ［やり直さない］・待ちの間のオーナーの発言・［止める］。予約は台帳（`turns.retry_due_at`）に在り、再起動をまたぐ（起動時に quota/retry が読み直す）。全体を止める設定は足さない
+
+## 7. 認証（#23）
+- **ヘッダ**: `Tailscale-User-Login` を設定の `owner_login` と比べる（大文字小文字は無視）。値はログ・audit・DB に書かない。`127.0.0.1` に直に繋げば偽れるので、これだけで通すのは段 1 まで
+- **端末の Cookie の発行**（オーナーの決定。2026-12-15）: SSH 先で `san device pair`（A24）→ 合言葉つきの URL（`<public_origin>/#pair=<code>`）が出る → その端末のブラウザで 1 回開くと A21 を呼び、`Set-Cookie: san_device=<乱数 32 バイトの base64url>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=34560000`。最初の訪問で黙って発行しない（ヘッダを偽れる所から Cookie も取れてしまう）
+- **合言葉**: 乱数 16 バイト（128 bit）以上の base64url。1 回きり（使ったら捨てる）・期限 10 分・誤りが 5 回で捨てる・同時に生きているのは 1 つ（出し直すと前の物は無効）。メモリにだけ持ち、ログに出さない
+- **保管**: DB には Cookie の値の SHA-256 の 16 進だけ（`devices.token_hash`）。照合は `timingSafeEqual`。失効は `revoked_at`。`last_seen_at` は 1 時間に 1 回だけ更新
+- 段 2 が要る操作: 承認の答え（A18）・プロジェクトの登録と許可の組（A7・A8）・端末の一覧と失効（A22・A23）。設定ファイルは API から書かない。限界: 同じ uid のプロセスはソケットも DB も触れる。事故の防止で、悪意の防止ではない（arch §8.2）
+
+## 8. 置き場と名前
+| 物 | 値 |
+|---|---|
+| データ | `${XDG_DATA_HOME:-~/.local/share}/self-agent-next/ledger.sqlite`（控えは同じ場所）。`SAN_DATA_DIR` で差し替え（テスト・M3 の 2 台目） |
+| 設定 | `${XDG_CONFIG_HOME:-~/.config}/self-agent-next/config.json`（0600）。`SAN_CONFIG` で差し替え |
+| ソケット | `$XDG_RUNTIME_DIR/self-agent-next/api.sock`（フォルダ 0700・ソケット 0600） |
+| 断る場所 | データ・設定の先が `~/.claude` の下なら起動しない。プロジェクトの登録も断る（A7） |
+| ポート | `127.0.0.1:8810`（今の待ち受けに無い【確: `ss -ltn`】）。起動の前に衝突を確かめ、在れば終了コード 1 |
+| 外から | `tailscale serve --bg --https=9445 http://127.0.0.1:8810`（オーナーが実行。9443・9444・8444 は使用中【確】。書き方は【推: #25 で確かめる】） |
+| unit | `self-agent-next.service`。**`Restart=always`**（SIGTERM での終了でも上がり直す。V1）・`RestartSec=5`・`MemoryMax=1G`・`CPUQuota=200%`・`StartLimitIntervalSec=300`・`StartLimitBurst=5`（移行の失敗などで回り続けない）。`ExecStart=<node の絶対パス> <リポジトリ>/src/main.ts`・`WorkingDirectory=<リポジトリ>`。node のパスは導入の手順が `command -v node` で埋めて unit を書き出す（unit の中で nvm.sh を読まない） |
+| scope | `san-<server_id>-<turn_id>.scope`（`MemoryMax`・`TasksMax` は設定）。ターンの終わりにも必ず止める |
+| コマンド | `san`（`bin/san` を `~/.local/bin/san` に symlink） |
+| 子の環境（R4） | 名前が `ANTHROPIC_` `CLAUDE_CODE_` `CODEX_` `OPENAI_` で始まる物と `CLAUDECODE` `GEMINI_API_KEY` `GOOGLE_API_KEY` を落とし、`SAN_TURN` を足す【確: m0 と同じ落とし方で `apiKeySource=none`】 |
+| 設定の項目（#16 が全部を一度に作る。後の issue は足さない） | `server_name`（文字列・必須）／`port`（8810）／`owner_login`（文字列。空なら TCP は全部 403）／`public_origin`（`https://…:9445`）／`timezone`（null = 機械の時刻帯）／`approval_timeout_min`（15）／`accounts`（`{"claude":"main"}`）／`webhook_url`（Discord の Webhook の形 `{content}` で POST。空なら送らない。ログに出さない）／`claude`（`{"disable_hooks":true,"model":null,"effort":null}`）／`scope`（`{"memory_max":"2G","tasks_max":256}`）。知らない鍵は起動時にエラー |
+| CLI の副コマンド（全部 `--json` 可。終了コード: 0 成功・1 失敗・2 使い方・3 印の在る所からの拒否） | `status`／`inbox`／`ack <notice>`／`project list\|add <name> <path>\|set <name> --policy <json>`／`session list\|new <project> [-m 文]\|show <id>`／`send <session> <文>`／`read <session> [--follow]`／`stop <session>`／`continue <session>`／`retry cancel <session>`／`approve <id> [--danger]`／`deny <id> [-m 理由]`／`answer <id> <答え…>`／`device pair\|list\|revoke <id>`／`cache-check`（Server の起動は unit の `ExecStart` で、CLI の副コマンドにしない） |
+
+## 9. ソースの構成（1 ファイル = 1 issue。同じファイルを 2 つの issue が作らない）
+| issue | 作るファイル（`src/` の下） | テスト（`test/` の下。src と同じ形で `<名前>.test.ts`） |
+|---|---|---|
+| #16 | `config.ts` `paths.ts` `lib/id.ts` `db/open.ts` `db/migrate.ts` `db/migrations/001-m1.sql`。`tsconfig.json` の include に `src` を足す | `config` `paths` `db/migrate`、`helpers/tmp-db.ts`（`/dev/shm` に一時 DB。無ければ `os.tmpdir()`） |
+| #17 | `ports.ts` `runtime/types.ts`（この 2 つは型だけ）`lib/clock.ts` `runtime/fake.ts` | `runtime/fake`、`helpers/fake-clock.ts` |
+| #18 | `runtime/claude/adapter.ts` `classify.ts` `env.ts` `probe.ts`、`os/scope.ts`（`Scopes` の実装）。`package.json`（SDK を dependencies へ） | `runtime/claude/*`（SDK の `query` と `spawn` を差し替える）、`os/scope` |
+| #19 | `core/store.ts` `state.ts` `sessions.ts` `queue.ts` `recover.ts` `notices.ts` `bus.ts` `fingerprint.ts` `audit.ts` | `core/*`、`helpers/harness.ts`（一時 DB + 偽の基盤 + 偽の時計 + 偽の `Scopes`・`Gate`・`QuotaPolicy` で core を組む） |
+| #20 | `approvals/rules.ts` `policy.ts` `gate.ts` | `approvals/*` |
+| #21 | `quota/state.ts` `quota/retry.ts` | `quota/*` |
+| #22 | `notify/webhook.ts` `notify/signin.ts` | `notify/*` |
+| #23 | `main.ts`（配線は此処だけ）`http/server.ts` `auth.ts` `routes.ts` `sse.ts` `static.ts` | `http/*`（一時のソケットと空きポートで実際に待ち受ける） |
+| #24 | `cli/san.ts` `cli/client.ts` `cli/commands/*.ts`、`bin/san` | `cli/*` |
+| #25 | `web/index.html` `web/app.js` `web/app.css`、`deploy/self-agent-next.service` `deploy/install.md` | `ui-check` の手順（画面写し）。unit は手順どおりの実物の確認 |
+- **繋ぎ目は `ports.ts`（§3.2）**。core（#19）は `Runtime`・`Scopes`・`Gate`・`QuotaPolicy`・`Clock` を引数で受け、`os/` も `runtime/claude/` も `approvals/` も `quota/` も import しない。#18 は `core/` を import しない。#20・#21 は `Gate`・`QuotaPolicy` の実装を出し（`QuotaPolicy` は組み立てのときに、基盤ごとの `caps.quotaResetTime` と account を受け取る）、#22 は `Bus` を聞く。**`main.ts` を触るのは #23 だけ**。`policy` の 422 の検査（`approvals/policy.ts`）と「承認を決める」関数（`approvals/gate.ts`）は `Gate` の口の外で、#23 の http が `approvals/` を直に呼んでよい
+- OS に依る所は `os/scope.ts` だけ（arch §10）。他から `systemd-run`・`systemctl`・`/proc` を呼ばない。`Date.now()` と素の `setTimeout` を core・approvals・quota・notify で直に呼ばない（`Clock` を使う）
+- 依存（`[ ]` の中は並べて進められる）: `#15 → [#16 | #17] → [#18 | #19] → [#20 | #21 | #22] → #23 → [#24 | #25]`。#19 は #16・#17 の後、#18 は #17 の後（#23 までに在ればよい）
+
+## 10. issue ごとの受け入れ条件（全部、偽の基盤・偽の時計・一時 DB で。実物を呼ぶのは #18 と #25 の手の確認だけ）
+M1 で満たす範囲: G2 は前半（起こした物を scope で止める・`pkill` 系は必ず訊く）まで。プロセスの道具は M2。V3・V4 のタスクは M4。V5 のうち Discord の口と他の Server は M3・M4（M1 は「基盤の子を kill しても Server が動く」と「知らせの出口を落としても動く」）。
+
+| issue | 条件 |
+|---|---|
+| #16 | 新しい DB を開くと 11 表が在り、`schema_migrations` が 1 行。もう一度開いても変わらない |
+| #16 | テスト用の移行を 1 つ足して開くと控えが 1 つ増え、中身は移行前の版。同じ版の控えが既に在っても上書きせず、もう 1 つ増える |
+| #16 | 失敗する移行では例外になり、版・行・表が元のまま（G5） |
+| #16 | 設定の知らない鍵・`~/.claude` の下の置き場はエラー。`conversation_id` の重複と、1 セッションに生きたターン 2 つは制約で弾かれる |
+| #17 | 台本 7 種（文・道具・許可 → 許可 / 拒否の枝・質問・枠の上限・失敗・途中で投げる）が、書いた順の Event で返る |
+| #17 | `hang` の途中で `cancel` すると `error(kind=stopped)` で終わる。`sleep` は偽の時計を進めた時だけ先へ行く |
+| #17 | `ports.ts` と `runtime/types.ts` は §3 の宣言どおりで、型だけ（`import type` で読める）。テストの全件が、ネットワークとサインイン無しで通る（G6。`node:` と自分のファイル以外を import しない） |
+| #18 | **最初に** §5.5 の 3 の実物の確認をして、結果（a / b / c）を PR に書く。c なら実装を止めて設計に戻す |
+| #18 | 親の環境に `ANTHROPIC_API_KEY` 等を置いても、差し替えた spawn が受ける env に入らず、`SAN_TURN` が入る（R4）。`forceAsk` が true の呼び出しは、allow の設定を模した差し替えでも permission_request になる |
+| #18 | 差し替えた `query` の流れが §3.3 の Event になる。`resetsAt` は ms。`classify` は §3.3 の表の各行にテストが在る。`probe` は `Sign-in ends: between A and B` の早い方を `expiresAt` にする |
+| #18 | spawn の引数が `systemd-run --user --scope --unit=san-…` で始まり、成功・失敗・取り消しのどの終わりでも scope の停止が 1 回呼ばれる（G1）。`fingerprint` は同じ入力で同じ値、モデル・effort・追記の文のどれかが変わると変わる |
+| #18 | 仕上げの手の確認 1 回（R1）: API キー無しで 1 ターン通り usage が残る／hooks が走らない／止めた後に子孫が残らない／途中で止めた会話を resume できる／質問の答えが通る |
+| #19 | 登録済みのプロジェクトでセッションを作り 2 回発言すると、2 回目の `TurnSpec.conversationId` が 1 回目の `started` の値（S1）。発言の頭が §3.3 の書式 |
+| #19 | 一覧が §2 の `display` 6 種のどれかを返し、`your_turn` が先頭（S2）。§2 の移りの表の各行にテストが 1 つ在る（waiting_approval の間に投げる・result が来る台本を含み、pending が cancelled になる） |
+| #19 | 同じプロジェクトの 2 つ目のターンは queued で、1 つ目が終わると始まる。生きたターンの在るセッションへの発言は 409。`~/.claude` の下のパスの登録は断る |
+| #19 | `hang` の途中で core を捨てて同じ DB で起こし直すと interrupted になり、偽の `Scopes` の `stop` が呼ばれ、［続ける］で同じ `conversationId` のターンが出来る（S6）。`started` の前に止まった物は、元の `prompt` で新しい会話になる |
+| #19 | `fingerprint` を変えた偽の基盤で `cache-check` が変わるセッションの数を返す（G3） |
+| #20 | 許可が要る道具でカード（approvals + notices）が出来、allow の答えの後でだけ台本の allow の枝へ進む（S4） |
+| #20 | 偽の時計を 15 分進めると expired・基盤に deny・notices の行は未処理のまま・audit に 1 行。答えと時間切れを同時に走らせても、勝つのは 1 つで、基盤に返る答えも 1 つ。2 度目の答えは 409 |
+| #20 | `git push`・`git -C x push`・`git -c a=b commit`・`gh -R o/r pr merge`・`env X=1 git push`・`bash -c "git push"`・`echo x \| sh`・`$(git push)`・`\git push`・`git 'push'` は、`policy` に何を入れても（`bash_allow:["git"]` を DB に直に書いても）判定が「訊く」（S5） |
+| #20 | `bash_allow` の `git`・`gh`・`gh pr`・`sudo`・`npm`・`*`・空と、`tools_allow` の `Bash`・`Edit`・`Write` は 422。`npm test` は保存でき、`npm test && git push` は訊く・`npm test && ls` は通る。`GIT_EXTERNAL_DIFF='sh ./x.sh' git diff`・`LD_PRELOAD=x ls`・`PATH=.:$PATH ls`・`env X=1 ls`・`X=1; ls`・`$(echo ls)`・`find .`・`git diff --output=x` は通らない（訊く） |
+| #20 | §5.3 の表の各行に、当たる例と当たらない例のテストが在る（cwd の中の `.git/hooks/pre-commit` への Write・`.env` の Read・`cat ~/.ssh/x`・`find . -exec`・`rg --pre`・`gh api -X POST`・自分のポートへの `curl`・データ置き場の下の語は当たる。**リポジトリの中の普通のファイルは `self` に当たらない**）。危険の行は `danger=1` |
+| #21 | 台本が「quota(rejected, 1 時間後) → error(quota)」だと quota_wait になり、notices は増えない（R2）。窓が 2 つ在れば quotas は 2 行で、`blockedUntil` は遅い方 |
+| #21 | 時計を解ける時刻 + 60 秒まで進めると、同じ `conversationId` で origin=retry のターンが 1 つ始まる。2 件在れば 2 件目は 1 件目の終わりから 10 分後 |
+| #21 | 3 回やり直しても上限なら failed で notices が 1 行。Event に時刻が無くても 10 分以内の rejected の行が在ればその時刻を使い、無ければ failed。24 時間より先・kind=unknown は最初から failed |
+| #21 | ［やり直さない］・［止める］・待ちの間の発言で予約が消える。塞がっている間の新しいターンは queued のまま。DB を開き直しても予約が残る |
+| #22 | notices に行が入ると Webhook へ 1 回だけ送る（種類・Server の名前・セッションの題・1 行 200 字まで）。同じ `dedupe_key` では 2 度送らない。running・queued・quota_wait への変化では送らない（T2） |
+| #22 | 送り先が 500 を返す・繋がらないときも core は動き続け、`send_error` が残る。URL はログと例外の文に出ない |
+| #22 | 偽の `probe` が「6 日後に切れる」を返すと、Server の名前つきの notices が 1 日（設定の時刻帯）に 1 行だけ出来る。8 日後なら出来ない（R3） |
+| #23 | §4.2 の 25 本が表の段・要求・応答どおり（1 本につきテスト 1 つ以上）。全応答に `X-Server-Now` が在る |
+| #23 | 待ち受けは `127.0.0.1` とソケット（0600）だけ。ヘッダが無い・違う要求は 403（V2）。ポートが塞がっていれば起動しない |
+| #23 | ヘッダが正しくても Cookie が無ければ承認の答え（A18）は 403。合言葉で組にした後は通る。合言葉は 2 度使えず、10 分で切れ、5 回の誤りで捨てられる。DB にトークンの平文が無い |
+| #23 | SSE を切って `Last-Event-ID` つきで繋ぎ直すと、続きの行だけが順に届く。1000 行を超えると `reset` |
+| #24 | 一時のソケットに立てた Server に対して、§8 の副コマンドが通り、`--json` の出力が `JSON.parse` できる（V4） |
+| #24 | `SAN_TURN` が在ると `approve` `deny` `answer` `project add\|set` `device *` は終了コード 3（Server に届く前に断る） |
+| #24 | Server が居ないときは終了コード 1 と 1 行の理由。`read --follow` は SSE で続きの行を出し、切れたら続きから繋ぎ直す |
+| #25 | `systemctl --user` で上げ、メインの PID を SIGTERM と SIGKILL のどちらで止めても 30 秒以内に上がり直し、一覧が元どおり（V1）。`ss -ltnp` に `0.0.0.0` が無い |
+| #25 | 幅 390px の画面写しで、一覧・会話・承認（残り時間・危険の印と 2 段階）が崩れず、「仮」と出ている（V3）。取り直しの間に届いたイベントが上書きされない（§4.3） |
+| #25 | 基盤の子を kill しても Server は動き続け、そのターンだけ failed になる（V5）。確認の後に試しの待ち受けを残さない |
+### issue の直し
+| issue | 直す所 |
+|---|---|
+| #16 | 作る表は「5 つ」でなく §1 の 11 表ぜんぶ（移行の番号が issue 同士でぶつからない）。`config.ts`・`paths.ts`・`tsconfig.json` もここ。控えの名前は時刻つき。「失敗したら元の版で上がる」は「DB が元の版のまま残り、元の版のコードで上がる」と読む |
+| #17 | 型は `start`/`prompt` でなく `run`・`answer`・`cancel`。**型だけのファイル 2 つ（`runtime/types.ts`・`ports.ts`）を作る**。追記の「`is_error=true` の形」は偽の基盤でなく #18 の `classify` のテストの入力。`Clock` と偽の時計もここ |
+| #18 | **最初の作業は §5.5 の 3 の実物の確認**（「実物は手で 1 回だけ」を「最初の確認 2〜3 ターン + 仕上げ 1 回」に）。`os/scope.ts` は `Scopes` の実装。core を import しない |
+| #19 | notices（あなたの番の行）・`bus`・audit もここ。`Scopes`・`Gate`・`QuotaPolicy` は引数で受ける（#18 を待たない）。確認コマンドの入口は A20 と `san cache-check`（#23・#24） |
+| #20 | 判定は §5.2 の読み方（文字列の一致でない）。状態を移すのは core で、#20 は `Gate` の実装 |
+| #21 | 枠の鍵に window。ターンを作るのは core（`TurnControl`）。解ける時刻が無いときの順は §6 |
+| #22 | 依存は #19 だけでよい（notices は #19 が作る）。#20 を待たずに並べられる |
+| #23 | 依存に #18・#21・#22 を足す（`main.ts` の配線と、A3・A16 の応答に要る）。端末の Cookie は合言葉の URL（§7） |
+| #24 | `device pair`・`cache-check`・`retry cancel`・`answer`・`ack` を足す |
+| #25 | unit は `Restart=always`。「3 つの操作」の承認に、残り時間と危険の 2 段階を含める |
+
+## 11. 未確認（オーナーが決める事は無い）
+- 【未 → #18 の最初の確認】`PreToolUse` の呼び戻しが `disableAllHooks` の下でも走り、ask が allow の設定に勝つか（§5.5）。【未 → #18 の仕上げ】`disableAllHooks` の効き目／`AskUserQuestion` の答えの返し方／途中で止めた会話の resume
+- 【未 → 当たった時】利用枠の上限の実際の形（`classify` は印が無ければ unknown に倒す）。【未 → #25】`tailscale serve` に 1 本足す操作に sudo が要るか／iOS Safari の実機
