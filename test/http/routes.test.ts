@@ -199,6 +199,25 @@ test("A10 セッションを作る: text 在り → {session,turn}、無し → 
   assert.deepEqual({ ...row }, { model: "m1", effort: "high" });
 });
 
+test("文字列の入力の上限: 題・名前・ラベル・モデル・理由は長さを見て、NUL と制御文字を断る（422）", async () => {
+  app = await startApp({ turns: [okTurn()] });
+  const p = await app.project();
+  const make = (body: Record<string, unknown>) => app!.call("POST", "/api/sessions", { body: { project_id: p.id, ...body } });
+  assert.equal((await make({ title: "x".repeat(101) })).status, 422);
+  assert.equal((await make({ title: "a\u0000b" })).status, 422);
+  assert.equal((await make({ title: "a\nb" })).status, 422);
+  assert.equal((await make({ model: "m".repeat(101) })).status, 422);
+  assert.equal((await make({ title: "x".repeat(100) })).status, 200);
+  const rename = await app.call("PATCH", `/api/projects/${p.id}`, { via: "socket", body: { name: "a\u0007b" } });
+  assert.equal(rename.status, 422);
+  const add = await app.call("POST", "/api/projects", { via: "socket", body: { name: "n".repeat(101), path: app.workDir } });
+  assert.equal(add.status, 422);
+  const code = (await app.call("POST", "/api/devices/pair-code", { via: "socket" })).json.code;
+  assert.equal((await app.call("POST", "/api/devices/pair", { body: { code, label: "a\u0000" } })).status, 422);
+  assert.equal((await app.call("POST", "/api/devices/pair", { body: { code: "c".repeat(65), label: "x" } })).status, 422);
+  assert.equal((await app.call("POST", "/api/approvals/anope/decision", { via: "socket", body: { behavior: "deny", message: "m".repeat(2001) } })).status, 422);
+});
+
 test("A11 セッション: {session, approvals:[pending], turn}", async () => {
   app = await startApp({ turns: [askTurn()] });
   const { sid, tid } = await newSession(app, "push");
@@ -342,7 +361,9 @@ test("A25 静的ファイル: TCP・段 1・CSP。ソケットと下の階層は
   const r = await app.call("GET", "/");
   assert.equal(r.status, 200);
   assert.match(String(r.headers["content-type"]), /text\/html/);
-  assert.equal(r.headers["content-security-policy"], "default-src 'self'");
+  assert.equal(r.headers["content-security-policy"], "default-src 'self'; frame-ancestors 'none'");
+  assert.equal(r.headers["x-frame-options"], "DENY");
+  assert.equal(r.headers["x-content-type-options"], "nosniff");
   assert.match(r.text, /仮/);
   const js = await app.call("GET", "/assets/app.js");
   assert.equal(js.status, 200);

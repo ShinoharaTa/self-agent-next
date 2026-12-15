@@ -1,11 +1,11 @@
 // Server の入口（docs/design/m1-core.md §8・§9）。部品の配線は此処だけ。
-// 起動: 設定と DB → QuotaState → ApprovalGate → Webhook（recover より前。中断の知らせを取りこぼさない）→ Sessions →
+// 起動: 設定 → データの置き場の鍵（server.lock）→ DB → QuotaState → ApprovalGate → Webhook（recover より前。中断の知らせを取りこぼさない）→ Sessions →
 //   recover（sessions.start）→ 承認の掃除（sweep。recover より後）→ やり直しのタイマー → サインインの見張り → 待ち受け（最後）。
-// 終了（SIGTERM・SIGINT で 1 回だけ）: 待ち受け（SSE も）→ やり直し → 承認のタイマー → core → Webhook（送り終えるまで待つ）→ 見張り → DB。
+// 終了（SIGTERM・SIGINT で 1 回だけ。起動の途中でも）: 待ち受け（SSE も）→ やり直し → 承認のタイマー → core → Webhook（送り終えるまで待つ）→ 見張り → DB → 鍵。
 // ctx と bus は 1 つ作って全部に同じ物を配る。Bus の聞き手の中で同期に台帳へ書かない（各部品がそう作ってある）。
-import { readFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
-import { delimiter, dirname } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { ApprovalGate, type GateOptions } from "./approvals/gate.ts";
 import { loadConfig, type Config } from "./config.ts";
@@ -78,6 +78,7 @@ export type BootOptions = {
   port?: number;             // 設定の port の上書き（テストは 0 = 空きを OS に任せる）
   pingMs?: number;
   webDir?: string;
+  signal?: AbortSignal;      // 起動の途中で止める（SIGTERM・SIGINT）。止まったら掴んだ物を放して投げる
 };
 
 export type Running = {
@@ -92,6 +93,56 @@ function version(): string {
   } catch {
     return "dev";
   }
+}
+
+export const LOCK_NAME = "server.lock";
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";   // 在るが別の利用者
+  }
+}
+
+// データの置き場の鍵（中に PID）。同じ台帳で 2 つ起動しない。在っても PID が死んでいれば取り直す。放す関数を返す。
+export function acquireLock(dataDir: string): () => void {
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const file = join(dataDir, LOCK_NAME);
+  const me = String(process.pid);
+  for (let i = 0; i < 3; i++) {
+    try {
+      const fd = openSync(file, "wx", 0o600);
+      try {
+        writeSync(fd, me);
+      } finally {
+        closeSync(fd);
+      }
+      return () => {
+        try {
+          if (readFileSync(file, "utf8").trim() === me) unlinkSync(file);
+        } catch {
+          // 既に無い
+        }
+      };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    let pid = NaN;
+    try {
+      pid = Number(readFileSync(file, "utf8").trim());
+    } catch {
+      continue;   // 読む前に消えた
+    }
+    if (Number.isInteger(pid) && pid > 0 && pidAlive(pid)) throw new Error(`別の Server が動いている（PID ${pid}）`);
+    try {
+      unlinkSync(file);   // 死んだ Server の残り
+    } catch {
+      // 別の起動が先に消した
+    }
+  }
+  throw new Error("データの置き場の鍵を取れない");
 }
 
 // ポートが塞がっていれば投げる（台帳と recover に触る前に。別の Server が動いていれば、その実行中のターンを倒さない）。
@@ -113,8 +164,9 @@ export async function boot(o: BootOptions = {}): Promise<Running> {
   if (home === "") throw new Error("HOME が無い");
   const config = loadConfig(paths.config, home);
   const port = o.port ?? config.port;
-  await portFree(port);
-  await clearStaleSocket(paths.socket);
+  o.signal?.throwIfAborted();
+  // 台帳と recover に触る前に鍵を取る（別の Server が動いていれば、その実行中のターンを倒さない）
+  const unlock = acquireLock(paths.dataDir);
 
   // 止める手順（作った物だけ。作った順の逆ではなく、決まった順で）
   const stops: { http?: Http; retrier?: Retrier; gate?: ApprovalGate; core?: Sessions; hook?: Webhook; watch?: SigninWatch; db?: DatabaseSync } = {};
@@ -137,9 +189,14 @@ export async function boot(o: BootOptions = {}): Promise<Running> {
     }
     if (stops.watch) await step("サインインの見張り", () => stops.watch!.stop());
     if (stops.db) await step("台帳", () => { if (stops.db!.isOpen) stops.db!.close(); });
+    unlock();
   })());
 
+  const check = (): void => o.signal?.throwIfAborted();
   try {
+    await portFree(port);
+    await clearStaleSocket(paths.socket);
+    check();
     const db = (stops.db = make.openDb(paths.ledger));
     const bus = createBus();
     const serverId = ensureServer(db, config.server_name, clock.now());
@@ -155,6 +212,7 @@ export async function boot(o: BootOptions = {}): Promise<Running> {
     stops.hook = make.webhook({ ctx, bus, url: config.webhook_url });
     const core = (stops.core = make.sessions({ ctx, bootId, runtimes, scopes, gate, quota, timezone: config.timezone }));
     await core.start();
+    check();
     gate.sweep();
     const retrier = (stops.retrier = make.retrier(ctx, core, bus));
     retrier.start();
@@ -164,6 +222,7 @@ export async function boot(o: BootOptions = {}): Promise<Running> {
       ctx, bus, core, gate, config, bootId, bootAt, version: version(), signin: () => watch.status(),
       places: { home, dataDir: paths.dataDir, configDir: dirname(paths.config) }, ruleEnv, webDir: o.webDir ?? WEB_DIR,
     }, { port, socketPath: paths.socket, ...(o.pingMs ? { pingMs: o.pingMs } : {}) }));
+    check();
     return { http, ctx, bus, core, gate, bootId, paths, config, close };
   } catch (e) {
     await close();
@@ -187,15 +246,23 @@ export function onSignals(close: () => Promise<void>, exit: (code: number) => vo
 }
 
 async function main(): Promise<void> {
-  let running: Running;
+  // シグナルは起動の前に受ける。起動の途中なら止めさせ、掴んだ物（鍵・ソケット・台帳）を放すのを待ってから終わる
+  const ac = new AbortController();
+  let booting: Promise<Running> | null = null;
+  onSignals(async () => {
+    ac.abort();
+    const running = await booting?.catch(() => null);
+    await running?.close();
+  }, (code) => process.exit(code));
+  booting = boot({ signal: ac.signal });
   try {
-    running = await boot();
+    const running = await booting;
+    console.log(`self-agent-next: ${HOST}:${running.http.port} とソケットで待ち受けています`);
   } catch (e) {
+    if (ac.signal.aborted) return;   // 止める側が exit する
     console.error(`起動できない: ${e instanceof Error ? e.message : String(e)}`);
     process.exit(1);
   }
-  console.log(`self-agent-next: ${HOST}:${running.http.port} とソケットで待ち受けています`);
-  onSignals(running.close, (code) => process.exit(code));
 }
 
 if (import.meta.main) await main();

@@ -7,6 +7,7 @@ import type { Bus, BusEvent } from "../ports.ts";
 
 export const PING_MS = 25_000;
 export const REPLAY_MAX = 1000;
+export const BUFFER_MAX = 2 * 1024 * 1024;   // 読まない受け手の溜まりの上限。超えたら切る（メモリを食い続けない）
 
 // 出来事の id から、流す形を台帳で引く（routes.ts の views）。無ければ undefined（流さない）。
 export type HubViews = {
@@ -53,7 +54,7 @@ export class EventHub {
       return;
     }
     const { ctx, bootId } = this.#o;
-    res.writeHead(200, { ...headers, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
+    res.writeHead(200, { ...headers, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", "X-Accel-Buffering": "no", "X-Content-Type-Options": "nosniff" });
     res.socket?.setTimeout(0);
     const max = this.#maxSeq();
     res.write(frame("hello", { server_id: ctx.serverId, boot_id: bootId, line_seq: max, server_now: ctx.clock.now() }));
@@ -116,10 +117,10 @@ export class EventHub {
       const data = v.line(e.seq);
       if (!data) return;
       const text = frame("line", data, e.seq);
-      for (const c of this.#clients) {
+      for (const c of [...this.#clients]) {
         if (e.seq <= c.lastSeq) continue;   // 出し直しで送った物
         c.lastSeq = e.seq;
-        c.res.write(text);
+        this.#write(c, text);
       }
       return;
     }
@@ -129,7 +130,16 @@ export class EventHub {
     else if (e.type === "notice.created" || e.type === "notice.handled") text = this.#frameOf("notice", v.notice(e.noticeId, e.type === "notice.handled"));
     else if (e.type === "quota") text = this.#frameOf("quota", v.quota(e.runtime, e.account, e.window));
     if (text === null) return;   // turn.ended は session の側で足りる
-    for (const c of this.#clients) c.res.write(text);
+    for (const c of [...this.#clients]) this.#write(c, text);
+  }
+
+  // 溜まりが上限を超えた受け手は切り、外す（ほかの受け手には流し続ける）。
+  #write(c: Client, text: string): void {
+    c.res.write(text);
+    if (c.res.writableLength > BUFFER_MAX) {
+      this.#clients.delete(c);
+      c.res.destroy();
+    }
   }
 
   #frameOf(event: string, data: object | undefined): string | null {
@@ -141,7 +151,7 @@ export class EventHub {
     this.#ping = this.#o.ctx.clock.setTimeout(() => {
       this.#ping = null;
       if (this.#closed || this.#clients.size === 0) return;
-      for (const c of this.#clients) c.res.write(": ping\n\n");
+      for (const c of [...this.#clients]) this.#write(c, ": ping\n\n");
       this.#armPing();
     }, this.#o.pingMs ?? PING_MS);
   }

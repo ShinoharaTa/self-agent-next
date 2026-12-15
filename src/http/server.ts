@@ -2,7 +2,7 @@
 // TCP: Host の検査 → 段（Tailscale のヘッダ・端末の Cookie）→ 書き込みは Origin と Content-Type。ソケット: 繋げた時点で段 2・via='cli'。
 // どちらも印のヘッダ（X-San-Turn）が在れば、承認系・設定系を断る（§5.5 の 5）。全応答に X-Server-Now。
 // 誤りの本文は {error:{code,message}} で、内部のパス・スタックは出さない（stderr にだけ残す）。
-import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { connect, type AddressInfo } from "node:net";
 import { dirname } from "node:path";
@@ -54,10 +54,16 @@ function fail(status: number, code: string, message: string): Exclude<Reply, nul
 async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of req) {
-    size += (chunk as Buffer).length;
-    if (size > BODY_MAX) throw new CoreError(413, "too_large", `本文は ${BODY_MAX} バイトまで`);
-    chunks.push(chunk as Buffer);
+  try {
+    for await (const chunk of req) {
+      size += (chunk as Buffer).length;
+      if (size > BODY_MAX) throw new CoreError(413, "too_large", `本文は ${BODY_MAX} バイトまで`);
+      chunks.push(chunk as Buffer);
+    }
+  } catch (e) {
+    if (e instanceof CoreError) throw e;
+    // 本文の途中で相手が切った。答えは届かないが、500 にして stderr に残す物ではない
+    throw new CoreError(400, "body_aborted", "本文が途中で切れた");
   }
   const text = Buffer.concat(chunks).toString("utf8");
   if (text.trim() === "") return {};
@@ -75,15 +81,24 @@ function isJson(ct: string | undefined): boolean {
   return typeof ct === "string" && ct.split(";")[0]!.trim().toLowerCase() === "application/json";
 }
 
-// ソケットのファイルが在れば、生きた相手が居るか確かめる。居れば投げ、居なければ（前の残り）消す。
+// ソケットのファイルが在れば、生きた相手が居るか確かめる。居れば投げる。繋いで ECONNREFUSED のときだけ（前の残り）消す。
+// ソケットでないファイルは消さずに投げる。
 export async function clearStaleSocket(path: string): Promise<void> {
-  if (!existsSync(path)) return;
-  const alive = await new Promise<boolean>((resolve) => {
+  let st;
+  try {
+    st = lstatSync(path);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw e;
+  }
+  if (!st.isSocket()) throw new Error("ソケットの場所にソケットでないファイルが在る");
+  const code = await new Promise<string>((resolve) => {
     const s = connect(path);
-    s.once("connect", () => { s.destroy(); resolve(true); });
-    s.once("error", () => resolve(false));
+    s.once("connect", () => { s.destroy(); resolve("connected"); });
+    s.once("error", (e: NodeJS.ErrnoException) => resolve(e.code ?? "error"));
   });
-  if (alive) throw new Error("ソケットに別の Server が居る");
+  if (code === "connected") throw new Error("ソケットに別の Server が居る");
+  if (code !== "ECONNREFUSED") throw new Error(`ソケットを確かめられない（${code}）`);
   unlinkSync(path);
 }
 

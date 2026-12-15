@@ -1,6 +1,8 @@
 // 1 周（セッションを作る → 発言 → SSE に行が流れる → 承認待ち → 承認 → 終わる）と、SSE の続き（Last-Event-ID）・reset・ping。
 import assert from "node:assert/strict";
+import { connect } from "node:net";
 import { afterEach, test } from "node:test";
+import { appendLine } from "../../src/core/store.ts";
 import { PING_MS, REPLAY_MAX } from "../../src/http/sse.ts";
 import type { FakeStep } from "../../src/runtime/fake.ts";
 import { USAGE } from "../helpers/harness.ts";
@@ -159,4 +161,26 @@ test("SSE はソケットでも繋がる（via=cli）", async () => {
   streams.push(s);
   await until(() => s.frames.length === 1, "hello");
   assert.equal(s.frames[0]!.event, "hello");
+});
+
+test("SSE: 読まない受け手は溜まりが 2MB を超えたら切られ、ほかの受け手には流れ続ける", async () => {
+  app = await startApp({ turns: [[{ hang: true }]] });
+  const p = await app.project();
+  const sid = (await app.call("POST", "/api/sessions", { body: { project_id: p.id } })).json.session.id as string;
+  const reader = await sse(app);
+  // 読まない受け手: 要求だけ送って、何も読まない
+  const lazy = connect({ host: "127.0.0.1", port: app.port });
+  lazy.on("error", () => {});
+  lazy.pause();
+  lazy.write(`GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\nTailscale-User-Login: owner-login\r\n\r\n`);
+  await until(() => app!.running.http.hub.size === 2, "2 本繋がる");
+  const big = "x".repeat(64 * 1024);
+  const N = 300;   // 約 19MB。台所のバッファを越えて溜まる
+  for (let i = 0; i < N; i++) {
+    appendLine(app.running.ctx, sid, null, "system", { text: `${i}:${big}` });
+    if (i % 20 === 0) await new Promise((r) => setImmediate(r));
+  }
+  await until(() => app!.running.http.hub.size === 1, "読まない受け手が切られる", 10_000);
+  await until(() => of(reader.frames, "line").length === N, "読む受け手には全部届く", 10_000);
+  lazy.destroy();
 });

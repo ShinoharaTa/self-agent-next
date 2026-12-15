@@ -69,7 +69,12 @@ const WAITING = ["approval", "question", "failed", "interrupted"];
 const LINES_DEFAULT = 100;
 const LINES_MAX = 500;
 const LABEL_MAX = 64;
-const NAME_MAX = 100;
+const NAME_MAX = 100;        // プロジェクトの名前・セッションの題
+const PATH_MAX = 4096;
+const MODEL_MAX = 100;
+const MESSAGE_MAX = 2000;    // 拒否の理由
+const CODE_MAX = 64;         // 合言葉（本物は 22 字）
+const CONTROL = /[\u0000-\u001f\u007f]/;   // NUL・改行を含む制御文字
 
 // ---- 本文の検査 ----
 
@@ -99,6 +104,14 @@ function optNullStr(body: Record<string, unknown>, key: string): string | null |
   if (v === undefined || v === null) return v;
   if (typeof v !== "string") bad(`${key} は文字列か null`);
   return v;
+}
+
+// 1 行の短い文字列（名前・題・ラベル・モデル）。前後の空白を落とし、空・長すぎ・制御文字は 422。
+function line(v: string, key: string, max: number): string {
+  const t = v.trim();
+  if (t === "" || t.length > max) bad(`${key} は 1〜${max} 字`);
+  if (CONTROL.test(t)) bad(`${key} に制御文字を入れられない`);
+  return t;
 }
 
 function intParam(q: URLSearchParams, key: string): number | undefined {
@@ -272,9 +285,9 @@ export function buildRoutes(d: RouteDeps): Route[] {
       id: "A7", method: "POST", path: /^\/api\/projects$/, level: 2, marked: true,
       handle: (req) => {
         keys(req.body, ["name", "path", "policy"]);
-        const name = reqStr(req.body, "name").trim();
-        if (name.length > NAME_MAX) bad(`name は ${NAME_MAX} 字まで`);
+        const name = line(reqStr(req.body, "name"), "name", NAME_MAX);
         const path = reqStr(req.body, "path");
+        if (path.length > PATH_MAX || CONTROL.test(path)) bad(`path は ${PATH_MAX} 字までで、制御文字を入れられない`);
         const policy: Policy | undefined = req.body.policy === undefined ? undefined : checkPolicy(req.body.policy, d.ruleEnv);
         const p = addProject(ctx, { name, path, ...(policy ? { policy } : {}) }, d.places, actorOf(req));
         return ok(projectView(p));
@@ -285,8 +298,8 @@ export function buildRoutes(d: RouteDeps): Route[] {
       id: "A8", method: "PATCH", path: /^\/api\/projects\/([a-z0-9]+)$/, level: 2, marked: true,
       handle: (req, [id]) => {
         keys(req.body, ["name", "policy"]);
-        const name = optStr(req.body, "name")?.trim();
-        if (name !== undefined && (name === "" || name.length > NAME_MAX)) bad(`name は 1〜${NAME_MAX} 字`);
+        const rawName = optStr(req.body, "name");
+        const name = rawName === undefined ? undefined : line(rawName, "name", NAME_MAX);
         const policy = req.body.policy === undefined ? undefined : checkPolicy(req.body.policy, d.ruleEnv);
         project(id!);
         ctx.tx(() => {
@@ -317,8 +330,10 @@ export function buildRoutes(d: RouteDeps): Route[] {
       handle: (req) => {
         keys(req.body, ["project_id", "title", "model", "effort", "text"]);
         const projectId = reqStr(req.body, "project_id");
-        const title = optStr(req.body, "title");
+        const rawTitle = optStr(req.body, "title");
+        const title = rawTitle === undefined || rawTitle.trim() === "" ? undefined : line(rawTitle, "title", NAME_MAX);   // 空なら題を本文から作る
         let model = optNullStr(req.body, "model");
+        if (typeof model === "string") model = line(model, "model", MODEL_MAX);
         let effort = optNullStr(req.body, "effort");
         if (effort !== undefined && effort !== null && !EFFORTS.includes(effort as Effort)) bad(`effort は ${EFFORTS.join("・")} か null`);
         const text = optStr(req.body, "text");
@@ -410,7 +425,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
         keys(req.body, ["behavior", "confirm", "answers", "message"]);
         const b = req.body;
         if (b.confirm !== undefined && typeof b.confirm !== "boolean") bad("confirm は真偽値");
-        if (b.message !== undefined && typeof b.message !== "string") bad("message は文字列");
+        if (b.message !== undefined && (typeof b.message !== "string" || b.message.length > MESSAGE_MAX)) bad(`message は ${MESSAGE_MAX} 字までの文字列`);
         const decided = d.gate.decide(id!, {
           behavior: b.behavior as "allow" | "deny",
           ...(b.confirm === undefined ? {} : { confirm: b.confirm as boolean }),
@@ -437,8 +452,8 @@ export function buildRoutes(d: RouteDeps): Route[] {
       handle: (req) => {
         keys(req.body, ["code", "label"]);
         const code = reqStr(req.body, "code");
-        const label = reqStr(req.body, "label").trim();
-        if (label.length > LABEL_MAX) bad(`label は ${LABEL_MAX} 字まで`);
+        if (code.length > CODE_MAX) bad(`code は ${CODE_MAX} 字まで`);
+        const label = line(reqStr(req.body, "label"), "label", LABEL_MAX);
         if (!d.pairing.consume(code)) throw new CoreError(403, "bad_code", "合言葉が違うか、切れたか、使用済み");
         const { token } = d.devices.create(label, actorOf(req));
         return { status: 204, headers: { "Set-Cookie": deviceCookie(token) } };
@@ -471,7 +486,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
       handle: (req) => {
         const file = readStatic(d.webDir, new URL(req.raw.url ?? "/", "http://x").pathname);
         if (!file) throw new CoreError(404, "not_found", "無い");
-        return { status: 200, raw: file, headers: { "Content-Security-Policy": CSP, "Cache-Control": "no-cache" } };
+        return { status: 200, raw: file, headers: { "Content-Security-Policy": CSP, "X-Frame-Options": "DENY", "Cache-Control": "no-cache" } };
       },
     },
   ];

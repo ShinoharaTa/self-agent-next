@@ -1,7 +1,9 @@
 // 認証（§4.1・§7）と印（§5.5 の 5）。段 1 のヘッダ・Host・Origin・Content-Type・本文の検査、端末の Cookie と合言葉。
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { connect } from "node:net";
+import { dirname } from "node:path";
 import { afterEach, test } from "node:test";
 import { PAIR_MAX_MISSES, PAIR_TTL_MS } from "../../src/http/auth.ts";
 import type { FakeStep } from "../../src/runtime/fake.ts";
@@ -57,8 +59,6 @@ test("V2: 設定の owner_login が空なら、TCP は health 以外すべて 40
 test("待ち受けは 127.0.0.1 と、0700 のフォルダの 0600 のソケットだけ", async () => {
   app = await startApp({ turns: [askTurn] });
   assert.equal(app.running.http.address, "127.0.0.1");
-  const { statSync } = await import("node:fs");
-  const { dirname } = await import("node:path");
   assert.equal(statSync(app.sock).mode & 0o777, 0o600);
   assert.equal(statSync(dirname(app.sock)).mode & 0o777, 0o700);
   assert.ok(statSync(app.sock).isSocket());
@@ -200,4 +200,18 @@ test("印（X-San-Turn）: 在れば空文字でも、承認・設定・端末�
   assert.equal((await app.call("GET", `/api/approvals/${id}`)).json.status, "pending");
   const refused = app.running.ctx.db.prepare("SELECT COUNT(*) AS n FROM audit WHERE action = 'approval.refuse_marked'").get() as { n: number };
   assert.equal(refused.n, 3);
+});
+
+test("本文の途中で切られた要求は、500 の行を stderr に出さない", async (t) => {
+  app = await startApp({ turns: [askTurn] });
+  const logged: string[] = [];
+  t.mock.method(console, "error", (...a: unknown[]) => { logged.push(a.map(String).join(" ")); });
+  const s = connect({ host: "127.0.0.1", port: app.port });
+  await new Promise<void>((r) => s.once("connect", () => r()));
+  s.write(`POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:${app.port}\r\nTailscale-User-Login: owner-login\r\nOrigin: http://127.0.0.1:${app.port}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{"project_id":`);
+  await new Promise((r) => setTimeout(r, 50));
+  s.destroy();
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(logged.filter((l) => l.startsWith("http:")), []);
+  assert.equal((await app.call("GET", "/api/health")).status, 200);
 });

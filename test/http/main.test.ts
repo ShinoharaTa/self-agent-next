@@ -1,11 +1,13 @@
 // main.ts: 起動と終了の順（部品を包んで順番を記録する）・シグナルで 1 回だけ・終了後に何も残らない・塞がっていれば起動しない。
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { connect, createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
-import { boot, onSignals, realParts, withNodePath, type Parts } from "../../src/main.ts";
+import { clearStaleSocket } from "../../src/http/server.ts";
+import { boot, LOCK_NAME, onSignals, realParts, withNodePath, type Parts } from "../../src/main.ts";
 import { FakeRuntime, type FakeStep } from "../../src/runtime/fake.ts";
 import { createFakeClock } from "../helpers/fake-clock.ts";
 import { FakeScopes, USAGE } from "../helpers/harness.ts";
@@ -166,4 +168,81 @@ test("子の PATH の先頭に、今の node の在るフォルダを足す（�
   assert.equal(withNodePath({ PATH: "/usr/bin:/opt/node/bin" }, "/opt/node/bin/node").PATH, "/opt/node/bin:/usr/bin");
   assert.equal(withNodePath({}, "/opt/node/bin/node").PATH, "/opt/node/bin");
   assert.equal(withNodePath({ PATH: "/usr/bin", HOME: "/h" }, "/n/node").HOME, "/h");
+});
+
+// 死んだ PID（子を起こして終わらせる）。socketPath を渡すと、そこに待ち受けたまま SIGKILL で死ぬ（ソケットのファイルが残る）
+function deadPid(socketPath?: string): number {
+  const code = socketPath
+    ? `require("net").createServer().listen(${JSON.stringify(socketPath)}, () => process.kill(process.pid, "SIGKILL"))`
+    : "0";
+  const r = spawnSync(process.execPath, ["-e", code], { timeout: 10_000 });
+  return r.pid!;
+}
+
+function lockedTmp(pid: number): { tmp: TmpDir; env: Record<string, string>; lock: string } {
+  const tmp = makeTmpDir();
+  cleanups.push(() => tmp.cleanup());
+  const env = envFor(tmp, writeConfig(tmp));
+  const lock = join(env.SAN_DATA_DIR!, LOCK_NAME);
+  mkdirSync(env.SAN_DATA_DIR!, { recursive: true });
+  writeFileSync(lock, String(pid));
+  return { tmp, env, lock };
+}
+
+const fakeParts = (log: string[]): Partial<Parts> => ({
+  ...recording(log), scopes: () => new FakeScopes(), runtimes: () => [asClaude(new FakeRuntime({ turns: [] }, createFakeClock(0)))],
+});
+
+test("データの置き場の鍵: PID が生きていれば起動を断り、台帳にも recover にも触らない", async () => {
+  const { env, lock } = lockedTmp(process.pid);
+  const log: string[] = [];
+  await assert.rejects(boot({ env, clock: createFakeClock(0), port: 0, parts: fakeParts(log) }), /別の Server が動いている/);
+  assert.deepEqual(log, []);
+  assert.equal(readFileSync(lock, "utf8"), String(process.pid));   // 相手の鍵は消さない
+});
+
+test("データの置き場の鍵: 死んだ PID の鍵は取り直して起動し、終了で消す", async () => {
+  const { env, lock } = lockedTmp(deadPid());
+  const log: string[] = [];
+  const running = await boot({ env, clock: createFakeClock(0), port: 0, parts: fakeParts(log) });
+  assert.equal(readFileSync(lock, "utf8"), String(process.pid));
+  await running.close();
+  assert.equal(existsSync(lock), false);
+});
+
+test("起動の途中で止められたら（SIGTERM）、鍵・ソケット・台帳を放して投げる", async () => {
+  const tmp = makeTmpDir();
+  cleanups.push(() => tmp.cleanup());
+  const env = envFor(tmp, writeConfig(tmp));
+  const ac = new AbortController();
+  const log: string[] = [];
+  let db: { isOpen: boolean } | undefined;
+  const parts = fakeParts(log);
+  await assert.rejects(boot({
+    env, clock: createFakeClock(0), port: 0, signal: ac.signal,
+    parts: {
+      ...parts,
+      openDb: (p) => { const d = parts.openDb!(p); db = d; return d; },
+      sessions: (d) => { const s = parts.sessions!(d); const start = s.start.bind(s); s.start = async () => { const r = await start(); ac.abort(); return r; }; return s; },
+    },
+  }), { name: "AbortError" });
+  assert.equal(existsSync(join(env.SAN_DATA_DIR!, LOCK_NAME)), false);
+  assert.equal(existsSync(join(env.XDG_RUNTIME_DIR!, "self-agent-next", "api.sock")), false);
+  assert.equal(db?.isOpen, false);
+  assert.equal(log.includes("http"), false);
+});
+
+test("ソケットの場所: 普通のファイルは消さずに断り、繋がらない（ECONNREFUSED）ソケットだけを消す", async () => {
+  const tmp = makeTmpDir();
+  cleanups.push(() => tmp.cleanup());
+  const file = join(tmp.dir, "api.sock");
+  writeFileSync(file, "keep");
+  await assert.rejects(clearStaleSocket(file), /ソケットでない/);
+  assert.equal(readFileSync(file, "utf8"), "keep");
+  const stale = join(tmp.dir, "stale.sock");
+  deadPid(stale);
+  assert.equal(existsSync(stale), true);
+  await clearStaleSocket(stale);
+  assert.equal(existsSync(stale), false);
+  await clearStaleSocket(join(tmp.dir, "none.sock"));   // 無ければ何もしない
 });
