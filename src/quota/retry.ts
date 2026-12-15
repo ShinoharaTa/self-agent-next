@@ -15,6 +15,7 @@ export class Retrier {
   #off: (() => void) | null = null;
   #timer: { at: number; cancel: () => void } | null = null;
   #holdUntil = 0;   // retry が投げた・効かなかったときは、間を空けて試し直す（0ms で回り続けない）
+  readonly #failed = new Map<string, number>();   // retry が続けて失敗した回数（ターンの id → 回数）。多い物を後ろに回し、1 件で列を止めない
   #closed = false;
 
   constructor(ctx: Ctx, control: Pick<TurnControl, "retry">, bus: Pick<Bus, "on">) {
@@ -74,17 +75,19 @@ export class Retrier {
     this.#timer = { at, cancel };
   }
 
-  // 予約の時刻が来た物のうち、一番古いターン（created_at）を 1 件だけ放つ。
+  // 予約の時刻が来た物のうち、一番古いターン（created_at）を 1 件だけ放つ。前に retry が失敗した物は、失敗の少ない物の後に回す。
   #fire(): void {
     if (this.#closed) return;
     const now = this.#ctx.clock.now();
     const at = this.next();
     if (at !== null && at <= now) {
-      const turn = this.#ctx.db.prepare(
+      const due = this.#ctx.db.prepare(
         `SELECT t.id, t.retry_due_at FROM turns t JOIN sessions s ON s.id = t.session_id
          WHERE s.server_id = ? AND t.status = 'quota_wait' AND t.retry_due_at IS NOT NULL AND t.retry_due_at <= ?
-         ORDER BY t.created_at, t.rowid LIMIT 1`,
-      ).get(this.#ctx.serverId, now) as Due | undefined;
+         ORDER BY t.created_at, t.rowid`,
+      ).all(this.#ctx.serverId, now) as Due[];
+      const fails = (d: Due): number => this.#failed.get(d.id) ?? 0;
+      const turn = due.reduce<Due | undefined>((best, d) => (best === undefined || fails(d) < fails(best) ? d : best), undefined);
       if (turn) {
         try {
           this.#control.retry(turn.id);
@@ -92,7 +95,12 @@ export class Retrier {
           console.error(`quota: やり直しを放てない: ${e instanceof Error ? e.message : String(e)}`);
         }
         const still = this.#ctx.db.prepare("SELECT 1 FROM turns WHERE id = ? AND status = 'quota_wait'").get(turn.id);
-        if (still) this.#holdUntil = now + RETRY_GAP_MS;
+        if (still) {
+          this.#failed.set(turn.id, fails(turn) + 1);
+          this.#holdUntil = now + RETRY_GAP_MS;
+        } else {
+          this.#failed.delete(turn.id);
+        }
       }
     }
     this.#arm();

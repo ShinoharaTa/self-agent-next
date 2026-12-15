@@ -301,3 +301,69 @@ test("retry が投げても 0ms で回り続けず、10 分空けて試し直す
   await waitFor(() => turnsOf(r, session.id)[1]?.status === "done", "試し直したやり直しが done");
   assert.equal(calls, 2);
 });
+
+test("Event の時刻が小数（ms）でも crashed にならず quota_wait になる", async () => {
+  const r = await rig({ turns: [quotaTurn("c1", NOW + H + 0.5)] });
+  const { turn } = r.core.createSession({ projectId: r.project("p").id, text: "やって" }, WEB);
+  await waitFor(() => turnStatus(h(r), turn!.id) !== "running" && turnStatus(h(r), turn!.id) !== "queued");
+  assert.equal(turnStatus(h(r), turn!.id), "quota_wait");
+  assert.equal(turnsOf(r, turn!.session_id)[0]!.retry_due_at, NOW + H + MIN + 1);
+});
+
+test("retry が続けて失敗するターンは後ろに回し、次の予約を進める", async () => {
+  const r = await rig({ turns: [quotaTurn("a", NOW + H), quotaTurn("b", NOW + H), okTurn("b")] });
+  const s1 = r.core.createSession({ projectId: r.project("p1").id, text: "一つ目" }, WEB);
+  const s2 = r.core.createSession({ projectId: r.project("p2").id, text: "二つ目" }, WEB);
+  await waitFor(() => turnStatus(h(r), s1.turn!.id) === "quota_wait" && turnStatus(h(r), s2.turn!.id) === "quota_wait");
+  r.retrier.close();
+  const tried: string[] = [];
+  const flaky = new Retrier(r.core.ctx, { retry: (id) => { tried.push(id); if (id === s1.turn!.id) throw new Error("書けない"); r.core.retry(id); } }, r.bus);
+  flaky.start();
+  rigs.push({ close: () => flaky.close() } as Rig);
+  const err = console.error;
+  console.error = () => {};
+  try {
+    r.clock.advance(H + MIN);
+    r.clock.advance(10 * MIN);
+  } finally {
+    console.error = err;
+  }
+  assert.deepEqual(tried, [s1.turn!.id, s2.turn!.id]);
+  await waitFor(() => turnsOf(r, s2.session.id)[1]?.status === "done", "2 件目のやり直しが done");
+  assert.equal(turnsOf(r, s2.session.id)[1]!.started_at, NOW + H + 11 * MIN);
+  assert.equal(turnStatus(h(r), s1.turn!.id), "quota_wait");
+});
+
+test("再起動の時に期限の過ぎた予約が複数在れば、1 件 → 10 分 → 次", async () => {
+  const r1 = await rig({ turns: [quotaTurn("a", NOW + H), quotaTurn("b", NOW + H)] });
+  const s1 = r1.core.createSession({ projectId: r1.project("p1").id, text: "一つ目" }, WEB);
+  const s2 = r1.core.createSession({ projectId: r1.project("p2").id, text: "二つ目" }, WEB);
+  await waitFor(() => turnStatus(h(r1), s1.turn!.id) === "quota_wait" && turnStatus(h(r1), s2.turn!.id) === "quota_wait");
+  r1.close();
+  r1.clock.advance(3 * H);   // 止まっている間に両方の期限が過ぎる
+  const r2 = await rig({ turns: [okTurn("a"), okTurn("b")] }, { tmp: r1.tmp, clock: r1.clock });
+  const at = NOW + 3 * H;
+  r2.clock.advance(0);
+  await waitFor(() => turnsOf(r2, s1.session.id)[1]?.status === "done", "1 件目が done");
+  assert.equal(turnsOf(r2, s1.session.id)[1]!.started_at, at);
+  assert.equal(turnStatus(h(r2), s2.turn!.id), "quota_wait");
+  r2.clock.advance(10 * MIN - 1);
+  await waitFor(() => true);
+  assert.equal(turnStatus(h(r2), s2.turn!.id), "quota_wait");
+  r2.clock.advance(1);
+  await waitFor(() => turnsOf(r2, s2.session.id)[1]?.status === "done", "2 件目が done");
+  assert.equal(turnsOf(r2, s2.session.id)[1]!.started_at, at + 10 * MIN);
+});
+
+test("close() の後に偽の時計にタイマーが残らない", async () => {
+  const r = await rig({ turns: [quotaTurn("c1", NOW + H), okTurn("c2")] });
+  const first = r.core.createSession({ projectId: r.project("p1").id, text: "やって" }, WEB);
+  await waitFor(() => turnStatus(h(r), first.turn!.id) === "quota_wait");
+  r.core.createSession({ projectId: r.project("p2").id, text: "積む" }, WEB);   // 順番待ちのタイマー（塞がりの解ける時刻）
+  await waitFor(() => true);
+  assert.equal(r.clock.pending(), 2);   // やり直しの予約 + 順番待ち
+  r.retrier.close();
+  assert.equal(r.clock.pending(), 1);
+  r.core.close();
+  assert.equal(r.clock.pending(), 0);
+});

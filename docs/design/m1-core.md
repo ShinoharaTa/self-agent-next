@@ -264,6 +264,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 - **塞がっている** = その基盤・account のどれかの窓が `status='rejected'` かつ `resets_at` が在り、今 < `resets_at`。`blockedUntil` はその中の最も遅い時刻。その間、その基盤の queued は始めない。別の基盤へ付け替えない
 - **`error(kind=quota)` の解ける時刻**: (1) Event の `resetsAt`（そのターンの rejected の値）→ (2) 無ければ、台帳の同じ基盤・account の rejected の行のうち、10 分以内に見た物の最も遅い `resets_at` → (3) それも無いとき、`caps.quotaResetTime` が true の基盤（Claude）は **failed**（知らない形を枠待ちに入れない。#483 の決定「時刻が取れないときは自動にしない」）、false の基盤（M5）は既定の待ち 30 分（arch §2.3。M1 では偽の基盤のテストだけ）
 - **自動**にする条件: 今 − 10 分 ≤ 解ける時刻 ≤ 今 + 24 時間、かつ `attempt < 3`。合えば `retryDueAt = max(解ける時刻 + 60 秒, 今 + 5 分)` で quota_wait。鳴らさない・notices も作らない。合わなければ failed（`error_kind='quota'`）で、あなたの番に出る
+- 24 時間の判定に使う時刻は `max(解ける時刻, その基盤・account の blockedUntil)`（別の窓が先まで rejected なら、近い窓が解けても進めないので failed）
 - 放つのは **古い順に 1 件**（`created_at`）。前のやり直しのターンが **終わってから 10 分** は次を放たない。放つのは quota/retry のタイマーで、ターンを作るのは core（`TurnControl.retry`）。同じ会話を resume し、決まった文（「利用枠が解けました。止まった所から続けてください」）を origin=retry で送る（同じ発言の送り直しはしない）
 - 取り消し: ［やり直さない］・待ちの間のオーナーの発言・［止める］。予約は台帳（`turns.retry_due_at`）に在り、再起動をまたぐ（起動時に quota/retry が読み直す）。全体を止める設定は足さない
 

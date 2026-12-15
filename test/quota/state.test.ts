@@ -126,3 +126,32 @@ test("onQuotaError: 時刻を出さない基盤（caps.quotaResetTime=false）�
   const { q } = setup({ codex: { account: "main", quotaResetTime: false } });
   assert.deepEqual(q.onQuotaError({ id: "t1", attempt: 0 }, "codex", null), { retryDueAt: NOW + 31 * MIN });
 });
+
+test("onQuotaError: 24 時間の判定は max(解ける時刻, blockedUntil)。別の窓が 24 時間より先まで rejected なら fail", () => {
+  const { q } = setup();
+  q.seen("claude", ev("rejected", "five_hour", NOW + 2 * H));
+  q.seen("claude", ev("rejected", "seven_day", NOW + 10 * H));
+  assert.deepEqual(q.onQuotaError({ id: "t1", attempt: 0 }, "claude", NOW + 2 * H), { retryDueAt: NOW + 2 * H + MIN });
+  q.seen("claude", ev("rejected", "seven_day", NOW + 100 * H));
+  assert.equal(q.onQuotaError({ id: "t1", attempt: 0 }, "claude", NOW + 2 * H), "fail");
+});
+
+test("seen: 同じ window で rejected が続き時刻が無ければ前の時刻を残す。allowed が来たら消える", () => {
+  const { ctx, clock, q } = setup();
+  q.seen("claude", ev("rejected", "five_hour", NOW + H));
+  clock.advance(MIN);
+  q.seen("claude", ev("rejected", "five_hour", null));
+  assert.equal(rows(ctx)[0]!.resets_at, NOW + H);
+  assert.equal(q.blockedUntil("claude"), NOW + H);
+  q.seen("claude", ev("allowed", "five_hour", null));
+  assert.equal(rows(ctx)[0]!.resets_at, null);
+  assert.equal(q.blockedUntil("claude"), null);
+});
+
+test("時刻（ms）の小数は丸めて台帳に書き、やり直しの時刻も整数で返す", () => {
+  const { ctx, q } = setup();
+  q.seen("claude", ev("rejected", "five_hour", NOW + H + 0.6));
+  assert.equal(rows(ctx)[0]!.resets_at, NOW + H + 1);
+  const r = q.onQuotaError({ id: "t1", attempt: 0 }, "claude", NOW + H + 0.4);
+  assert.deepEqual(r, { retryDueAt: NOW + H + MIN });
+});
