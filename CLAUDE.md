@@ -22,6 +22,7 @@ npm run check           # 型検査（tsc --noEmit。出力はしない）
 npm test                # test/**/*.test.ts を node:test で全件
 npm run check:secrets   # git 管理下のファイルからトークン・ID・個人情報らしい物を探す
 node --test test/check-secrets.test.ts   # 1 ファイルだけ回す
+node src/cli/san.ts status   # CLI（動いている Server にソケットで繋ぐ）。テストは test/cli/ が一時の Server を起こす
 ```
 
 秘密の検査は git の管理下のファイルだけを見るので、`git add` の後に流す。
