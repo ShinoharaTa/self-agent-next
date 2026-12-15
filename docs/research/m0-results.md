@@ -76,3 +76,86 @@
 - 項目 2 で止めた後のセッション（s2）を `resume` で続けられるか（利用枠を抑えるため試していない）
 - `canUseTool` の待ちの上限そのもの（20 分の 1 回だけ。それより長い待ちは試していない）
 - 項目 3 で、待ちの後に Write（cwd の中の編集）を許可して書けるか（cwd を `~/.claude/jobs/` の下に置いたため Write は `canUseTool` の前に断られ、許可したのは Bash だった）
+
+---
+
+# #12: コネクタの届き方と、枠の知らせの形（issue #12）
+
+- 測った日: 2026-12-14。版・認証・環境変数の落とし方・一時 unit の作法は #11 と同じ（SDK 0.3.346 / `claude` 2.1.346、`/login` のまま、`apiKeySource=none`）
+- 試しのスクリプト: `scripts/probe/connectors-ratelimit.ts`（捨て。`maxTurns: 1`、道具は呼ばない）
+- 作業フォルダ: `mktemp -d` で `/tmp` の下に作った空のフォルダ（`~/.claude` の下には置かない。終わった後に消した）
+- 一時 unit: `san-probe-conn1`〜`conn3`（`systemd-run --user --wait --pipe --collect -p RuntimeMaxSec=240`）。発言はどれも「1 行で返事して: こんにちは」
+
+## 使ったターン
+
+| 試し | 中身 | `num_turns` |
+|---|---|---|
+| c1 | settingSources 省略。文字列の prompt（init はすぐ来る） | 1 |
+| c2 | settingSources 省略。streaming input で、発言を送る前に 30 秒 `mcpServerStatus()` を見る | 1 |
+| c3 | `settingSources: []`。発言の前に 10 秒待つ | 1 |
+| 計 | | **3**（上限 4） |
+
+`mcpServerStatus()`・`usage_EXPERIMENTAL_…()` は制御の要求で、モデルのターンは使わない。
+
+## 1. `system/init` に claude.ai のコネクタが出るか — **出る。ただし起動の直後の init には間に合わない事がある**
+
+- 手順: c1・c2・c3。init の `tools`（`mcp__` で始まる物をサーバーごとに束ねる）と `mcp_servers`（name・status・source）、`mcpServerStatus()`（name・status・scope）を出す
+- 出力の要点:
+  - c1（文字列の prompt）: init は起動から 0.3 秒。`mcp_servers` は user スコープの 3 つだけ（2 つは `pending`）で、**claude.ai のコネクタは 1 つも無い**。道具 111 個、コネクタの道具 0
+  - c2（発言を 32 秒遅らせた）: 2 秒目の `mcpServerStatus()` に既にコネクタが在り、init にも載った。道具 144 個
+    - `mcp_servers`: `claude.ai Claude Docs`=`connected`、`claude.ai Google Drive`・`claude.ai Gmail`・`claude.ai Google Calendar`=`needs-auth`。どれも `source=claudeai`（`mcpServerStatus()` では `scope=claudeai`）
+    - サーバー名は `claude.ai <コネクタ名>`（空白入り）。道具の名前は `mcp__claude_ai_<空白を _ にした名前>__<道具>`（例: `mcp__claude_ai_Claude_Docs__read`）
+    - `needs-auth` のコネクタは init の `tools` に 1 つも道具を出さない（`authenticate` などの道具も init には無い）。道具が載るのは `connected` の物だけ
+  - c3（`settingSources: []`）: user スコープの MCP は消えたが、**claude.ai のコネクタ 4 つは同じ状態で残った**。道具 33 個（うちコネクタ 8）。hooks も走らなかった（流れたのは `system/init`・`assistant`・`rate_limit_event`・`result` だけ）
+  - c1 との差: 文字列の prompt では、init がコネクタの取得（2 秒以内）より先に出る。c1 では、ターンの途中で届いたかは分からない（`maxTurns: 1` で道具を呼ばせていないため）
+- 設計への意味: §4.1 の前提「`/login` の Claude のセッションにだけ届く」は【確】で、`settingSources` では止まらない（止めるなら `disableClaudeAiConnectors` か `ENABLE_CLAUDEAI_MCP_SERVERS=false`）。init だけでコネクタの有無・認証切れ（`needs-auth`）を判定すると取りこぼすので、要るときは `mcpServerStatus()` を後から引く。この機械では Google 系 3 つが `needs-auth` で、§4.3 の「カレンダーはコネクタで訊く」は claude.ai の側での再認証が前提になる
+
+## 2. 通常のターンで `rate_limit_event` が流れるか — **流れる（毎ターン 1 回、`allowed` でも）。`resetsAt` は秒【確】**
+
+- 手順: c1〜c3 の各ターン。`rate_limit_info` の項目を名前と形（数は桁）で出す。`resetsAt` を、同じセッションの `usage_EXPERIMENTAL_…()` の `rate_limits.<窓>.resets_at`（ISO 8601）と突き合わせた。`claude auth status --json` には枠の項目が無い（`loggedIn`・`authMethod`・`subscriptionType`・`loginExpiresAt` など）ので突き合わせに使えない
+- 出力の要点（3 回とも同じ形。assistant の後・result の前に 1 回）:
+  - `status="allowed"`・`resetsAt`=数（10 桁）・`rateLimitType="seven_day"`・`overageStatus="rejected"`・`overageDisabledReason="org_level_disabled"`・`isUsingOverage=false`・`unifiedWindows`=object
+  - `unifiedWindows`（**型定義に無い項目**）: `{seven_day: {utilization: 数(1 桁), resetsAt: 数(10 桁), status: "allowed"}}`。c3 では `seven_day_overage_included` の窓も同じ形で加わった
+  - 上の段の `utilization` は無い（`unifiedWindows` の中にだけ在る）
+  - `resetsAt=1797508800` → 秒として 2026-12-17T12:00:00Z。`usage` の `seven_day.resets_at` は `2026-12-17T12:00:00.69…+00:00`。**秒の値と小数点以下まで一致**（ms なら 1970 年 1 月になる）
+  - `usage` の他の窓（`five_hour` など）は `null`。`rate_limits_available=true`
+- 設計への意味: §2.3 の「状態・種類・解ける時刻・最後に見た時刻」は、毎ターンの `rate_limit_event` だけで埋まる（上限の時を待たずに「最後に見た時刻」を更新できる）。`resetsAt` は秒として読む（今の self-agent の「両方を受ける」は要らない）。窓が複数在る時は `unifiedWindows` に並ぶが、型に無いので頼るなら版を固定する
+
+## 3. 型定義の書き写し（`sdk.d.ts` 0.3.346。実行していない）
+
+枠・上限に関わる物:
+
+| 型・項目 | 意味（1 行） |
+|---|---|
+| `SDKRateLimitEvent`（`type: 'rate_limit_event'`） | 枠の情報が変わった時に流れる（実測では毎ターン）。`rate_limit_info` を持つ |
+| `SDKRateLimitInfo.status` | `'allowed' \| 'allowed_warning' \| 'rejected'` |
+| `SDKRateLimitInfo.resetsAt?` | 窓が解ける時刻（number。実測で秒） |
+| `SDKRateLimitInfo.rateLimitType?` | `'five_hour' \| 'seven_day' \| 'seven_day_opus' \| 'seven_day_sonnet' \| 'seven_day_overage_included' \| 'overage'` |
+| `SDKRateLimitInfo.utilization?` | 使った割合（実測では上の段に無く、型に無い `unifiedWindows` の中に在った） |
+| `SDKRateLimitInfo.overageStatus?`・`overageResetsAt?`・`overageDisabledReason?`・`isUsingOverage?`・`overageInUse?`・`overageEnabled?` | 追加の利用（overage）の状態と、使えない理由 |
+| `SDKRateLimitInfo.surpassedThreshold?` | 越えた閾値 |
+| `SDKRateLimitInfo.limitScope?`（`'service' \| 'channel' \| 'group_pool'`）・`errorCode?`（`'credits_required'`）・`canUserPurchaseCredits?`・`hasChargeableSavedPaymentMethod?` | 支払い枠で止められた時の詳しさ |
+| `SDKAPIRetryMessage`（`system/api_retry`） | API の再試行。`attempt`・`max_retries`・`retry_delay_ms`・`error_status`・`error` |
+| `SDKAssistantMessageError` | assistant / api_retry の `error`。`'rate_limit'`・`'billing_error'`・`'overloaded'`・`'authentication_failed'`・`'oauth_org_not_allowed'`・`'account_on_hold'`・`'verification_required'`・`'invalid_request'`・`'model_not_found'`・`'server_error'`・`'max_output_tokens'`・`'cloud_credential_error'`・`'unknown'` |
+| `SDKResultSuccess.api_error_status?` | API のエラーでターンが終わった時の HTTP の状態 |
+| `TerminalReason`（result の `terminal_reason?`） | ターンの終わり方。枠に関わるのは `'blocking_limit'`・`'rapid_refill_breaker'`・`'five_hour_line_reached'`・`'budget_exhausted'`。他に `'completed'`・`'max_turns'`・`'api_error'`・`'model_error'`・`'prompt_too_long'`・`'aborted_streaming'`・`'aborted_tools'` など |
+| `Query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET()` | `/usage` の中身。`rate_limits_available`・`rate_limits.<窓>.{utilization, resets_at(ISO)}`。型のコメントで「頼るな」 |
+
+エラーで終わる時の `result`:
+
+| subtype | 意味（1 行） |
+|---|---|
+| `success`（`is_error: true`） | **API のエラーで終わったターン**はこちら。`result` にエラーの文、`api_error_status`・`terminal_reason` が付く（型のコメント: "with is_error true, the error text when the turn ended on an API error"）。枠で断られた時もここに来ると読める【推】 |
+| `error_during_execution` | 実行中の失敗。起動の失敗では `startup_failure_reason`（`'org_signin_ended'`・`'consumer_terms_accept_on_web'`・`'cwd_unavailable'` など 29 種）と `errors` が付く |
+| `error_max_turns` | `maxTurns` に当たった |
+| `error_max_budget_usd` | `maxBudgetUsd` を越えた |
+| `error_max_structured_output_retries` | 構造化出力の再試行の上限 |
+
+- 設計への意味: 「利用枠待ち」の判定は、`rate_limit_event` の `status='rejected'`・assistant の `error='rate_limit'`・result の `is_error` と `terminal_reason` の 3 つで取れる【推: 上限は当てていない】。result の subtype だけでは枠の上限を見分けられない
+
+## 未確認（#12）
+
+- 上限に当たった時（`rejected`・`allowed_warning`）の実際の形。当てに行っていない
+- c1 のような早い init のセッションで、ターンの途中からコネクタの道具が使えるようになるか（道具を呼ばせていない）
+- `needs-auth` のコネクタの道具が、認証の後にどう見えるか（この機械では Google 系 3 つが認証切れ）
+- `five_hour` の窓が出る時の形（今回は `seven_day` だけ）
