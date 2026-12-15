@@ -1,5 +1,6 @@
 // サインインの見張り（Runtime.probe。docs/design/architecture.md §2・R3）。モデルを呼ばない。
-// `claude auth status --text` の `Sign-in ends: between A and B (…)` を読み、早い方（A）を期限にする。
+// サインイン済みかは `claude auth status --json` の `loggedIn` で決める（無い・読めなければ未サインイン）。
+// 期限は `claude auth status --text` の `Sign-in ends: between A and B (…)` を読み、早い方（A）にする。
 import { execFile } from "node:child_process";
 import type { Probe } from "../types.ts";
 
@@ -27,12 +28,17 @@ export function parseSignInEnds(text: string): number | null {
 }
 
 export async function probeClaude(exec: ProbeExec, claudePath: string, env: Record<string, string>): Promise<Probe> {
-  let r: { code: number; stdout: string };
+  const OUT = { signedIn: false, expiresAt: null };
+  let loggedIn: unknown;
   try {
-    r = await exec(claudePath, ["auth", "status", "--text"], env);
+    loggedIn = (JSON.parse((await exec(claudePath, ["auth", "status", "--json"], env)).stdout) as { loggedIn?: unknown }).loggedIn;
   } catch {
-    return { signedIn: false, expiresAt: null };
+    return OUT;
   }
-  if (r.code !== 0) return { signedIn: false, expiresAt: null };
-  return { signedIn: true, expiresAt: parseSignInEnds(r.stdout) };
+  if (loggedIn !== true) return OUT;
+  try {
+    return { signedIn: true, expiresAt: parseSignInEnds((await exec(claudePath, ["auth", "status", "--text"], env)).stdout) };
+  } catch {
+    return { signedIn: true, expiresAt: null };
+  }
 }

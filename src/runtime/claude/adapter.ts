@@ -36,6 +36,7 @@ export type ClaudeRuntimeOptions = {
   query?: QueryFn;
   spawn?: SpawnFn;
   probeExec?: ProbeExec;
+  log?: (line: string) => void;                     // 未知の形の記録。既定は console.warn
 };
 
 const defaultSpawn: SpawnFn = (command, args, o) =>
@@ -147,6 +148,7 @@ export class ClaudeRuntime implements Runtime {
   readonly #query: QueryFn;
   readonly #spawn: SpawnFn;
   readonly #probeExec: ProbeExec;
+  readonly #log: (line: string) => void;
   readonly #turns = new Map<string, Turn>();
 
   constructor(o: ClaudeRuntimeOptions) {
@@ -158,6 +160,7 @@ export class ClaudeRuntime implements Runtime {
     this.#query = o.query ?? sdkQuery;
     this.#spawn = o.spawn ?? defaultSpawn;
     this.#probeExec = o.probeExec ?? execProbe;
+    this.#log = o.log ?? ((line) => console.warn(line));
   }
 
   probe(): Promise<Probe> {
@@ -187,10 +190,10 @@ export class ClaudeRuntime implements Runtime {
   async cancel(turnId: string): Promise<void> {
     const t = this.#turns.get(turnId);
     if (!t) return;
-    t.cancelled = true;
+    t.cancelled = true;   // これより後に子を起こさない（spawnClaudeCodeProcess が断る）
     this.#denyAll(t, "ターンが止められた");
-    await t.stopScope();
     t.abort.abort();
+    await t.stopScope();
     if (t.started) await t.finished;
   }
 
@@ -266,6 +269,8 @@ export class ClaudeRuntime implements Runtime {
       canUseTool,
       abortController: t.abort,
       spawnClaudeCodeProcess: (o) => {
+        // cancel の後に起こすと、止めた後に scope が出来て残る。起こさずに投げる（stopped になる）
+        if (t.cancelled) throw new Error("ターンが止められたので子を起こさない");
         const c = scopeCommand(spec.unit, this.#limits, o.command, o.args);
         return this.#spawn(c.command, c.args, { ...(o.cwd ? { cwd: o.cwd } : {}), env: scrubKeys(o.env), signal: o.signal });
       },
@@ -281,6 +286,7 @@ export class ClaudeRuntime implements Runtime {
     let conversationId = spec.conversationId ?? "";
     let usage: Usage | null = null;
     try {
+      if (t.cancelled) throw new Error("ターンが止められた");   // 読み始める前に cancel された
       for await (const m of this.#query({ prompt: spec.prompt, options: this.#options(spec, t, chan) })) {
         if (m.type === "system" && m.subtype === "init") {
           conversationId = m.session_id;
@@ -300,6 +306,10 @@ export class ClaudeRuntime implements Runtime {
           }
         } else if (m.type === "rate_limit_event") {
           const i = m.rate_limit_info;
+          if (!Object.hasOwn(QUOTA_STATUS, i.status)) {   // 未知の形は Event にせず記録に回す
+            this.#log(`claude: 知らない rate_limit_event の status: ${JSON.stringify(String(i.status)).slice(0, 60)}`);
+            continue;
+          }
           const resetsAt = typeof i.resetsAt === "number" ? i.resetsAt * 1000 : null;   // 秒 → ms【確: m0 #12】
           if (i.status === "rejected") facts.rejectedResetsAt = resetsAt;
           chan.push({ type: "quota", status: QUOTA_STATUS[i.status], window: i.rateLimitType ?? "", resetsAt, raw: i });
@@ -313,12 +323,15 @@ export class ClaudeRuntime implements Runtime {
     } catch (e) {
       facts.thrown = e;
     }
-    facts.cancelled = t.cancelled;
-    this.#denyAll(t, "ターンが終わった");
-    const out = classify(facts);
-    if (out.kind === "ok") chan.push({ type: "result", conversationId, usage: usage! });
-    else chan.push({ type: "error", kind: out.kind, message: out.message, ...(out.kind === "quota" ? { resetsAt: out.resetsAt ?? null } : {}), raw: out.raw });
-    await t.stopScope();
-    chan.close();
+    try {
+      facts.cancelled = t.cancelled;
+      this.#denyAll(t, "ターンが終わった");
+      const out = classify(facts);
+      if (out.kind === "ok") chan.push({ type: "result", conversationId, usage: usage! });
+      else chan.push({ type: "error", kind: out.kind, message: out.message, ...(out.kind === "quota" ? { resetsAt: out.resetsAt ?? null } : {}), raw: out.raw });
+      await t.stopScope();
+    } finally {
+      chan.close();
+    }
   }
 }

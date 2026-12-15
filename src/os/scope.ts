@@ -16,8 +16,16 @@ export const execCommand: Exec = (command, args) =>
     });
   });
 
+// 名前の形。systemctl は glob を受けるので、`*` や空で他の unit を止め得ないよう、形の外は投げる。
+const UNIT = /^san-[a-z0-9-]+\.scope$/;
+const PREFIX = /^san-[a-z0-9-]+-$/;
+function checkUnit(unit: string): void {
+  if (!UNIT.test(unit)) throw new Error(`scope の名前が san-….scope の形でない: ${JSON.stringify(unit)}`);
+}
+
 // 命令を scope の中で起こす argv。systemd-run は scope を作って自分をそこへ移し、命令を exec する（stdin / stdout はそのまま繋がる）。
 export function scopeCommand(unit: string, limits: ScopeLimits, command: string, args: readonly string[]): { command: string; args: string[] } {
+  checkUnit(unit);
   return {
     command: "systemd-run",
     args: [
@@ -29,7 +37,6 @@ export function scopeCommand(unit: string, limits: ScopeLimits, command: string,
 }
 
 const LIVE = new Set(["active", "activating", "deactivating", "reloading"]);
-const withSuffix = (unit: string) => (unit.endsWith(".scope") ? unit : `${unit}.scope`);
 
 export class SystemdScopes implements Scopes {
   readonly #exec: Exec;
@@ -39,6 +46,7 @@ export class SystemdScopes implements Scopes {
   }
 
   async list(prefix: string): Promise<string[]> {
+    if (!PREFIX.test(prefix)) throw new Error(`接頭辞が san-…- の形でない: ${JSON.stringify(prefix)}`);
     const r = await this.#exec("systemctl", ["--user", "list-units", "--type=scope", "--plain", "--no-legend", "--no-pager", "--", `${prefix}*`]);
     if (r.code !== 0) throw new Error(`systemctl list-units が終了コード ${r.code} で終わった: ${r.stderr.trim().split("\n")[0] ?? ""}`);
     const out: string[] = [];
@@ -50,7 +58,8 @@ export class SystemdScopes implements Scopes {
   }
 
   async stop(unit: string): Promise<void> {
-    const r = await this.#exec("systemctl", ["--user", "stop", "--", withSuffix(unit)]);
+    checkUnit(unit);
+    const r = await this.#exec("systemctl", ["--user", "stop", "--", unit]);
     if (r.code === 0 || r.code === 5) return;   // 5 = 読み込まれていない（無い）。無ければ何もしない
     throw new Error(`systemctl stop が終了コード ${r.code} で終わった: ${r.stderr.trim().split("\n")[0] ?? ""}`);
   }

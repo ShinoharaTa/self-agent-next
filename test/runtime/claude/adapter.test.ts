@@ -16,18 +16,20 @@ type Ctx = {
 };
 type Script = (ctx: Ctx) => AsyncGenerator<unknown>;
 
-function harness(script: Script, o: { forceAsk?: TurnSpec["forceAsk"]; parentEnv?: Record<string, string> } = {}) {
+function harness(script: Script, o: { forceAsk?: TurnSpec["forceAsk"]; parentEnv?: Record<string, string>; lateSpawn?: boolean } = {}) {
   const stops: string[] = [];
+  const logs: string[] = [];
+  const abortedAtStop: boolean[] = [];   // scope を止めた時に、abort が先に済んでいたか
   const spawns: { command: string; args: string[]; env: Record<string, string> }[] = [];
   let kill: () => void = () => {};
   const killed = new Promise<void>((r) => (kill = r));
-  const scopes: Scopes = { list: async () => [], stop: async (u) => { stops.push(u); kill(); } };
+  const scopes: Scopes = { list: async () => [], stop: async (u) => { stops.push(u); abortedAtStop.push(seen.at(-1)?.abortController?.signal.aborted ?? false); kill(); } };
   const spawn: SpawnFn = (command, args, so) => (spawns.push({ command, args, env: so.env }), {} as SpawnedProcess);
   const seen: Options[] = [];
   const query: QueryFn = ({ options }) => {
     seen.push(options);
-    // SDK は子を起こす時に options.env に自分の印を足して spawn に渡す
-    options.spawnClaudeCodeProcess!({ command: "/x/claude", args: ["--output-format", "stream-json"], cwd: options.cwd, env: { ...options.env, CLAUDE_CODE_ENTRYPOINT: "sdk-ts" }, signal: new AbortController().signal });
+    // SDK は子を起こす時に options.env に自分の印を足して spawn に渡す（lateSpawn なら台本が自分で起こす）
+    if (!o.lateSpawn) options.spawnClaudeCodeProcess!({ command: "/x/claude", args: ["--output-format", "stream-json"], cwd: options.cwd, env: { ...options.env, CLAUDE_CODE_ENTRYPOINT: "sdk-ts" }, signal: new AbortController().signal });
     const ctx: Ctx = {
       options,
       killed,
@@ -44,13 +46,13 @@ function harness(script: Script, o: { forceAsk?: TurnSpec["forceAsk"]; parentEnv
   };
   const rt = new ClaudeRuntime({
     scopes, limits: { memoryMax: "2G", tasksMax: 256 }, query, spawn,
-    parentEnv: o.parentEnv ?? { PATH: "/usr/bin" },
+    parentEnv: o.parentEnv ?? { PATH: "/usr/bin" }, log: (l) => logs.push(l),
   });
   const spec: TurnSpec = {
     turnId: "t1", sessionId: "s1", cwd: "/w", model: null, effort: null, conversationId: null,
     prompt: "やって", env: { SAN_TURN: "t1" }, unit: "san-sv1-t1.scope", forceAsk: o.forceAsk ?? (() => false),
   };
-  return { rt, spec, stops, spawns, seen };
+  return { rt, spec, stops, spawns, seen, logs, abortedAtStop };
 }
 
 // SDK の生の形
@@ -232,6 +234,44 @@ test("取り消し: 許可待ちの途中で cancel すると、待ちは deny �
   assert.deepEqual(events.map((e) => e.type), ["started", "permission_request", "error"]);
   assert.equal(events.at(-1)!.type === "error" && (events.at(-1) as { kind: string }).kind, "stopped");
   assert.deepEqual(h.stops, ["san-sv1-t1.scope"]);
+  assert.deepEqual(h.abortedAtStop, [true]);   // abort が scope の停止より先
+});
+
+test("取り消し: 読み始める前に cancel すると、子を起こさず（scope が後から出来ない）stopped で終わる", async () => {
+  const h = harness(async function* () { yield init; yield success; });
+  const events = h.rt.run(h.spec);
+  await h.rt.cancel("t1");
+  const out = await collect(events);
+  assert.equal(h.spawns.length, 0);
+  assert.equal(h.seen.length, 0);
+  assert.deepEqual(out.map((e) => e.type === "error" && e.kind), ["stopped"]);
+});
+
+test("取り消し: query が子を起こそうとした時に既に cancel 済みなら、spawn を呼ばない", async () => {
+  let threw = "";
+  const { promise: gate, resolve: open } = Promise.withResolvers<void>();
+  const h = harness(async function* (ctx) {
+    await gate;   // この間に cancel が来る
+    try {
+      ctx.options.spawnClaudeCodeProcess!({ command: "/x/claude", args: [], env: {}, signal: new AbortController().signal });
+    } catch (e) {
+      threw = (e as Error).message;
+      throw e;
+    }
+    yield init;
+  }, { lateSpawn: true });
+  const iter = h.rt.run(h.spec)[Symbol.asyncIterator]();
+  const first = iter.next();   // 読み始める（query が呼ばれる）
+  await new Promise((r) => setImmediate(r));
+  const cancelled = h.rt.cancel("t1");
+  open();
+  const rest: Event[] = [];
+  for (let r = await first; !r.done; r = await iter.next()) rest.push(r.value);
+  await cancelled;
+  assert.equal(h.seen.length, 1);
+  assert.equal(h.spawns.length, 0);
+  assert.match(threw, /起こさない/);
+  assert.equal(rest.at(-1)!.type === "error" && (rest.at(-1) as { kind: string }).kind, "stopped");
 });
 
 test("終了コード 143 で投げたら（cancel していなくても）stopped", async () => {
@@ -259,4 +299,12 @@ test("fingerprint: 同じ入力で同じ値。モデル・effort・追記の文�
   assert.notEqual(a.fingerprint({ model: "m1", effort: "low" }), base);
   assert.notEqual(a.fingerprint({ model: null, effort: "high" }), base);
   assert.notEqual(b.fingerprint({ model: "m1", effort: "high" }), base);
+});
+
+test("未知の rate limit の status は Event にせず、記録に回す", async () => {
+  const h = harness(async function* () { yield init; yield rateLimit("something_new", 1); yield success; });
+  const events = await collect(h.rt.run(h.spec));
+  assert.deepEqual(events.map((e) => e.type), ["started", "result"]);
+  assert.equal(h.logs.length, 1);
+  assert.match(h.logs[0]!, /something_new/);
 });
