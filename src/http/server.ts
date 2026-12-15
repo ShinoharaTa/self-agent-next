@@ -1,0 +1,244 @@
+// 待ち受け（docs/design/m1-core.md §4.1・§7）。TCP は 127.0.0.1 だけ、もう 1 本は Unix ソケット（0600）。
+// TCP: Host の検査 → 段（Tailscale のヘッダ・端末の Cookie）→ 書き込みは Origin と Content-Type。ソケット: 繋げた時点で段 2・via='cli'。
+// どちらも印のヘッダ（X-San-Turn）が在れば、承認系・設定系を断る（§5.5 の 5）。全応答に X-Server-Now。
+// 誤りの本文は {error:{code,message}} で、内部のパス・スタックは出さない（stderr にだけ残す）。
+import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { connect, type AddressInfo } from "node:net";
+import { dirname } from "node:path";
+import { CoreError } from "../core/store.ts";
+import { allowedOrigins, COOKIE, Devices, hostOk, originOk, ownerOk, OWNER_HEADER, Pairing, parseCookies, TURN_HEADER, type Device } from "./auth.ts";
+import { buildRoutes, hubViews, type AppDeps, type Level, type Reply, type Route } from "./routes.ts";
+import { EventHub } from "./sse.ts";
+
+export const HOST = "127.0.0.1";
+export const BODY_MAX = 1024 * 1024;   // 本文の上限（設計に無いので 1MB）
+
+export type HttpOptions = {
+  port: number;                // 0 なら空きを OS に任せる（テスト）
+  socketPath: string;
+  pingMs?: number;             // SSE の ping（既定 25 秒）
+};
+
+export type Http = {
+  port: number;                // 実際に待ち受けたポート
+  address: string;             // 実際に待ち受けた TCP のアドレス（127.0.0.1）
+  socketPath: string;
+  hub: EventHub;
+  close(): Promise<void>;      // 待ち受けを閉じ、SSE と繋がりを切り、ソケットのファイルを消す
+};
+
+type Kind = "tcp" | "socket";
+
+function send(res: ServerResponse, headers: Record<string, string>, reply: Exclude<Reply, null>): void {
+  if (res.headersSent) return;
+  const h: Record<string, string> = { ...headers, "X-Content-Type-Options": "nosniff", ...(reply.headers ?? {}) };
+  if (reply.raw) {
+    res.writeHead(reply.status, { ...h, "Content-Type": reply.raw.type, "Content-Length": String(reply.raw.data.length) });
+    res.end(reply.raw.data);
+  } else if (reply.body === undefined) {
+    res.writeHead(reply.status, { "Cache-Control": "no-store", ...h });
+    res.end();
+  } else {
+    const data = Buffer.from(JSON.stringify(reply.body));
+    res.writeHead(reply.status, { "Cache-Control": "no-store", ...h, "Content-Type": "application/json; charset=utf-8", "Content-Length": String(data.length) });
+    res.end(data);
+  }
+}
+
+function fail(status: number, code: string, message: string): Exclude<Reply, null> {
+  return { status, body: { error: { code, message } } };
+}
+
+// 本文を読む（上限つき）。空なら {}。JSON でなければ 400、オブジェクトでなければ 422。
+async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    for await (const chunk of req) {
+      size += (chunk as Buffer).length;
+      if (size > BODY_MAX) throw new CoreError(413, "too_large", `本文は ${BODY_MAX} バイトまで`);
+      chunks.push(chunk as Buffer);
+    }
+  } catch (e) {
+    if (e instanceof CoreError) throw e;
+    // 本文の途中で相手が切った。答えは届かないが、500 にして stderr に残す物ではない
+    throw new CoreError(400, "body_aborted", "本文が途中で切れた");
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  if (text.trim() === "") return {};
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    throw new CoreError(400, "invalid_json", "本文が JSON でない");
+  }
+  if (typeof v !== "object" || v === null || Array.isArray(v)) throw new CoreError(422, "invalid_body", "本文は JSON のオブジェクト");
+  return v as Record<string, unknown>;
+}
+
+function isJson(ct: string | undefined): boolean {
+  return typeof ct === "string" && ct.split(";")[0]!.trim().toLowerCase() === "application/json";
+}
+
+// ソケットのファイルが在れば、生きた相手が居るか確かめる。居れば投げる。繋いで ECONNREFUSED のときだけ（前の残り）消す。
+// ソケットでないファイルは消さずに投げる。
+export async function clearStaleSocket(path: string): Promise<void> {
+  let st;
+  try {
+    st = lstatSync(path);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw e;
+  }
+  if (!st.isSocket()) throw new Error("ソケットの場所にソケットでないファイルが在る");
+  const code = await new Promise<string>((resolve) => {
+    const s = connect(path);
+    s.once("connect", () => { s.destroy(); resolve("connected"); });
+    s.once("error", (e: NodeJS.ErrnoException) => resolve(e.code ?? "error"));
+  });
+  if (code === "connected") throw new Error("ソケットに別の Server が居る");
+  if (code !== "ECONNREFUSED") throw new Error(`ソケットを確かめられない（${code}）`);
+  unlinkSync(path);
+}
+
+function listen(server: Server, arg: { port: number; host: string } | { path: string }): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onError = (e: Error) => reject(e);
+    server.once("error", onError);
+    server.listen(arg, () => {
+      server.off("error", onError);
+      resolve();
+    });
+  });
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve) => {
+    if (!server.listening) return resolve();
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
+}
+
+export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
+  const { ctx } = deps;
+  const devices = new Devices(ctx);
+  const pairing = new Pairing(ctx.clock);
+  const hub = new EventHub({ ctx, bus: deps.bus, bootId: deps.bootId, views: hubViews(ctx, deps.core), ...(o.pingMs ? { pingMs: o.pingMs } : {}) });
+  let port = o.port;
+  const routes = buildRoutes({ ...deps, devices, pairing, hub, port: () => port });
+  let origins = allowedOrigins(deps.config.public_origin, port);
+
+  async function handle(kind: Kind, req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const headers = { "X-Server-Now": String(ctx.clock.now()) };
+    // 本文を読み切らずに答えた時（413・本文を読む前に断った時）は、送り終えたら繋がりを閉じる
+    const finish = (reply: Exclude<Reply, null>): void => {
+      if (!req.complete && !res.headersSent) res.setHeader("Connection", "close");
+      send(res, headers, reply);
+    };
+    try {
+      const reply = await dispatch(kind, req, res, headers);
+      if (reply) finish(reply);
+    } catch (e) {
+      if (e instanceof CoreError) {
+        finish(fail(e.status, e.code, e.message));
+      } else {
+        console.error(`http: ${req.method} の処理で失敗した: ${e instanceof Error ? e.message : String(e)}`);
+        finish(fail(500, "internal", "内部の誤り"));
+      }
+      if (!res.writableEnded) res.end();
+    }
+  }
+
+  async function dispatch(kind: Kind, req: IncomingMessage, res: ServerResponse, headers: Record<string, string>): Promise<Reply> {
+    const method = req.method ?? "GET";
+    if (kind === "tcp" && !hostOk(req.headers.host, origins)) return fail(403, "bad_host", "Host が違う");
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://x");
+    } catch {
+      return fail(400, "bad_request", "URL が読めない");
+    }
+    let route: Route | undefined;
+    let params: string[] = [];
+    let pathKnown = false;
+    for (const r of routes) {
+      if (r.only && r.only !== kind) continue;
+      const m = r.path.exec(url.pathname);
+      if (!m) continue;
+      pathKnown = true;
+      if (r.method === method) {
+        route = r;
+        params = m.slice(1);
+        break;
+      }
+    }
+    if (!route) return pathKnown ? fail(405, "method_not_allowed", "メソッドが違う") : fail(404, "not_found", "無い");
+
+    // 段
+    let level: Level = 2;
+    let device: Device | null = null;
+    if (kind === "tcp") {
+      level = 0;
+      if (ownerOk(req.headers[OWNER_HEADER], deps.config.owner_login)) {
+        level = 1;
+        device = devices.authenticate(parseCookies(req.headers.cookie).get(COOKIE));
+        if (device) level = 2;
+      }
+      if (route.level >= 1 && level === 0) return fail(403, "owner_required", "オーナーの要求でない");
+      if (method !== "GET" && method !== "HEAD") {
+        if (!originOk(req.headers.origin, origins)) return fail(403, "bad_origin", "Origin が違う");
+        if (!isJson(req.headers["content-type"])) return fail(415, "unsupported_media_type", "Content-Type は application/json");
+      }
+      if (route.level === 2 && level < 2) return fail(403, "device_required", "組にした端末の Cookie が要る");
+    }
+    // 印（§5.5 の 5）。鍵が在れば空文字でも印あり
+    const turnHeader = req.headers[TURN_HEADER];
+    const turn = turnHeader === undefined ? undefined : Array.isArray(turnHeader) ? turnHeader.join(",") : turnHeader;
+    if (route.marked && turn !== undefined) return fail(403, "marked_origin", "基盤の子（SAN_TURN の在る所）からは使えない");
+
+    const body = method === "POST" || method === "PATCH" || method === "DELETE" ? await readBody(req) : {};
+    return route.handle({ raw: req, res, via: kind === "tcp" ? "web" : "cli", level, device, turn, query: url.searchParams, body, headers }, params);
+  }
+
+  const make = (kind: Kind): Server => createServer({ requestTimeout: 60_000 }, (req, res) => void handle(kind, req, res));
+
+  const tcp = make("tcp");
+  const unix = make("socket");
+  try {
+    await listen(tcp, { port: o.port, host: HOST });
+    port = (tcp.address() as AddressInfo).port;
+    origins = allowedOrigins(deps.config.public_origin, port);
+    mkdirSync(dirname(o.socketPath), { recursive: true, mode: 0o700 });
+    chmodSync(dirname(o.socketPath), 0o700);
+    await clearStaleSocket(o.socketPath);
+    await listen(unix, { path: o.socketPath });
+    chmodSync(o.socketPath, 0o600);
+  } catch (e) {
+    hub.close();
+    await closeServer(tcp);
+    await closeServer(unix);
+    throw e;
+  }
+
+  let closing: Promise<void> | null = null;
+  return {
+    port,
+    address: (tcp.address() as AddressInfo).address,
+    socketPath: o.socketPath,
+    hub,
+    close() {
+      closing ??= (async () => {
+        hub.close();
+        await Promise.all([closeServer(tcp), closeServer(unix)]);
+        try {
+          unlinkSync(o.socketPath);
+        } catch {
+          // 既に無い
+        }
+      })();
+      return closing;
+    },
+  };
+}

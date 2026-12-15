@@ -1,0 +1,493 @@
+// API の一覧（docs/design/m1-core.md §4.2 の A1〜A25）。段・要求・応答は表のとおり。誤りは {error:{code,message}}。
+// 状態を書くのは core（sessions）と approvals。ここは本文の検査と、台帳を応答の形に直すだけ
+// （プロジェクトの名前・許可の組の変更（A8）は core に口が無いので、ここで 1 つのトランザクションで書く）。
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { checkPolicy } from "../approvals/policy.ts";
+import type { ApprovalGate, ApprovalRow } from "../approvals/gate.ts";
+import { getApproval } from "../approvals/gate.ts";
+import type { RuleEnv } from "../approvals/rules.ts";
+import type { Config } from "../config.ts";
+import { audit, type Actor } from "../core/audit.ts";
+import { ackNotice, type NoticeRow } from "../core/notices.ts";
+import { addProject, type Display, type Places, type Sessions } from "../core/sessions.ts";
+import { CoreError, getProject, getSession, lastTurn, type Ctx, type LineRow, type ProjectRow, type TurnRow } from "../core/store.ts";
+import type { SigninStatus } from "../notify/signin.ts";
+import type { Bus, Policy } from "../ports.ts";
+import type { Effort } from "../runtime/types.ts";
+import { deviceCookie, type Device, type Devices, type Pairing } from "./auth.ts";
+import type { EventHub, HubViews } from "./sse.ts";
+import { CSP, readStatic } from "./static.ts";
+
+export type Level = 0 | 1 | 2;
+
+// 要求（server.ts が段・印・本文を読み終えた後の形）。
+export type Req = {
+  raw: IncomingMessage;
+  res: ServerResponse;
+  via: "web" | "cli";
+  level: Level;
+  device: Device | null;
+  turn: string | undefined;    // 印のヘッダ（在れば空文字でも文字列）
+  query: URLSearchParams;
+  body: Record<string, unknown>;
+  headers: Record<string, string>;   // 応答に必ず付ける物（X-Server-Now など）
+};
+
+// null = ハンドラが自分で応答を書いた（SSE）。
+export type Reply = { status: number; body?: unknown; raw?: { data: Buffer; type: string }; headers?: Record<string, string> } | null;
+
+export type Route = {
+  id: string;                       // A1〜A25
+  method: string;
+  path: RegExp;
+  level: Level;
+  only?: "tcp" | "socket";
+  marked?: true;                    // 印の在る要求を断る（承認系・設定系。§5.5 の 5）。A18 は gate が断る
+  handle(req: Req, params: string[]): Reply | Promise<Reply>;
+};
+
+export type AppDeps = {
+  ctx: Ctx;
+  bus: Pick<Bus, "on">;            // core と同じ物（SSE が聞く）
+  core: Sessions;
+  gate: Pick<ApprovalGate, "decide">;
+  config: Config;
+  bootId: string;
+  bootAt: number;
+  version: string;
+  signin: () => SigninStatus[];
+  places: Places;                  // プロジェクトの登録で断る場所
+  ruleEnv: RuleEnv;                // 許可の組の検査
+  webDir: string;
+};
+
+export type RouteDeps = AppDeps & { devices: Devices; pairing: Pairing; hub: EventHub; port: () => number };
+
+const EFFORTS: Effort[] = ["low", "medium", "high", "xhigh", "max"];
+const DISPLAYS: Display[] = ["your_turn", "running", "quota_wait", "failed", "idle", "offline"];
+const WAITING = ["approval", "question", "failed", "interrupted"];
+const LINES_DEFAULT = 100;
+const LINES_MAX = 500;
+const LABEL_MAX = 64;
+const NAME_MAX = 100;        // プロジェクトの名前・セッションの題
+const PATH_MAX = 4096;
+const MODEL_MAX = 100;
+const MESSAGE_MAX = 2000;    // 拒否の理由
+const CODE_MAX = 64;         // 合言葉（本物は 22 字）
+const CONTROL = /[\u0000-\u001f\u007f]/;   // NUL・改行を含む制御文字
+
+// ---- 本文の検査 ----
+
+function bad(message: string): never {
+  throw new CoreError(422, "invalid_body", message);
+}
+
+function keys(body: Record<string, unknown>, known: string[]): void {
+  for (const k of Object.keys(body)) if (!known.includes(k)) bad(`知らない鍵 ${k}`);
+}
+
+function reqStr(body: Record<string, unknown>, key: string): string {
+  const v = body[key];
+  if (typeof v !== "string" || v.trim() === "") bad(`${key} は空でない文字列`);
+  return v;
+}
+
+function optStr(body: Record<string, unknown>, key: string): string | undefined {
+  const v = body[key];
+  if (v === undefined) return undefined;
+  if (typeof v !== "string") bad(`${key} は文字列`);
+  return v;
+}
+
+function optNullStr(body: Record<string, unknown>, key: string): string | null | undefined {
+  const v = body[key];
+  if (v === undefined || v === null) return v;
+  if (typeof v !== "string") bad(`${key} は文字列か null`);
+  return v;
+}
+
+// 1 行の短い文字列（名前・題・ラベル・モデル）。前後の空白を落とし、空・長すぎ・制御文字は 422。
+function line(v: string, key: string, max: number): string {
+  const t = v.trim();
+  if (t === "" || t.length > max) bad(`${key} は 1〜${max} 字`);
+  if (CONTROL.test(t)) bad(`${key} に制御文字を入れられない`);
+  return t;
+}
+
+function intParam(q: URLSearchParams, key: string): number | undefined {
+  const v = q.get(key);
+  if (v === null || v === "") return undefined;
+  if (!/^\d{1,15}$/.test(v)) throw new CoreError(422, "invalid_query", `${key} は 0 以上の整数`);
+  return Number(v);
+}
+
+function json(v: string | null): unknown {
+  if (v === null) return null;
+  try {
+    return JSON.parse(v);
+  } catch {
+    return null;
+  }
+}
+
+function actorOf(req: Req): Actor {
+  return { via: req.via, deviceId: req.device?.id ?? null };
+}
+
+const ok = (body: unknown, status = 200): Reply => ({ status, body });
+const noContent: Reply = { status: 204 };
+
+// ---- 応答の形 ----
+
+export function projectView(p: ProjectRow): { id: string; name: string; path: string; runtime: string; policy: unknown } {
+  return { id: p.id, name: p.name, path: p.path, runtime: p.runtime, policy: json(p.policy) ?? {} };
+}
+
+export function turnView(t: TurnRow): { id: string; status: string; attempt: number; retry_due_at: number | null; error_kind: string | null; usage: unknown } {
+  return { id: t.id, status: t.status, attempt: t.attempt, retry_due_at: t.retry_due_at, error_kind: t.error_kind, usage: json(t.usage) };
+}
+
+export function approvalView(a: ApprovalRow): Record<string, unknown> {
+  const input = (json(a.input) ?? {}) as Record<string, unknown>;
+  return {
+    id: a.id, kind: a.kind, session_id: a.session_id, tool: a.tool, summary: a.summary, input,
+    ...(a.kind === "question" ? { questions: input.questions ?? [] } : {}),
+    rule: a.rule, danger: a.danger === 1, status: a.status, expires_at: a.expires_at, decided_at: a.decided_at, via: a.via,
+  };
+}
+
+function lineView(l: Omit<LineRow, "session_id">): { seq: number; turn_id: string | null; kind: string; body: unknown; created_at: number } {
+  return { seq: l.seq, turn_id: l.turn_id, kind: l.kind, body: json(l.body), created_at: l.created_at };
+}
+
+function noticeView(ctx: Ctx, n: NoticeRow): Record<string, unknown> {
+  let session: Record<string, unknown> | null = null;
+  if (n.session_id) {
+    const s = ctx.db.prepare(
+      `SELECT s.id, s.title, s.runtime, p.id AS project_id, p.name AS project_name, v.id AS server_id, v.name AS server_name
+       FROM sessions s JOIN projects p ON p.id = s.project_id JOIN servers v ON v.id = s.server_id WHERE s.id = ?`,
+    ).get(n.session_id) as { id: string; title: string; runtime: string; project_id: string; project_name: string; server_id: string; server_name: string } | undefined;
+    if (s) session = { id: s.id, title: s.title, project: { id: s.project_id, name: s.project_name }, runtime: s.runtime, server: { id: s.server_id, name: s.server_name } };
+  }
+  const a = n.approval_id ? getApproval(ctx, n.approval_id) : undefined;
+  return { id: n.id, kind: n.kind, session, ...(a ? { approval: approvalView(a) } : {}), body: n.body, due_at: n.due_at, created_at: n.created_at };
+}
+
+// SSE が出来事の id から引く形。
+export function hubViews(ctx: Ctx, core: Sessions): HubViews {
+  return {
+    line(seq) {
+      const l = ctx.db.prepare(
+        "SELECT l.* FROM lines l JOIN sessions s ON s.id = l.session_id WHERE l.seq = ? AND s.server_id = ?",
+      ).get(seq, ctx.serverId) as LineRow | undefined;
+      return l ? { session_id: l.session_id, ...lineView(l) } : undefined;
+    },
+    session(id) {
+      const s = getSession(ctx.db, id);
+      return s && s.server_id === ctx.serverId ? core.view(id) : undefined;
+    },
+    approval(id) {
+      const a = getApproval(ctx, id);
+      return a ? approvalView(a) : undefined;
+    },
+    notice(id, handled) {
+      const n = ctx.db.prepare("SELECT id, kind, session_id FROM notices WHERE id = ? AND server_id = ?").get(id, ctx.serverId) as
+        { id: string; kind: string; session_id: string | null } | undefined;
+      return n ? { id: n.id, kind: n.kind, session_id: n.session_id, handled } : undefined;
+    },
+    quota(runtime, account, window) {
+      return ctx.db.prepare(
+        "SELECT runtime, account, window, status, resets_at, seen_at FROM quotas WHERE server_id = ? AND runtime = ? AND account = ? AND window = ?",
+      ).get(ctx.serverId, runtime, account, window) as object | undefined;
+    },
+  };
+}
+
+// ---- 一覧 ----
+
+export function buildRoutes(d: RouteDeps): Route[] {
+  const { ctx, core } = d;
+  const db = ctx.db;
+
+  const session = (id: string) => {
+    const s = getSession(db, id);
+    if (!s || s.server_id !== ctx.serverId) throw new CoreError(404, "not_found", "セッションが無い");
+    return s;
+  };
+  const project = (id: string): ProjectRow => {
+    const p = getProject(db, id);
+    if (!p || p.server_id !== ctx.serverId) throw new CoreError(404, "not_found", "プロジェクトが無い");
+    return p;
+  };
+  const approval = (id: string): ApprovalRow => {
+    const a = getApproval(ctx, id);
+    if (!a) throw new CoreError(404, "not_found", "承認が無い");
+    return a;
+  };
+
+  return [
+    { id: "A1", method: "GET", path: /^\/api\/health$/, level: 0, handle: () => ok({ ok: true }) },
+
+    { id: "A2", method: "GET", path: /^\/api\/me$/, level: 1, handle: (req) => ok({ level: req.level, ...(req.device ? { device: req.device } : {}) }) },
+
+    {
+      id: "A3", method: "GET", path: /^\/api\/status$/, level: 1,
+      handle: () => {
+        const server = db.prepare("SELECT id, name FROM servers WHERE id = ?").get(ctx.serverId) as { id: string; name: string };
+        const quotas = db.prepare(
+          "SELECT runtime, account, window, status, resets_at, seen_at FROM quotas WHERE server_id = ? ORDER BY runtime, account, window",
+        ).all(ctx.serverId);
+        const count = (sql: string): number => (db.prepare(sql).get(ctx.serverId) as { n: number }).n;
+        return ok({
+          server: { id: server.id, name: server.name, version: d.version, boot_at: d.bootAt },
+          quotas,
+          signin: d.signin(),
+          counts: {
+            inbox: count("SELECT COUNT(*) AS n FROM notices WHERE server_id = ? AND handled_at IS NULL"),
+            running: count("SELECT COUNT(*) AS n FROM sessions WHERE server_id = ? AND status IN ('running', 'waiting_approval')"),
+            queued: count("SELECT COUNT(*) AS n FROM sessions WHERE server_id = ? AND status = 'queued'"),
+            quota_wait: count("SELECT COUNT(*) AS n FROM sessions WHERE server_id = ? AND status = 'quota_wait'"),
+          },
+        });
+      },
+    },
+
+    {
+      id: "A4", method: "GET", path: /^\/api\/inbox$/, level: 1,
+      handle: () => {
+        // 各組は due_at の在る物を近い順 → 無い物を古い順
+        const rows = db.prepare(
+          `SELECT * FROM notices WHERE server_id = ? AND handled_at IS NULL
+           ORDER BY (due_at IS NULL), due_at, created_at, rowid`,
+        ).all(ctx.serverId) as NoticeRow[];
+        const waiting: unknown[] = [];
+        const info: unknown[] = [];
+        for (const n of rows) (WAITING.includes(n.kind) ? waiting : info).push(noticeView(ctx, n));
+        return ok({ waiting, info });
+      },
+    },
+
+    {
+      id: "A5", method: "POST", path: /^\/api\/notices\/([a-z0-9]+)\/ack$/, level: 1,
+      handle: (req, [id]) => {
+        keys(req.body, []);
+        ackNotice(ctx, id!);
+        return noContent;
+      },
+    },
+
+    {
+      id: "A6", method: "GET", path: /^\/api\/projects$/, level: 1,
+      handle: () => ok((db.prepare("SELECT * FROM projects WHERE server_id = ? ORDER BY created_at, rowid").all(ctx.serverId) as ProjectRow[]).map(projectView)),
+    },
+
+    {
+      id: "A7", method: "POST", path: /^\/api\/projects$/, level: 2, marked: true,
+      handle: (req) => {
+        keys(req.body, ["name", "path", "policy"]);
+        const name = line(reqStr(req.body, "name"), "name", NAME_MAX);
+        const path = reqStr(req.body, "path");
+        if (path.length > PATH_MAX || CONTROL.test(path)) bad(`path は ${PATH_MAX} 字までで、制御文字を入れられない`);
+        const policy: Policy | undefined = req.body.policy === undefined ? undefined : checkPolicy(req.body.policy, d.ruleEnv);
+        const p = addProject(ctx, { name, path, ...(policy ? { policy } : {}) }, d.places, actorOf(req));
+        return ok(projectView(p));
+      },
+    },
+
+    {
+      id: "A8", method: "PATCH", path: /^\/api\/projects\/([a-z0-9]+)$/, level: 2, marked: true,
+      handle: (req, [id]) => {
+        keys(req.body, ["name", "policy"]);
+        const rawName = optStr(req.body, "name");
+        const name = rawName === undefined ? undefined : line(rawName, "name", NAME_MAX);
+        const policy = req.body.policy === undefined ? undefined : checkPolicy(req.body.policy, d.ruleEnv);
+        project(id!);
+        ctx.tx(() => {
+          if (name !== undefined) {
+            const dup = db.prepare("SELECT 1 FROM projects WHERE server_id = ? AND name = ? AND id <> ?").get(ctx.serverId, name, id!);
+            if (dup) throw new CoreError(409, "project_exists", "同じ名前のプロジェクトが在る");
+            db.prepare("UPDATE projects SET name = ? WHERE id = ?").run(name, id!);
+          }
+          if (policy !== undefined) db.prepare("UPDATE projects SET policy = ? WHERE id = ?").run(JSON.stringify(policy), id!);
+          audit(ctx, actorOf(req), "project.set", id!, { ...(name === undefined ? {} : { name }), ...(policy === undefined ? {} : { policy }) });
+        });
+        return ok(projectView(project(id!)));
+      },
+    },
+
+    {
+      id: "A9", method: "GET", path: /^\/api\/sessions$/, level: 1,
+      handle: (req) => {
+        const projectId = req.query.get("project") || undefined;
+        const display = req.query.get("display") || undefined;
+        if (display !== undefined && !DISPLAYS.includes(display as Display)) throw new CoreError(422, "invalid_query", "display が違う");
+        return ok(core.list({ ...(projectId ? { project: projectId } : {}), ...(display ? { display: display as Display } : {}) }));
+      },
+    },
+
+    {
+      id: "A10", method: "POST", path: /^\/api\/sessions$/, level: 1,
+      handle: (req) => {
+        keys(req.body, ["project_id", "title", "model", "effort", "text"]);
+        const projectId = reqStr(req.body, "project_id");
+        const rawTitle = optStr(req.body, "title");
+        const title = rawTitle === undefined || rawTitle.trim() === "" ? undefined : line(rawTitle, "title", NAME_MAX);   // 空なら題を本文から作る
+        let model = optNullStr(req.body, "model");
+        if (typeof model === "string") model = line(model, "model", MODEL_MAX);
+        let effort = optNullStr(req.body, "effort");
+        if (effort !== undefined && effort !== null && !EFFORTS.includes(effort as Effort)) bad(`effort は ${EFFORTS.join("・")} か null`);
+        const text = optStr(req.body, "text");
+        // 省いたモデル・effort は設定の既定（claude の基盤だけ。§8 の claude.model・claude.effort）
+        if (project(projectId).runtime === "claude") {
+          if (model === undefined) model = d.config.claude.model;
+          if (effort === undefined && EFFORTS.includes(d.config.claude.effort as Effort)) effort = d.config.claude.effort;
+        }
+        const r = core.createSession({
+          projectId, ...(title === undefined ? {} : { title }), model: model ?? null, effort: (effort ?? null) as Effort | null,
+          ...(text === undefined ? {} : { text }),
+        }, actorOf(req));
+        return ok({ session: r.session, ...(r.turn ? { turn: turnView(r.turn) } : {}) });
+      },
+    },
+
+    {
+      id: "A11", method: "GET", path: /^\/api\/sessions\/([a-z0-9]+)$/, level: 1,
+      handle: (_req, [id]) => {
+        session(id!);
+        const approvals = (db.prepare("SELECT * FROM approvals WHERE session_id = ? AND status = 'pending' ORDER BY created_at, rowid").all(id!) as ApprovalRow[]).map(approvalView);
+        const t = lastTurn(db, id!);
+        return ok({ session: core.view(id!), approvals, ...(t ? { turn: turnView(t) } : {}) });
+      },
+    },
+
+    {
+      id: "A12", method: "GET", path: /^\/api\/sessions\/([a-z0-9]+)\/lines$/, level: 1,
+      handle: (req, [id]) => {
+        session(id!);
+        const after = intParam(req.query, "after");
+        const before = intParam(req.query, "before");
+        const limit = Math.min(Math.max(intParam(req.query, "limit") ?? LINES_DEFAULT, 1), LINES_MAX);
+        const cols = "seq, turn_id, kind, body, created_at";
+        let rows: Omit<LineRow, "session_id">[];
+        if (after !== undefined) {
+          // 後ろへ読む: after より後を古い順に
+          rows = db.prepare(`SELECT ${cols} FROM lines WHERE session_id = ? AND seq > ? AND (? IS NULL OR seq < ?) ORDER BY seq LIMIT ?`)
+            .all(id!, after, before ?? null, before ?? null, limit + 1) as typeof rows;
+        } else {
+          // 前へ読む（既定は最新）: before より前の新しい物から limit 行を、古い順に並べ直す
+          rows = db.prepare(`SELECT ${cols} FROM lines WHERE session_id = ? AND (? IS NULL OR seq < ?) ORDER BY seq DESC LIMIT ?`)
+            .all(id!, before ?? null, before ?? null, limit + 1) as typeof rows;
+        }
+        const more = rows.length > limit;
+        rows = rows.slice(0, limit);
+        if (after === undefined) rows.reverse();
+        return ok({ lines: rows.map(lineView), more });
+      },
+    },
+
+    {
+      id: "A13", method: "POST", path: /^\/api\/sessions\/([a-z0-9]+)\/messages$/, level: 1,
+      handle: (req, [id]) => {
+        keys(req.body, ["text"]);
+        return ok({ turn: turnView(core.send(id!, reqStr(req.body, "text"), actorOf(req))) });
+      },
+    },
+
+    {
+      id: "A14", method: "POST", path: /^\/api\/sessions\/([a-z0-9]+)\/stop$/, level: 1,
+      handle: async (req, [id]) => {
+        keys(req.body, []);
+        return ok({ session: await core.stopSession(id!, actorOf(req)) });
+      },
+    },
+
+    {
+      id: "A15", method: "POST", path: /^\/api\/sessions\/([a-z0-9]+)\/continue$/, level: 1,
+      handle: (req, [id]) => {
+        keys(req.body, []);
+        return ok({ turn: turnView(core.continue(id!, actorOf(req))) });
+      },
+    },
+
+    {
+      id: "A16", method: "POST", path: /^\/api\/sessions\/([a-z0-9]+)\/cancel-retry$/, level: 1,
+      handle: (req, [id]) => {
+        keys(req.body, []);
+        return ok({ session: core.cancelRetry(id!, actorOf(req)) });
+      },
+    },
+
+    { id: "A17", method: "GET", path: /^\/api\/approvals\/([a-z0-9]+)$/, level: 1, handle: (_req, [id]) => ok(approvalView(approval(id!))) },
+
+    {
+      id: "A18", method: "POST", path: /^\/api\/approvals\/([a-z0-9]+)\/decision$/, level: 2,
+      handle: (req, [id]) => {
+        keys(req.body, ["behavior", "confirm", "answers", "message"]);
+        const b = req.body;
+        if (b.confirm !== undefined && typeof b.confirm !== "boolean") bad("confirm は真偽値");
+        if (b.message !== undefined && (typeof b.message !== "string" || b.message.length > MESSAGE_MAX)) bad(`message は ${MESSAGE_MAX} 字までの文字列`);
+        const decided = d.gate.decide(id!, {
+          behavior: b.behavior as "allow" | "deny",
+          ...(b.confirm === undefined ? {} : { confirm: b.confirm as boolean }),
+          ...(b.answers === undefined ? {} : { answers: b.answers }),
+          ...(b.message === undefined ? {} : { message: b.message as string }),
+        }, { ...actorOf(req), turn: req.turn ?? null });   // 印は gate が断る（audit に残す）
+        return ok(approvalView(decided));
+      },
+    },
+
+    {
+      id: "A19", method: "GET", path: /^\/api\/events$/, level: 1,
+      handle: (req) => {
+        const last = req.raw.headers["last-event-id"];
+        d.hub.open(req.res, typeof last === "string" ? last : undefined, req.headers);
+        return null;
+      },
+    },
+
+    { id: "A20", method: "GET", path: /^\/api\/cache-check$/, level: 1, handle: () => ok(core.cacheCheck()) },
+
+    {
+      id: "A21", method: "POST", path: /^\/api\/devices\/pair$/, level: 1, marked: true,
+      handle: (req) => {
+        keys(req.body, ["code", "label"]);
+        const code = reqStr(req.body, "code");
+        if (code.length > CODE_MAX) bad(`code は ${CODE_MAX} 字まで`);
+        const label = line(reqStr(req.body, "label"), "label", LABEL_MAX);
+        if (!d.pairing.consume(code)) throw new CoreError(403, "bad_code", "合言葉が違うか、切れたか、使用済み");
+        const { token } = d.devices.create(label, actorOf(req));
+        return { status: 204, headers: { "Set-Cookie": deviceCookie(token) } };
+      },
+    },
+
+    { id: "A22", method: "GET", path: /^\/api\/devices$/, level: 2, marked: true, handle: (req) => ok(d.devices.list(req.device?.id ?? null)) },
+
+    {
+      id: "A23", method: "DELETE", path: /^\/api\/devices\/([a-z0-9]+)$/, level: 2, marked: true,
+      handle: (req, [id]) => {
+        d.devices.revoke(id!, actorOf(req));
+        return noContent;
+      },
+    },
+
+    {
+      id: "A24", method: "POST", path: /^\/api\/devices\/pair-code$/, level: 2, only: "socket", marked: true,
+      handle: (req) => {
+        keys(req.body, []);
+        const { code, expiresAt } = d.pairing.issue();
+        const origin = d.config.public_origin || `http://127.0.0.1:${d.port()}`;
+        audit(ctx, actorOf(req), "device.pair_code", "pairing", { expires_at: expiresAt });
+        return ok({ code, url: `${origin}/#pair=${code}`, expires_at: expiresAt });
+      },
+    },
+
+    {
+      id: "A25", method: "GET", path: /^\/(?:assets\/[^/]+)?$/, level: 1, only: "tcp",
+      handle: (req) => {
+        const file = readStatic(d.webDir, new URL(req.raw.url ?? "/", "http://x").pathname);
+        if (!file) throw new CoreError(404, "not_found", "無い");
+        return { status: 200, raw: file, headers: { "Content-Security-Policy": CSP, "X-Frame-Options": "DENY", "Cache-Control": "no-cache" } };
+      },
+    },
+  ];
+}
