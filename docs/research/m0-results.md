@@ -385,4 +385,4 @@ B で届いた並び（試し 1・2 とも同じ）:
 - 原因: アダプタは最初の result で読むのを止めていた。3 の result（止めた裏の仕事の知らせに対する物）をこのターンの終わりと読み、scope を止めるので、こちらの発言の処理は始まった所で切られる（常駐の実例では tool_result が中断の文になっていた）
 - 試し 2 でも `status=stopped`: SDK は読み手が反復を抜けた時点で子を止める。scope を遅らせても裏の仕事は自然には終わらない。どちらの止め方でも、resume した子が残っていた知らせを先に流す
 - `user_message_uuid` はどの result にも無い（発言を文字列で渡しているため）。見分けには使えない
-- 直し方（m1-core §3.3）: resume のターンで `origin.kind=task-notification` の result、または成功で `num_turns=0`・assistant の行がまだ無い result は読み飛ばし、次を待つ。次が 60 秒来ない・来ないまま反復が終わったら `error(kind=runtime)`（「基盤が返事を返さなかった」）。試し 3 で、読み飛ばしの記録が 1 行出て、B は本物の result（`modelCalls=2`）で終わり、`x` が出来た
+- 直し方（m1-core §3.3）: resume のターンで `origin.kind=task-notification` の result、または成功で `num_turns=0`・assistant の行がまだ無い result は読み飛ばし、次を待つ。次（assistant・user・result・部分の出力・承認待ち）が 5 分来ない・来ないまま反復が終わったら `error(kind=runtime)`（「基盤が返事を返さなかった」）。試し 3 で、読み飛ばしの記録が 1 行出て、B は本物の result（`modelCalls=2`）で終わり、`x` が出来た

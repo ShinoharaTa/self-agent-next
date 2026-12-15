@@ -44,10 +44,10 @@ export type ClaudeRuntimeOptions = {
   spawn?: SpawnFn;
   probeExec?: ProbeExec;
   log?: (line: string) => void;                     // 未知の形の記録。既定は console.warn
-  staleWaitMs?: number;                             // 前のターンの残りの result の後に、次を待つ上限（既定 60 秒）
+  staleWaitMs?: number;                             // 前のターンの残りの result の後に、次を待つ上限（既定 5 分）
 };
 
-const STALE_WAIT_MS = 60_000;
+const STALE_WAIT_MS = 5 * 60_000;
 export const NO_REPLY_TEXT = "基盤が返事を返さなかった";
 
 // resume のターンで、こちらの発言でなく前のターンの残りに対する result か（#51）。
@@ -113,7 +113,14 @@ type Turn = {
   stopScope: () => Promise<void>;            // 1 回だけ止める（2 度目からは同じ約束を返す）
   finished: Promise<void>;                   // query の流れが終わった
   finish: () => void;
+  staleTimer?: ReturnType<typeof setTimeout>;  // #51: 前のターンの残りの result の後に、次を待つ見張り
 };
+
+// 見張りを外す（こちらの発言の処理が進んでいる）。
+function unwatch(t: Turn): void {
+  clearTimeout(t.staleTimer);
+  t.staleTimer = undefined;
+}
 
 type ToolCall = { name: string; input: Record<string, unknown> };
 
@@ -273,6 +280,7 @@ export class ClaudeRuntime implements Runtime {
     };
     const canUseTool: Options["canUseTool"] = async (toolName, input, opts) => {
       const requestId = opts.toolUseID || randomUUID();
+      unwatch(t);   // 承認待ちに入った = 生きている
       if (t.cancelled) return { behavior: "deny", message: "ターンが止められた" };
       const answer = this.#wait(t, requestId, opts.signal);
       if (toolName === "AskUserQuestion") chan.push({ type: "question", requestId, questions: toQuestions(input) });
@@ -316,7 +324,6 @@ export class ClaudeRuntime implements Runtime {
     // #51: 読み飛ばした前のターンの残りの result の数と、次を待つ時計。届いた型の並びは、返事が来なかった時の記録に出す
     let skipped = 0;
     let assistantSeen = false;
-    let staleTimer: ReturnType<typeof setTimeout> | undefined;
     let noReply = false;   // 待つ上限に当たって abort した
     const seen: string[] = [];
     try {
@@ -335,11 +342,8 @@ export class ClaudeRuntime implements Runtime {
       else if (mcp.dropped) this.#log(`claude: user 範囲の MCP の設定のうち ${mcp.dropped} 個は名前・型・形が違う・数の上限を超えるので渡さない`);
       for await (const m of this.#query({ prompt: spec.prompt, options: this.#options(spec, t, chan, env, guard.env, mcp) })) {
         if (seen.length < 40) seen.push(m.type === "system" || m.type === "result" ? `${m.type}/${m.subtype}` : m.type);
-        // 読み飛ばした後に、こちらの発言の処理が進んだ印（init・裏の仕事の知らせ以外の物）が来たら待つのを止める
-        if (staleTimer && !(m.type === "system" && (m.subtype === "init" || m.subtype.startsWith("task_")))) {
-          clearTimeout(staleTimer);
-          staleTimer = undefined;
-        }
+        // 読み飛ばした後に、こちらの発言の処理が進んだ印（assistant・user・result・部分の出力）が来たら見張りを外す。system の知らせでは外さない
+        if (m.type === "assistant" || m.type === "user" || m.type === "result" || m.type === "stream_event") unwatch(t);
         if (m.type === "system" && m.subtype === "init") {
           conversationId = m.session_id;
           chan.push({ type: "started", conversationId });
@@ -371,8 +375,7 @@ export class ClaudeRuntime implements Runtime {
           if (stale) {   // こちらの発言の処理はまだ。次の result を待つ（上限つき。来なければ abort して下で failed にする）
             skipped++;
             this.#log(`claude: 前のターンの残りの result を読み飛ばした（${stale}・duration_ms=${m.duration_ms}）`);
-            clearTimeout(staleTimer);
-            staleTimer = setTimeout(() => {
+            t.staleTimer = setTimeout(() => {
               noReply = true;
               t.abort.abort();
             }, this.#staleWaitMs);
@@ -387,7 +390,7 @@ export class ClaudeRuntime implements Runtime {
     } catch (e) {
       facts.thrown = e;
     } finally {
-      clearTimeout(staleTimer);
+      unwatch(t);
     }
     try {
       facts.cancelled = t.cancelled;

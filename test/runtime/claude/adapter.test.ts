@@ -521,3 +521,70 @@ test("#51: 最初のターン（resume でない）の空の返事は今まで�
   assert.equal(end.type === "error" && end.kind, "auth");
   assert.equal(failed.logs.filter((l) => l.includes("読み飛ばした")).length, 0);
 });
+
+const untilAborted = (ctx: Ctx) => new Promise<void>((r) => {
+  const signal = ctx.options.abortController!.signal;
+  if (signal.aborted) r();
+  else signal.addEventListener("abort", () => r(), { once: true });
+});
+const abortError = () => Object.assign(new Error("aborted"), { name: "AbortError" });
+
+test("#51: 古い result が 2 つ続いても、失敗の形で origin 付きでも読み飛ばし、本物の result で終わる", async () => {
+  const h = harness(async function* () {
+    yield init;
+    yield staleOf();
+    yield { type: "result", subtype: "error_during_execution", is_error: true, num_turns: 0, duration_ms: 3, session_id: "c1", errors: ["e"], origin: { kind: "task-notification" } };
+    yield init;
+    yield text("済");
+    yield success;
+  });
+  const events = await collect(h.rt.run({ ...h.spec, conversationId: "c0" }));
+  assert.equal(events.at(-1)!.type, "result");
+  assert.equal(h.logs.filter((l) => l.includes("読み飛ばした")).length, 2);
+});
+
+test("#51: 読み飛ばした後、assistant の後に見張りの上限を超えて承認待ちしても failed にならない", async () => {
+  const h = harness(async function* (ctx) {
+    yield init;
+    yield staleOf();
+    yield toolUse("u1", "Bash", { command: "mkdir x" });
+    await ctx.tool("Bash", { command: "mkdir x" }, { id: "u1" });
+    yield toolResult("u1");
+    yield success;
+  }, { staleWaitMs: 20 });
+  const events = await collect(h.rt.run({ ...h.spec, conversationId: "c0" }), (e) => {
+    if (e.type === "permission_request") setTimeout(() => h.rt.answer("t1", { requestId: e.requestId, behavior: "allow" }), 80);
+  });
+  assert.equal(events.at(-1)!.type, "result");
+});
+
+test("#51: 読み飛ばした後の待ちの最中に cancel すると stopped", async () => {
+  let h: ReturnType<typeof harness>;
+  h = harness(async function* (ctx) {
+    yield init;
+    yield staleOf();
+    setTimeout(() => void h.rt.cancel("t1"), 10);
+    await untilAborted(ctx);
+    throw abortError();
+  }, { staleWaitMs: 10_000 });
+  const events = await collect(h.rt.run({ ...h.spec, conversationId: "c0" }));
+  const last = events.at(-1)!;
+  assert.equal(last.type === "error" && last.kind, "stopped");
+  assert.equal(h.stops.length, 1);
+});
+
+test("#51: 読み飛ばした後に system の知らせだけが届いても、見張りは外れず failed になる", async () => {
+  const h = harness(async function* (ctx) {
+    yield init;
+    yield staleOf();
+    for (const subtype of ["status", "session_state_changed", "task_notification", "init"]) {
+      await new Promise((r) => setTimeout(r, 5));
+      yield { type: "system", subtype, session_id: "c1" };
+    }
+    await untilAborted(ctx);
+    throw abortError();
+  }, { staleWaitMs: 50 });
+  const events = await collect(h.rt.run({ ...h.spec, conversationId: "c0" }));
+  const last = events.at(-1)!;
+  assert.deepEqual(last.type === "error" && [last.kind, last.message], ["runtime", NO_REPLY_TEXT]);
+});
