@@ -355,3 +355,34 @@
 
 - 設計への意味: §5.7 のとおり常に strict で、user 範囲だけを渡す。M1 はコネクタ無しで進める（オーナーの決定）。コネクタを strict のまま戻す道（`mcpServers` に渡せる形が在るか）は未確認
 - `Agent` の呼び出しは `canUseTool` に来なかった（既定で通る道具）
+
+# #51: 前のターンが裏の仕事を残して止まった後、resume のターンが返事なしで done になる（issue #51。m1-core §3.3）
+
+`scripts/probe/claude-stale-result.ts`。一時フォルダを cwd に、サブスクのまま、アダプタと同じ起こし方（`strictMcpConfig`・`settings`・scope の中で起こす。`canUseTool` は全部 allow）。
+
+## 使ったターン
+
+| 試し | A の止め方 | A → B の間 | 発言 |
+|---|---|---|---|
+| 1 | 最初の result で読むのを止め、scope を止める（本番と同じ） | 約 1 秒 | 2 |
+| 2 | 同じ。scope を止めるのを 130 秒遅らせた | 約 130 秒 | 2 |
+| 3（直した後） | 本物の `ClaudeRuntime` と `SystemdScopes` | 約 1 秒 | 2 |
+| 計 | | | **6** |
+
+A は「Bash で sleep 120 を実行して」。基盤は前面の `sleep` を断り、裏の仕事（`task_started`）にして result を返す。B は A の会話を resume して「Bash で mkdir x を実行して」。
+
+## 結果 — **再現した（1 回目から。間の長さによらない）**
+
+B で届いた並び（試し 1・2 とも同じ）:
+
+1. `system/task_notification`（A の裏の仕事。`status=stopped`）
+2. `system/init`
+3. `result`: `subtype=success`・`is_error=false`・`num_turns=0`・`duration_ms` 27〜33・`result` が空・`stop_reason=null`・`terminal_reason` 無し・**`origin={"kind":"task-notification"}`**・`result_index=0`
+4. `system/init`（同じ session id。変わらない）
+5. こちらの発言の処理: `assistant`（tool_use Bash）→ `canUseTool` → `user`（tool_result）→ `assistant`（text）
+6. `result`: `num_turns=2`・`terminal_reason=completed`・`origin` 無し・`result_index=1`
+
+- 原因: アダプタは最初の result で読むのを止めていた。3 の result（止めた裏の仕事の知らせに対する物）をこのターンの終わりと読み、scope を止めるので、こちらの発言の処理は始まった所で切られる（常駐の実例では tool_result が中断の文になっていた）
+- 試し 2 でも `status=stopped`: SDK は読み手が反復を抜けた時点で子を止める。scope を遅らせても裏の仕事は自然には終わらない。どちらの止め方でも、resume した子が残っていた知らせを先に流す
+- `user_message_uuid` はどの result にも無い（発言を文字列で渡しているため）。見分けには使えない
+- 直し方（m1-core §3.3）: resume のターンで `origin.kind=task-notification` の result、または成功で `num_turns=0`・assistant の行がまだ無い result は読み飛ばし、次を待つ。次（assistant・user・result・部分の出力・承認待ち）が 5 分来ない・来ないまま反復が終わったら `error(kind=runtime)`（「基盤が返事を返さなかった」）。試し 3 で、読み飛ばしの記録が 1 行出て、B は本物の result（`modelCalls=2`）で終わり、`x` が出来た
