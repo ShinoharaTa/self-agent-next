@@ -279,3 +279,48 @@
 - f1（Bash を `forceAsk` で必ず訊かせ、permission_request が来た所で `cancel`）: 止める前は scope が 1 つ在り、`cancel` は 0.8 秒で解決。`query` は `exited with code 143` で投げ、`error(kind=stopped)` になった。後に scope 0・作業フォルダを cwd に持つプロセス 0
 - f2（f1 の会話を `resume`。AskUserQuestion に 2 つ目の選択肢で答える）: `started` の会話の ID は f1 と同じ。返事は「`sleep 60 && echo done` / いいえ」で、止めた会話を読めており、答えも通った。`result` に usage が残った。後に scope 0・プロセス 0
 - 記録の .jsonl に `SessionStart` の行は 0（hooks は走っていない）
+
+---
+
+# #38: 設定ファイルの env が子に入るか、flag 層で戻せるか（issue #38。m1-core §5.5 の 6）
+
+- 測った日: 2026-12-15。SDK 0.3.346（同梱の claude）・サブスクの `/login` のまま（`apiKeySource=none`）。モデルは既定
+- 試しのスクリプト: `scripts/probe/claude-settings-env.ts`（捨て。本体からは使わない）。アダプタと同じ起こし方（`childEnv` で落とした環境・`permissionMode:"default"`・`settings:{disableAllHooks:true}`・`settingsDelivery:"initialize"`・`settingSources` は渡さない）。scope には入れず直に起こした
+- 作業フォルダ: `mktemp -d` で `/tmp` の下に作った空のフォルダ（git のリポジトリではない）に `.claude/settings.json` を書いた。終わった後に消した
+- user の設定（`~/.claude/settings.json`）は読んだだけ。env の鍵の名前の有無だけを見て、値は読んでいない。中身は「別プロジェクト用の名前 1 つ」と「モデルの指定の名前 1 つ」の 2 つ
+- 値は出していない（見たのは自分で置いた目印 `SAN_PROBE` の値と、名前の有無だけ）
+
+## 使ったターン
+
+| 試し | project の env | flag 層の `settings.env` | 頼んだ事 | `num_turns` |
+|---|---|---|---|---|
+| base | `SAN_PROBE=project` | 無し | `printenv \| cut -d= -f1`（名前だけ） | 2 |
+| m2a | `ANTHROPIC_BASE_URL=http://127.0.0.1:9` | 無し | `printenv SAN_PROBE` | 0（API に届かず、120 秒で止めた） |
+| m1m2b | `SAN_PROBE=project`・`ANTHROPIC_BASE_URL=http://127.0.0.1:9` | `SAN_PROBE` と認証・行き先の 17 の名前を「子に渡す値か空」に戻す | `printenv SAN_PROBE; echo rc=$?` | 2 |
+| 計 | | | 発言 3 つ | **4** |
+
+## 結果 — **3 つとも設計のとおり。仕様は変えずに「戻す」で作った**
+
+| 項目 | 結果 |
+|---|---|
+| M3: user の env が今の起こし方で子の Bash に入るか | **入る**。user の設定の env の名前 2 つが、どちらも子の `printenv` に在った（別プロジェクト用の名前も） |
+| （M1 の対照）project の env が子の Bash に入るか | **入る**（base で `SAN_PROBE` が在った） |
+| M2 の前半: project の `ANTHROPIC_BASE_URL` が効くか | **効く**。閉じたポートに向いて `api_retry` が続き（1 回目は起動の 1.3 秒後。10 回まで退きながら）、結果は出なかった。サブスクの認証のままでも宛先は差し替わる |
+| M1: flag 層の env が project の env に勝つか | **勝つ**。m1m2b の `printenv SAN_PROBE` は空の行と `rc=0`（在るが空 = flag の `""` が勝った） |
+| M2 の後半: 認証と行き先の名前を空（`PATH` は子に渡す値）で戻すとサブスクで通るか | **通る**。m1m2b は `success`・`apiKeySource=none`。project の `ANTHROPIC_BASE_URL` は効かなかった |
+
+- 設計への意味: §5.5 の 6 の (a)(b) は「戻す」のまま作る（「在れば断る」に倒す要は無い）。(c) の helper は戻せない（env でない）ので、在れば断る
+- 空の値の `""` は「在るが空」として子に入る。`ANTHROPIC_*` が空でも Claude Code はサブスクの認証で動く【確】
+
+## レビューの後の追試（PR #44。同じスクリプトに `proxy0`・`proxy`・`wt` を足した）
+
+- 版・認証・起こし方は上と同じ。作業フォルダは `mktemp -d` の一時フォルダ（worktree の試しは、その中に `git init` した本体と `git worktree add` した worktree）。終わった後に消した
+- `proxy` は `settings-guard.ts` の表（レビュー後の形: 常に戻す 30 の名前・置き場の名前は子に在る物だけ・user の env の名前 2 つ）をそのまま flag の env に入れた。user の設定は読むだけ
+
+| 試し | 中身 | 結果 | `num_turns` |
+|---|---|---|---|
+| proxy0 | project の env に閉じたポートの `HTTPS_PROXY`。flag の env 無し | **効く**。`api_retry` が続き、120 秒で止めた | 0 |
+| proxy | 同じ project に、戻しの表（34 の名前）を flag の env で | **通る**。`success`・`apiKeySource=none`。project の `HTTPS_PROXY` は残らなかった（起動の時に 1 回読む物も flag の値になっている）。`SSL_CERT_FILE` などを空で入れても TLS は壊れない | 2 |
+| wt | cwd は worktree。本体の根の `.claude/settings.local.json` に `SAN_PROBE`。flag の env 無し | **入る**。子の `printenv SAN_PROBE` が本体の根の値を返した | 2 |
+
+- 設計への意味: プロキシ・証明書の名前も「戻す」のまま（「在れば断る」に倒す要は無い）。worktree では本体の根の `settings.local.json` も読む（§5.5 の 6）

@@ -6,8 +6,10 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { connect, createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
+import { parseConfig } from "../../src/config.ts";
 import { clearStaleSocket } from "../../src/http/server.ts";
 import { boot, LOCK_NAME, onSignals, realParts, withNodePath, type Parts } from "../../src/main.ts";
+import { ClaudeRuntime } from "../../src/runtime/claude/adapter.ts";
 import { FakeRuntime, type FakeStep } from "../../src/runtime/fake.ts";
 import { createFakeClock } from "../helpers/fake-clock.ts";
 import { FakeScopes, USAGE } from "../helpers/harness.ts";
@@ -168,6 +170,13 @@ test("子の PATH の先頭に、今の node の在るフォルダを足す（�
   assert.equal(withNodePath({ PATH: "/usr/bin:/opt/node/bin" }, "/opt/node/bin/node").PATH, "/opt/node/bin:/usr/bin");
   assert.equal(withNodePath({}, "/opt/node/bin/node").PATH, "/opt/node/bin");
   assert.equal(withNodePath({ PATH: "/usr/bin", HOME: "/h" }, "/n/node").HOME, "/h");
+});
+
+test("設定の claude.env_allow が ClaudeRuntime の envAllow に渡る（#38）", () => {
+  const config = parseConfig({ server_name: "n", claude: { env_allow: ["MY_TOOL_HOME"] } });
+  const [rt] = realParts.runtimes({ config, scopes: new FakeScopes(), env: { PATH: "/usr/bin" }, clock: createFakeClock(0) });
+  assert.ok(rt instanceof ClaudeRuntime);
+  assert.deepEqual(rt.envAllow, ["MY_TOOL_HOME"]);
 });
 
 // 死んだ PID（子を起こして終わらせる）。socketPath を渡すと、そこに待ち受けたまま SIGKILL で死ぬ（ソケットのファイルが残る）

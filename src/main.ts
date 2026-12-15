@@ -59,6 +59,7 @@ export const realParts: Parts = {
       scopes,
       limits: { memoryMax: config.scope.memory_max, tasksMax: config.scope.tasks_max },
       disableHooks: config.claude.disable_hooks,
+      envAllow: config.claude.env_allow,
       parentEnv: withNodePath(env),
     }),
   ],

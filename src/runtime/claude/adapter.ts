@@ -1,6 +1,7 @@
 // Claude のアダプタ（docs/design/m1-core.md §3.3・§5.5）。Agent SDK の query を 1 ターンずつ起こし、流れを Event に直す。
 // - 子は scope（os/scope.ts）の中で起こし、ターンがどう終わっても scope を 1 回止める（G1）
 // - 子の環境から API キーなどを落とし、SAN_TURN を足す（R4。env.ts）
+// - 設定ファイルの env は flag 層の settings.env で戻し、プロジェクトの helper が在れば起こさない（§5.5 の 6。settings-guard.ts）
 // - forceAsk が true の呼び出しは、PreToolUse の呼び戻しで ask に倒し、canUseTool で permission_request にする
 //   （user の設定の allow に当たる物でも。§5.5 の a。m0-results.md「#18 の最初の確認」）
 // - query と spawn は差し替えられる（テストでは偽物を渡す）
@@ -16,6 +17,7 @@ import type { Answer, Effort, Event, Probe, Question, Runtime, TurnSpec, Usage }
 import { classify, type TurnFacts } from "./classify.ts";
 import { childEnv, scrubKeys } from "./env.ts";
 import { execProbe, probeClaude, type ProbeExec } from "./probe.ts";
+import { guardSettingsEnv, settingsFiles } from "./settings-guard.ts";
 
 export type QueryFn = (params: { prompt: string; options: Options }) => AsyncIterable<SDKMessage>;
 export type SpawnFn = (command: string, args: string[], options: { cwd?: string; env: Record<string, string>; signal: AbortSignal }) => SpawnedProcess;
@@ -31,6 +33,7 @@ export type ClaudeRuntimeOptions = {
   scopes: Scopes;
   limits: ScopeLimits;                              // 設定の scope
   disableHooks?: boolean;                           // 設定の claude.disable_hooks（既定 true）
+  envAllow?: readonly string[];                     // 設定の claude.env_allow（既定は空）
   parentEnv?: Record<string, string | undefined>;  // 既定は process.env
   append?: string;                                  // 既定は APPEND
   query?: QueryFn;
@@ -143,6 +146,7 @@ export class ClaudeRuntime implements Runtime {
   readonly #scopes: Scopes;
   readonly #limits: ScopeLimits;
   readonly #disableHooks: boolean;
+  readonly envAllow: readonly string[];            // 設定の claude.env_allow（main.ts の配線をテストが見る）
   readonly #parentEnv: Record<string, string | undefined>;
   readonly #append: string;
   readonly #query: QueryFn;
@@ -155,6 +159,7 @@ export class ClaudeRuntime implements Runtime {
     this.#scopes = o.scopes;
     this.#limits = o.limits;
     this.#disableHooks = o.disableHooks ?? true;
+    this.envAllow = o.envAllow ?? [];
     this.#parentEnv = o.parentEnv ?? process.env;
     this.#append = o.append ?? APPEND;
     this.#query = o.query ?? sdkQuery;
@@ -233,7 +238,7 @@ export class ClaudeRuntime implements Runtime {
     }
   }
 
-  #options(spec: TurnSpec, t: Turn, chan: Channel<Event>): Options {
+  #options(spec: TurnSpec, t: Turn, chan: Channel<Event>, env: Record<string, string>, settingsEnv: Record<string, string>): Options {
     // §5.5 の a: forceAsk が true の物は ask に倒す（allow の設定に勝ち、canUseTool に来る）。判定が投げたら訊く側に倒す。
     const preToolUse: HookCallback = async (input) => {
       if (input.hook_event_name !== "PreToolUse") return {};
@@ -260,9 +265,9 @@ export class ClaudeRuntime implements Runtime {
     };
     return {
       cwd: spec.cwd,
-      env: childEnv(this.#parentEnv, spec.env),
+      env,
       permissionMode: "default",
-      settings: this.#disableHooks ? { disableAllHooks: true } : {},
+      settings: { ...(this.#disableHooks ? { disableAllHooks: true } : {}), env: settingsEnv },
       settingsDelivery: "initialize",
       systemPrompt: { type: "preset", preset: "claude_code", append: this.#append },
       hooks: { PreToolUse: [{ hooks: [preToolUse], onFailure: "block" }] },
@@ -287,7 +292,15 @@ export class ClaudeRuntime implements Runtime {
     let usage: Usage | null = null;
     try {
       if (t.cancelled) throw new Error("ターンが止められた");   // 読み始める前に cancel された
-      for await (const m of this.#query({ prompt: spec.prompt, options: this.#options(spec, t, chan) })) {
+      const env = childEnv(this.#parentEnv, spec.env);
+      const guard = guardSettingsEnv(settingsFiles(spec.cwd, this.#parentEnv), env, this.envAllow);
+      if (!guard.ok) {   // 子を起こさずに終わる（scope は出来ていないが、止めるのは 1 回の決まりどおり下で呼ぶ）
+        chan.push({ type: "error", kind: "runtime", message: guard.message, raw: null });
+        await t.stopScope();
+        chan.close();
+        return;
+      }
+      for await (const m of this.#query({ prompt: spec.prompt, options: this.#options(spec, t, chan, env, guard.env) })) {
         if (m.type === "system" && m.subtype === "init") {
           conversationId = m.session_id;
           chan.push({ type: "started", conversationId });
