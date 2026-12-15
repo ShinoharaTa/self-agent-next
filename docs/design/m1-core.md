@@ -50,6 +50,7 @@ audit(seq int PK AUTOINCREMENT, server_id !, at int !, via !, device_id, action 
 | waiting_approval → running | そのターンの待っている答えが 0 になった（許可・拒否・時間切れ。拒否と時間切れは基盤に deny を返し、ターンは続く） | core |
 | running / waiting_approval → done | `result`。`usage` を残し、notices に done | core |
 | running / waiting_approval → quota_wait | `error(kind=quota)` で、`QuotaPolicy.onQuotaError` が `retryDueAt` を返した | core |
+| queued → failed | 順番が来て始める所（core/queue の `start`）が投げた。`error_kind=crashed`・投げた文を残し、notices に failed（1 件が投げても、ほかの順番待ちは回す） | core/queue → core/sessions |
 | running / waiting_approval → failed | 上以外の `error`・反復が投げた（子が落ちた）・終わりの Event 無しで終わった。`error_kind`・`error_raw` を残し、notices に failed | core |
 | queued / running / waiting_approval / quota_wait → stopped | ［止める］。動いていれば `cancel`（scope を止める）。`error(kind=stopped)` は失敗にしない。知らせは作らない | core/sessions |
 | quota_wait → retried | やり直しを放った（新しいターン: origin=retry・`retry_of`・`attempt+1`） | core/sessions（`TurnControl.retry`） |
@@ -146,7 +147,7 @@ export interface Bus { emit(e: BusEvent): void; on(fn: (e: BusEvent) => void): (
 ```
 ### 3.3 Claude のアダプタ（#18）と、偽の基盤（#17）
 - **対応**【確: 型】: `system/init` → started ／ assistant の text → text ／ tool_result → tool ／ `canUseTool` → permission_request（道具が `AskUserQuestion` なら question。答えは `updatedInput.answers`【確: sdk-tools の型。通るかは【未: #18】】）／ `rate_limit_event` → quota（`resetsAt` 秒 → ms、`rateLimitType` → window）／ result → result か error。`Usage.modelCalls` は result の `num_turns`
-- **起こし方**: `permissionMode:"default"` 固定・`settings:{disableAllHooks:true}`・`systemPrompt:{type:"preset",preset:"claude_code",append:<固定の文>}`・`settingSources` は渡さない（D9）・`spawnClaudeCodeProcess` で scope に入れる・`forceAsk` の扱いは §5.5
+- **起こし方**: `permissionMode:"default"` 固定・`settings:{disableAllHooks:true, env:<§5.5 の 6 で作る戻しの表>}`（`settingsDelivery:"initialize"`）・`systemPrompt:{type:"preset",preset:"claude_code",append:<固定の文>}`・`settingSources` は渡さない（D9）・`spawnClaudeCodeProcess` で scope に入れる・`forceAsk` の扱いは §5.5
 - **発言の頭**（core が付ける）: `[2026-12-15 16:40 +09:00 出どころ=owner 入口=web]` + 改行 + 本文。時刻帯は設定の `timezone`（IANA の名前。既定は null = 機械の時刻帯）。`signin` の日付も同じ時刻帯
 - **multiSelect の答え**: API は `answers:{<問いの文>:[label,…]}`（自由入力は 1 要素）。Runtime の `Answer.answers` は `", "` で繋いだ 1 つの文字列【確: sdk-tools の型のコメント】
 - **終わり方と `ErrorKind`**（`classify.ts`。純関数。上から順に当てる。`subtype` だけでは決めない）:
@@ -258,6 +259,15 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 3. **#18 の最初の作業は実物の確認**（アダプタを書く前。2〜3 ターン）: 一時リポジトリの `.claude/settings.local.json` に `Bash(git commit:*)` を許した上で `git commit --allow-empty` を頼み、(i) SDK の `hooks.PreToolUse` の呼び戻しが `disableAllHooks:true` の下でも走るか (ii) そこで返した `permissionDecision:"ask"` が allow の設定に勝って `canUseTool` が呼ばれるか、を見る
 4. 結果ごとのアダプタの形（**どれでも `Runtime`・`TurnSpec`・`Event` は変わらない**。変わるのは `runtime/claude/` の中だけ）: (a) 両方通る → PreToolUse で ask に倒し、`canUseTool` で受ける ／ (b) 呼び戻しは走るが ask が勝たない → PreToolUse の呼び戻しの中で permission_request を出して答えを待ち、allow / deny を返す（matcher の `timeout` を承認の時間切れより長くする）／ (c) 呼び戻しが走らない → `disableAllHooks` をやめ、`settingSources` から user を外して要る物（CLAUDE.md・MCP）を渡し直す（arch §9 の案 b。D9 から外れるので設計に戻して決める）。`settings.permissions.ask` に接頭辞を渡す形は、§5.2 の読み方を表せないので使わない
 5. 自分で自分を承認しない: 子の環境に `SAN_TURN=<turn_id>` を置く。CLI は `SAN_TURN` が在ると `approve` `deny` `answer` `project add|set` `device *` を終了コード 3 で断る。命令の側も `self` の型で必ず訊く
+6. **設定ファイルの env を子に届かせない**（#38。`runtime/claude/settings-guard.ts`）: `settingSources` を絞らない（D9）ので、user・project・local の `settings.json` の `env` は子の claude と Bash に入る【確: m0-results.md「#38」】。flag 層（SDK の `settings`）の `env` はそれらに勝つ【確】ので、ターンを起こす前に次を読んで戻す: `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json`（user）・`<cwd>/.claude/settings.json`・`<cwd>/.claude/settings.local.json`・cwd（`realpath` で実体に直す）から上に辿って最初に `.git` が在るフォルダの `.claude/settings.local.json`。`.git` がファイル（worktree）なら、`gitdir:` と `commondir` から本体の根を解き、本体の根の `.claude/settings.local.json` も読む（worktree の中でも本体の根の物が子に入る【確】）。同じ物は 1 回。ファイルが無いのは正常
+   - 読むのは通常のファイル（symlink は実体）で 1MiB 以下の物だけ。`O_NONBLOCK` で開いて `fstat` で確かめる（FIFO で固まらない）。そうでない物・`.git` のファイルを解けない物は、user 側でも断る
+   - (a) どれかの `env` に在る名前は全部、`settings.env` で「アダプタが子に渡す環境の値（無ければ `""`）」に戻す。例外: user の設定の env の名前で `claude.env_allow` に在る物は戻さない（user の値が届く）。プロジェクト側に同じ名前が在れば、user の値を `settings.env` に明示して入れる（プロジェクトが上書きできない）
+   - (b) 認証と行き先・子の起動に効く名前（`ANTHROPIC_BASE_URL` `ANTHROPIC_API_KEY` `ANTHROPIC_AUTH_TOKEN` `ANTHROPIC_CUSTOM_HEADERS` `ANTHROPIC_UNIX_SOCKET` `ANTHROPIC_BEDROCK_BASE_URL` `ANTHROPIC_VERTEX_BASE_URL` `ANTHROPIC_FOUNDRY_BASE_URL` `ANTHROPIC_FOUNDRY_API_KEY` `CLAUDE_CODE_USE_BEDROCK` `CLAUDE_CODE_USE_VERTEX` `CLAUDE_CODE_USE_FOUNDRY` `CLAUDE_CODE_OAUTH_TOKEN` `HTTP_PROXY` `HTTPS_PROXY` `ALL_PROXY` `NO_PROXY` と小文字の 4 つ `NODE_EXTRA_CA_CERTS` `NODE_TLS_REJECT_UNAUTHORIZED` `SSL_CERT_FILE` `SSL_CERT_DIR` `NODE_OPTIONS` `LD_PRELOAD` `LD_LIBRARY_PATH` `BASH_ENV` `ENV`）は、ファイルに無くても常に同じ形で戻す。空で戻してもサブスクのまま通り、project の `HTTPS_PROXY` も残らない【確】
+   - (b') 置き場の名前（`PATH` `HOME` `XDG_CONFIG_HOME` `CLAUDE_CONFIG_DIR`）は、子の環境に在ればその値に戻す。無ければ `""` で入れず（置き場が壊れる）、どれかの設定ファイルの env に在れば断る
+   - (b)(b') の名前は `env_allow` に入れられない（設定の読み込みが、前後の空白を落とし大文字小文字を無視して比べて断る。名前は `^[A-Za-z_][A-Za-z0-9_]*$` だけ）。`SAN_TURN` は子に渡す値に戻るので壊れない
+   - (c) プロジェクト側のファイルのどれかに、命令を走らせる・認証や行き先を変える鍵（`apiKeyHelper` `awsAuthRefresh` `awsCredentialExport` `otelHeadersHelper` `customHeadersHelper` `proxyAuthHelper` `gcpAuthRefresh` `processWrapper` `policyHelper` `fileSuggestion` `statusLine` `subagentStatusLine` `sshHostCommands` `forceLoginMethod` `forceLoginGatewayUrl` `gatewayInternalNetworks`）が在る、または JSON として読めない（`env` がオブジェクトでないのを含む）→ 子を起こさず `error(kind=runtime)`。文にはファイルの場所と鍵の名前だけ（値は出さない）。user の設定の helper は断らない。user の設定が読めないときも、戻す名前が分からないので断る。`hooks` は `disableAllHooks` で止める
+   - 表はコードの定数。`disableAllHooks:true` は残す
+   - 限界: 読んでから子が起きるまでの間の差し替えと、ターンの途中の書き換えは、次のターンの読みで初めて効く。その間の守りは、常に戻す (b) の表と、`.claude/` への書き込みを必ず訊く承認の型（§5.3）だけ
 ### 5.6 窓口の流れと時間切れ
 - `permission_request` → core が `Gate.ask`（Claude Code が自分の規則で通した物は来ない。来た物と `forceAsk` で倒した物だけを見る）。通す → その場で allow（行は作らない。lines に道具の行だけ残る）。訊く → approvals の行 + notices の行（鳴る）+ `BusEvent`
 - 時間切れは **Server のタイマー**: `expires_at = 作った時刻 + approval_timeout_min`（既定 15。設定で 1〜20。20 分までは待てる【確: m0】）。切れたら `expired`・via=timer・基盤に deny（「時間切れで拒否」）・audit。notices の行は残り、鳴らし直さない。起動時にも切れた行を掃く。答えと同時のときは §2 の先勝ち
@@ -293,7 +303,8 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | scope | `san-<server_id>-<turn_id>.scope`（`MemoryMax`・`TasksMax` は設定）。ターンの終わりにも必ず止める |
 | コマンド | `san`（`bin/san` を `~/.local/bin/san` に symlink） |
 | 子の環境（R4） | 名前が `ANTHROPIC_` `CLAUDE_CODE_` `CODEX_` `OPENAI_` で始まる物と `CLAUDECODE` `GEMINI_API_KEY` `GOOGLE_API_KEY` を落とし、`SAN_TURN` を足す【確: m0 と同じ落とし方で `apiKeySource=none`】。#18 のレビューで `AWS_BEARER_TOKEN_BEDROCK` も落とし、`TurnSpec.env` で足せるのは `SAN_` で始まる名前だけにした |
-| 設定の項目（#16 が全部を一度に作る。後の issue は足さない） | `server_name`（文字列・必須）／`port`（8810）／`owner_login`（文字列。空なら TCP は全部 403）／`public_origin`（`https://…:9445`）／`timezone`（null = 機械の時刻帯）／`approval_timeout_min`（15）／`accounts`（`{"claude":"main"}`）／`webhook_url`（Discord の Webhook の形 `{content}` で POST。空なら送らない。ログに出さない）／`claude`（`{"disable_hooks":true,"model":null,"effort":null}`）／`scope`（`{"memory_max":"2G","tasks_max":256}`）。知らない鍵は起動時にエラー |
+| 設定ファイルの env | 上の落とし方は親の環境と `TurnSpec.env` だけを見るので、user・project・local の `settings.json` の `env` はここでは落ちない → §5.5 の 6（flag 層の `settings.env` で戻す） |
+| 設定の項目（#16 が全部を一度に作る。後の issue は足さない） | `server_name`（文字列・必須）／`port`（8810）／`owner_login`（文字列。空なら TCP は全部 403）／`public_origin`（`https://…:9445`）／`timezone`（null = 機械の時刻帯）／`approval_timeout_min`（15）／`accounts`（`{"claude":"main"}`）／`webhook_url`（Discord の Webhook の形 `{content}` で POST。空なら送らない。ログに出さない）／`claude`（`{"disable_hooks":true,"model":null,"effort":null,"env_allow":[]}`。`env_allow` は user の設定の env のうち子に渡す名前の並び（§5.5 の 6）。認証と行き先の名前は入れられない。#38 で足した）／`scope`（`{"memory_max":"2G","tasks_max":256}`）。知らない鍵は起動時にエラー |
 | CLI の副コマンド（全部 `--json` 可。終了コード: 0 成功・1 失敗・2 使い方・3 印の在る所からの拒否） | `status`／`inbox`／`ack <notice>`／`project list\|add <name> <path>\|set <name> --policy <json>`／`session list\|new <project> [-m 文]\|show <id>`／`send <session> <文>`／`read <session> [--follow]`／`stop <session>`／`continue <session>`／`retry cancel <session>`／`approve <id> [--danger]`／`deny <id> [-m 理由]`／`answer <id> <答え…>`／`device pair\|list\|revoke <id>`／`cache-check`（Server の起動は unit の `ExecStart` で、CLI の副コマンドにしない） |
 
 ## 9. ソースの構成（1 ファイル = 1 issue。同じファイルを 2 つの issue が作らない）
@@ -373,4 +384,5 @@ M1 で満たす範囲: G2 は前半（起こした物を scope で止める・`p
 
 ## 11. 未確認（オーナーが決める事は無い）
 - 【未 → #18 の最初の確認】`PreToolUse` の呼び戻しが `disableAllHooks` の下でも走り、ask が allow の設定に勝つか（§5.5）。【未 → #18 の仕上げ】`disableAllHooks` の効き目／`AskUserQuestion` の答えの返し方／途中で止めた会話の resume
+- 【確 → #38】設定ファイルの env: user・project の env は今の起こし方で子の Bash に入る／flag 層の `settings.env` が project の env に勝つ／project の `ANTHROPIC_BASE_URL`・`HTTPS_PROXY` は効き、§5.5 の 6 の表で戻すとサブスクのまま通る／worktree の中でも本体の根の `settings.local.json` の env が入る（m0-results.md「#38」。§5.5 の 6 は実測のとおり「戻す」で作った）
 - 【未 → 当たった時】利用枠の上限の実際の形（`classify` は印が無ければ unknown に倒す）。【未 → #25】`tailscale serve` に 1 本足す操作に sudo が要るか／iOS Safari の実機

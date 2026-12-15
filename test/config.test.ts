@@ -20,7 +20,7 @@ test("server_name だけで、ほかは §8 の既定で埋まる", () => {
     approval_timeout_min: 15,
     accounts: { claude: "main" },
     webhook_url: "",
-    claude: { disable_hooks: true, model: null, effort: null },
+    claude: { disable_hooks: true, model: null, effort: null, env_allow: [] },
     scope: { memory_max: "2G", tasks_max: 256 },
   });
 });
@@ -33,7 +33,7 @@ test("書いた値が入り、入れ子の省いた鍵は既定", () => {
   assert.equal(c.port, 9000);
   assert.equal(c.timezone, "Asia/Tokyo");
   assert.deepEqual(c.accounts, { claude: "sub" });
-  assert.deepEqual(c.claude, { disable_hooks: true, model: "opus", effort: null });
+  assert.deepEqual(c.claude, { disable_hooks: true, model: "opus", effort: null, env_allow: [] });
   assert.deepEqual(c.scope, { memory_max: "2G", tasks_max: 64 });
 });
 
@@ -41,6 +41,21 @@ test("知らない鍵はエラー（上の段も入れ子も）", () => {
   assert.throws(() => parseConfig({ server_name: "n", extra: 1 }), /設定の extra が不正です: 知らない鍵/);
   assert.throws(() => parseConfig({ server_name: "n", claude: { hooks: false } }), /claude\.hooks が不正です: 知らない鍵/);
   assert.throws(() => parseConfig({ server_name: "n", scope: { cpu: 1 } }), /scope\.cpu が不正です: 知らない鍵/);
+});
+
+test("claude.env_allow: 名前の並びを受ける。認証と行き先の名前（#38 の b）・文字列でない物は断る", () => {
+  assert.deepEqual(parseConfig({ server_name: "n", claude: { env_allow: ["MY_TOOL_HOME"] } }).claude.env_allow, ["MY_TOOL_HOME"]);
+  for (const name of ["ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "HTTPS_PROXY", "PATH", "LD_PRELOAD"]) {
+    assert.throws(() => parseConfig({ server_name: "n", claude: { env_allow: ["OK", name] } }), new RegExp(`claude\\.env_allow が不正です: ${name} は`));
+  }
+  assert.throws(() => parseConfig({ server_name: "n", claude: { env_allow: "X" } }), /claude\.env_allow/);
+  assert.throws(() => parseConfig({ server_name: "n", claude: { env_allow: [1] } }), /claude\.env_allow/);
+  assert.throws(() => parseConfig({ server_name: "n", claude: { env_allow: [""] } }), /claude\.env_allow/);
+  assert.deepEqual(parseConfig({ server_name: "n", claude: { env_allow: [" MY_TOOL_HOME "] } }).claude.env_allow, ["MY_TOOL_HOME"]);
+  for (const name of [" https_proxy ", "anthropic_base_url", "Home", "CLAUDE_CONFIG_DIR", "BASH_ENV", "ANTHROPIC_FOUNDRY_API_KEY"]) {
+    assert.throws(() => parseConfig({ server_name: "n", claude: { env_allow: [name] } }), /claude\.env_allow が不正です: .* は認証/, name);
+  }
+  for (const name of ["A-B", "1X", "A B", "X=1"]) assert.throws(() => parseConfig({ server_name: "n", claude: { env_allow: [name] } }), /環境変数の名前/, name);
 });
 
 test("型の違い・必須の欠けはエラーで、値を文に出さない", () => {
