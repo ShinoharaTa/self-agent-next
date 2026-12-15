@@ -51,6 +51,16 @@ test("422: bash_allow の git・gh・gh pr・sudo・npm・*・空、tools_allow 
     { bash_allow: ["X=1 npm test"] },
     { bash_allow: ["npm test > x"] },
     { bash_allow: ["$X"] },
+    // git・gh は読むだけの副コマンドだけ（Blocker 2）
+    { bash_allow: ["git config"] }, { bash_allow: ["git rebase"] }, { bash_allow: ["git checkout"] }, { bash_allow: ["git branch"] },
+    { bash_allow: ["git stash"] }, { bash_allow: ["git submodule"] }, { bash_allow: ["git bisect"] }, { bash_allow: ["git fetch"] },
+    { bash_allow: ["git pull"] }, { bash_allow: ["gh issue create"] }, { bash_allow: ["gh pr comment"] }, { bash_allow: ["gh auth"] },
+    { bash_allow: ["git -C x status"] }, { bash_allow: ["gh -R o/r pr view"] },
+    // 副コマンドで配る命令
+    { bash_allow: ["kubectl"] }, { bash_allow: ["terraform"] }, { bash_allow: ["helm"] }, { bash_allow: ["fly"] }, { bash_allow: ["vercel"] },
+    { bash_allow: ["wrangler"] }, { bash_allow: ["firebase"] }, { bash_allow: ["npx"] }, { bash_allow: ["systemd-run"] }, { bash_allow: ["source"] },
+    { tools_allow: ["Monitor"] }, { tools_allow: ["Task"] }, { tools_allow: ["TaskCreate"] }, { tools_allow: ["Agent"] }, { tools_allow: ["MultiEdit"] },
+    { tools_allow: ["Bash "] },
     { tools_allow: ["Bash"] },
     { tools_allow: ["Edit"] },
     { tools_allow: ["Write"] },
@@ -72,7 +82,12 @@ test("422: bash_allow の git・gh・gh pr・sudo・npm・*・空、tools_allow 
 });
 
 test("保存できる: npm test・npm run check・git status・WebFetch・edit_in_cwd", () => {
-  const ok = { edit_in_cwd: false, bash_allow: ["npm test", "npm run check", "git status", "gh pr view", "make test"], tools_allow: ["WebFetch", "mcp__x__list_items"] };
+  const ok = {
+    edit_in_cwd: false,
+    bash_allow: ["npm test", "npm run check", "git status", "git diff --stat", "git branch --show-current", "gh pr view", "gh run list", "make test",
+      "make", "docker ps", "echo", "jq", "tsc", "pytest", "node --test", "./scripts/x.sh", "npm run check:secrets", "san list"],
+    tools_allow: ["WebFetch", "mcp__x__list_items", "mcp__x__run_command"],
+  };
   assert.equal(policyProblem(ok, env), null);
   assert.deepEqual(checkPolicy(ok, env), ok);
   assert.deepEqual(checkPolicy({}, env), {});

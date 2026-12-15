@@ -14,7 +14,7 @@ import { judge, mustAsk, type RuleEnv } from "./rules.ts";
 export const EXPIRED_TEXT = "時間切れで拒否";
 export const ENDED_TEXT = "ターンが終わった";
 export const DENIED_TEXT = "オーナーが拒否";
-const SUMMARY_MAX = 200;
+const SUMMARY_MAX = 80;   // 知らせ（Webhook に出る）に載せる命令の先頭の字数
 
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "cancelled";
 export type ApprovalRow = {
@@ -25,7 +25,7 @@ export type ApprovalRow = {
 
 // A18 の本文。answers は API の形（問いの文 → label の配列か 1 つの文字列）。
 export type Decision = { behavior: "allow" | "deny"; confirm?: boolean; answers?: unknown; message?: string };
-// 決める人。turn は要求元の SAN_TURN（基盤の子の印）。在れば断る（§5.5 の 5）。
+// 決める人。turn は要求元の SAN_TURN（基盤の子の印。自己申告）。鍵が在れば（空文字でも）断る（§5.5 の 5）。
 export type Decider = Actor & { turn?: string | null };
 
 export type GateOptions = {
@@ -45,19 +45,25 @@ function clip(s: string): string {
   return line.length > SUMMARY_MAX ? line.slice(0, SUMMARY_MAX - 1) + "…" : line;
 }
 
-// カードの 1 行。
+// 知らせに出す前に伏せる: KEY=値 の値・URL のクエリ。
+export function redact(s: string): string {
+  return s
+    .replace(/(https?:\/\/[^\s?#'"]*)\?[^\s'"#]*/g, "$1?…")
+    .replace(/\b([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s;&|]+)/g, "$1=…");
+}
+
+// カードと知らせの 1 行。道具の種類と、命令・先の先頭だけ（Write・Edit の中身や mcp の入力は載せない）。
 function summaryOf(req: Ask): string {
   const input = req.input ?? {};
   if (req.kind === "question") {
     const qs = input.questions as Question[] | undefined;
     const q = Array.isArray(qs) ? qs[0]?.question : undefined;
-    return clip(typeof q === "string" && q ? q : "質問");
+    return clip(redact(typeof q === "string" && q ? q : "質問"));
   }
-  if (req.title) return clip(req.title);
-  if (req.tool === "Bash" && typeof input.command === "string") return clip(`$ ${input.command}`);
-  const path = input.file_path ?? input.notebook_path ?? input.path;
-  if (typeof path === "string") return clip(`${req.tool} ${path}`);
-  return clip(`${req.tool} ${JSON.stringify(input)}`);
+  if ((req.tool === "Bash" || req.tool === "Monitor") && typeof input.command === "string") return `${req.tool}: ${clip(redact(input.command))}`;
+  const target = input.file_path ?? input.notebook_path ?? input.path ?? input.url;
+  if (typeof target === "string") return `${req.tool}: ${clip(redact(target))}`;
+  return req.tool;
 }
 
 // API の answers → Runtime の answers（複数選びは ", " で繋ぐ。§3.3）。形が違えば 422。
@@ -146,7 +152,7 @@ export class ApprovalGate implements Gate {
     const out = ctx.tx(() => {
       const row = getApproval(ctx, approvalId);
       if (!row) throw new CoreError(404, "not_found", "承認が無い");
-      if (by.turn) {
+      if (by.turn !== undefined && by.turn !== null) {   // 鍵が在れば（空文字でも）印あり
         audit(ctx, by, "approval.refuse_marked", approvalId, { turn: by.turn });
         return { refused: true as const };
       }

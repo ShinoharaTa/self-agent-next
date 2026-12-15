@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
-import { ApprovalGate, EXPIRED_TEXT, getApproval, type ApprovalRow } from "../../src/approvals/gate.ts";
+import { ApprovalGate, EXPIRED_TEXT, getApproval, redact, type ApprovalRow } from "../../src/approvals/gate.ts";
 import type { RuleEnv } from "../../src/approvals/rules.ts";
 import { createBus } from "../../src/core/bus.ts";
 import { addProject, Sessions } from "../../src/core/sessions.ts";
@@ -98,9 +98,9 @@ test("S4: 許可が要る道具でカード（approvals + notices）が出来、
   assert.equal(a.kind, "permission");
   assert.equal(a.rule, "vcs");
   assert.equal(a.danger, 0);
-  assert.equal(a.summary, "$ git push");
+  assert.equal(a.summary, "Bash: git push");
   assert.equal(a.expires_at, g.clock.now() + 15 * MIN);
-  assert.deepEqual(notice(a.id), { kind: "approval", handled_at: null, due_at: a.expires_at, body: "$ git push" });
+  assert.deepEqual(notice(a.id), { kind: "approval", handled_at: null, due_at: a.expires_at, body: "Bash: git push" });
   assert.ok(g.events.some((e) => e.type === "approval" && e.approvalId === a.id));
   // 答えるまで基盤には何も返らず、枝へ進まない
   await waitFor(() => true);
@@ -213,6 +213,37 @@ test("基盤の子の印（SAN_TURN）が付いた所からの承認は 403。�
   // 子の環境に印が入っている（core が足す）。命令の側も self で必ず訊く
   assert.equal(g.runtime.specs[0]!.env.SAN_TURN, turnId);
   assert.equal(g.gate.mustAsk(g.project.path, "Bash", { command: `san approve ${a.id}` }), true);
+});
+
+test("印は鍵が在れば（空文字でも）印ありとして 403", async () => {
+  g = setup({ turns: [[START, ask("git push"), branch()]] });
+  const turnId = start();
+  const a = await pending(turnId);
+  assert.throws(() => g!.gate.decide(a.id, { behavior: "allow" }, { via: "cli", turn: "" }), { status: 403, code: "marked_origin" });
+  assert.equal(getApproval(g.ctx, a.id)!.status, "pending");
+  g.gate.decide(a.id, { behavior: "allow" }, { via: "cli", turn: null });
+  await waitFor(() => turnStatus(turnId) === "done", "done");
+});
+
+test("知らせの 1 行: 道具の種類と命令の先頭 80 字。KEY=値 の値・URL のクエリは伏せ、Write の中身は載せない", async () => {
+  const long = "TOKEN=abc123 curl 'https://example.com/x?token=sekrit&a=1' && git push " + "x".repeat(200);
+  g = setup({ turns: [[START, ask(long), branch()]] });
+  const turnId = start();
+  const a = await pending(turnId);
+  assert.ok(a.summary.startsWith("Bash: TOKEN=… curl 'https://example.com/x?…' && git push"), a.summary);
+  assert.ok(!a.summary.includes("abc123") && !a.summary.includes("sekrit"));
+  assert.ok(a.summary.length <= "Bash: ".length + 80);
+  assert.equal(notice(a.id).body, a.summary);
+  assert.equal(redact("A=1 B='x y' ls"), "A=… B=… ls");
+});
+
+test("Write の中身は知らせに載せない", async () => {
+  const w: Event = { type: "permission_request", requestId: "r1", tool: "Write", input: { file_path: "/etc/x", content: "SECRET=hunter2" } };
+  g = setup({ turns: [[START, { emit: w }, branch()]] });
+  const turnId = start();
+  const a = await pending(turnId);
+  assert.equal(a.summary, "Write: /etc/x");
+  assert.equal(a.rule, "outside");
 });
 
 test("危険な操作: danger=1 の行は confirm:true が無い allow を 409 confirm_required。confirm で通る", async () => {

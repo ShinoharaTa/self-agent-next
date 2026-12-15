@@ -235,7 +235,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | 必ず訊く `listen` | `0.0.0.0`・`[::]`・値が `127.0.0.1` `localhost` でない `--host` | — |
 | 必ず訊く `outside` | Edit・Write・NotebookEdit の先（realpath）が cwd と `/tmp` の外。Bash の書き込み系（`rm` `mv` `cp` `tee` `ln` `chmod` `chown` `mkdir` `touch` `dd` `truncate` `install`・`>` `>>`・git の `--output`）で、語の先が cwd と `/tmp` の外 | — |
 | 必ず訊く `guard` | cwd の中でも、`.git/`・`.claude/`・`.husky/`・`.githooks/` の下と `.mcp.json` への Edit・Write・NotebookEdit と Bash の書き込み系（フックと設定は、次の命令で任意実行になる） | — |
-| 必ず訊く `secret` | Read・Grep・Glob の先と Bash の語の先（realpath）が、`~/.ssh`・`~/.gnupg`・`~/.aws`・`~/.netrc`・`~/.config/gh`・`~/.codex`・`~/.claude/.credentials*`・Server のデータと設定の置き場の下、または名前が `.env` `.env.*` のファイル（場所を問わない） | — |
+| 必ず訊く `secret` | Read・Grep・Glob の先と Bash の語の先（realpath）が、`~/.ssh`・`~/.gnupg`・`~/.aws`・`~/.netrc`・`~/.npmrc`・`~/.git-credentials`・`~/.docker/config.json`・`~/.kube/`・`~/.config/gh`・`~/.codex`・`~/.claude/.credentials*`・`/proc/*/environ`・`/proc/*/cmdline`・Server のデータと設定の置き場の下、または名前が `.env` `.env.*` `.envrc` `*.pem` `*.key` `id_*` のファイル（場所を問わない）。再帰で読む物（`grep -r`・`rg`・`find`・`du -a`・`ls -R`・`tree`・Grep・Glob・途中の階層のグロブ）は、先が上の置き場の祖先（`~`・`~/.config`・`/` など）でも当たる | — |
 | 必ず訊く `exec` | 読むだけに見えて任意実行になる口: `git -c …`・`git --exec-path=…`・`find` の `-exec` `-execdir` `-ok` `-okdir` `-fprint` `-fprintf` `-fls`・`rg --pre` | — |
 | 必ず訊く `self` | 語の先（realpath）が Server のデータ・設定・ソケットの置き場の下（コードの置き場は含めない。自分自身の開発は普通の作業）・`san` の `approve` `deny` `answer` `project` `device`・自分の待ち受け（`127.0.0.1:<port>`・`localhost:<port>`・ソケットのパス）を含む命令（`curl` など） | — |
 | 必ず訊く `destroy` | `rm` の再帰（`-r` `-R` `--recursive`。`-rf` などの束ねた形も）・`git reset --hard`・`git clean -f`・`find … -delete`・SQL の `DROP` `TRUNCATE` | 全部 |
@@ -247,6 +247,8 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 ### 5.4 許可の組（`policy`）と、保存で断る物
 - 形は `Policy`（§3.2）。`bash_allow` は「命令 + 副コマンド」の接頭辞（例 `npm test`・`npm run check`）で、§5.2 の 3 で読んだ後の語の並びと比べる（文字列の頭の一致ではない）。`tools_allow` は道具の名前そのまま（例 `WebFetch`）
 - **422 で断る**（A7・A8）: 空・`*` ／ 必ず訊く型に当たる項目 ／ **必ず訊く型の接頭辞になる項目**（`git`・`gh`・`gh pr`・`gh api`・`npm`・`pnpm`・`yarn`・`docker`・`systemctl`・`loginctl`・`tailscale`・`rm`・`find`・`san` など、語を足すと必ず訊く型に届く物）／ 包みとシェル（`sudo` `env` `xargs` `bash` `sh` `zsh` `eval` `nohup` `time` `timeout` `nice` `command` `exec`）で始まる項目 ／ `tools_allow` の `Bash`・`Edit`・`Write`・`NotebookEdit`（丸ごとの許可）と、必ず訊く型に当たる `mcp__*` の名前
+- **設計の限界**: cwd の中の Edit は通すので、`package.json` の scripts を書き換えてから許可済みの `npm test` を走らせれば任意の命令に届く
+- 許可の組に実行系（`npm run`・`node`・`make` など）を入れるのは、その作業フォルダを信頼する事と同じ（#26 で承認カードと許可の組の画面に出す）
 ### 5.5 必ず訊く型を外せなくする守り（S5）
 1. 表はコードの定数。設定ファイル・DB・API から読まない。判定は必ず訊く型が先なので、`policy` に何が入っていても（DB に直に書かれても）通らない。保存の 422（§5.4）は 2 枚目
 2. **基盤の側の設定で先に通ってしまう道を塞ぐ**: Claude Code の allow の規則に当たる呼び出しは `canUseTool` に来ない【推: 型の `allowedTools` の説明】。この機械の user の設定には、必ず訊く型に当たる allow が 1 件在る【確: 2026-12-15 に見た】。`TurnSpec.forceAsk`（= `Gate.mustAsk`）が true の呼び出しを、アダプタが必ず permission_request にする

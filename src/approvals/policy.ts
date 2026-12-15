@@ -2,7 +2,7 @@
 // 判定は必ず訊く型が先なので、ここは 2 枚目の守り。DB に直に書かれた項目も、判定の前に effectivePolicy で落とす。
 import { CoreError } from "../core/store.ts";
 import type { Policy } from "../ports.ts";
-import { BLANKET_TOOLS, judge, policyWords, WRAPPER_NAMES, type RuleEnv } from "./rules.ts";
+import { DEPLOY_WORDS, isBlanketTool, itemShapeProblem, judge, parseBash, policyWords, type RuleEnv } from "./rules.ts";
 
 // 項目そのものを判定に掛けるときの作業場所（在らなくてよい。相対の語はこの下に置かれる）
 const PROBE_CWD = "/san-policy-probe";
@@ -40,10 +40,12 @@ function bashItemCheck(item: string, env: RuleEnv): string | null {
   if (/[*?[\]]/.test(item)) return `「${item}」: * などのグロブは使えない`;
   const words = policyWords(item);
   if (!words) return `「${item}」: 1 つの命令の語だけを書く（区切り・リダイレクト・変数・VAR=値 は使えない）`;
-  if (WRAPPER_NAMES.includes(words[0]!)) return `「${item}」: 包みとシェル（${words[0]}）で始まる項目は使えない`;
+  const shape = itemShapeProblem(words);
+  if (shape) return `「${item}」: ${shape}`;
+  if (parseBash(item)[0]!.words.length !== words.length) return `「${item}」: 大域オプション（-C・-R など）は書かない`;
   const quoted = words.map((w) => `'${w.replace(/'/g, "'\\''")}'`).join(" ");
   if (mustOf(quoted, env)) return `「${item}」: 必ず訊く型に当たる`;
-  for (const tail of TAILS) {
+  for (const tail of [...TAILS, ...DEPLOY_WORDS.map((w) => [w, "x"])]) {
     if (mustOf(`${quoted} ${tail.map((t) => `'${t}'`).join(" ")}`, env)) return `「${item}」: 語を足すと必ず訊く型に届く（${tail.join(" ")}）`;
   }
   return null;
@@ -53,8 +55,9 @@ function bashItemCheck(item: string, env: RuleEnv): string | null {
 export function toolItemProblem(name: unknown, env: RuleEnv): string | null {
   if (typeof name !== "string" || name.trim() === "") return "空の項目";
   if (name.includes("*")) return `「${name}」: * は使えない`;
-  if (BLANKET_TOOLS.includes(name)) return `「${name}」: 丸ごとの許可はできない`;
-  if (judge({ cwd: PROBE_CWD, policy: {}, tool: name, input: {} }, env).must) return `「${name}」: 必ず訊く型に当たる`;
+  if (isBlanketTool(name)) return `「${name}」: 丸ごとの許可・命令を受ける道具は許せない`;
+  if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(name)) return `「${name}」: 道具の名前でない`;
+  if (name.startsWith("mcp__") && judge({ cwd: PROBE_CWD, policy: {}, tool: name, input: {} }, env).must) return `「${name}」: 必ず訊く型に当たる`;
   return null;
 }
 
