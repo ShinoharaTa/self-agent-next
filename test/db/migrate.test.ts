@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { after, test } from "node:test";
 import { openLedger } from "../../src/db/open.ts";
-import { currentVersion, listMigrations } from "../../src/db/migrate.ts";
+import { currentVersion, listMigrations, migrate } from "../../src/db/migrate.ts";
 import { newId } from "../../src/lib/id.ts";
 import { makeTmpDir, openTmpDb, type TmpDir } from "../helpers/tmp-db.ts";
 
@@ -161,4 +163,79 @@ test("id は接頭辞 + 36 進の時刻 9 桁 + 乱数 8 桁で、[a-z0-9] だ�
   assert.match(id, /^sv[a-z0-9]{17}$/);
   assert.equal(parseInt(id.slice(2, 11), 36), Date.UTC(2026, 11, 15));
   assert.notEqual(newId("t", 1), newId("t", 1));
+  assert.match(newId("b"), /^b[a-z0-9]{17}$/); // boot_id
+
+});
+
+function mode(p: string): number {
+  return statSync(p).mode & 0o777;
+}
+
+test("DB の版がコードより新しければ、何もせずに例外（版の数だけを出す）", () => {
+  const d = tmp();
+  const db = openLedger(d.ledger);
+  db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (5, 'future', 1)").run();
+  db.close();
+  assert.throws(() => openLedger(d.ledger), (e: Error) => e.message === "台帳の版 5 がコードの版 1 より新しい");
+  assert.deepEqual(backups(d), []);
+});
+
+test("置き場は 0700、台帳・-wal・-shm・控えは 0600", () => {
+  const d = tmp();
+  const ledger = join(d.dir, "data", "ledger.sqlite");
+  openLedger(ledger).close();
+  const dir = migrationsWith(d, { "002-test.sql": "CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;" });
+  const db = openLedger(ledger, { dir });
+  assert.equal(mode(join(d.dir, "data")), 0o700);
+  for (const f of readdirSync(join(d.dir, "data"))) assert.equal(mode(join(d.dir, "data", f)), 0o600, f);
+  assert.ok(readdirSync(join(d.dir, "data")).some((f) => f.endsWith(".bak")));
+  assert.ok(readdirSync(join(d.dir, "data")).some((f) => f.endsWith("-wal")));
+  db.close();
+});
+
+test("書き込みのロックが取れなければ、控えを作らずに例外", () => {
+  const d = tmp();
+  openLedger(d.ledger).close();
+  const holder = new DatabaseSync(d.ledger);
+  holder.exec("BEGIN IMMEDIATE");
+  const db = new DatabaseSync(d.ledger);
+  db.exec("PRAGMA busy_timeout = 0");
+  const dir = migrationsWith(d, { "002-test.sql": "CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;" });
+  assert.throws(() => migrate(db, d.ledger, { dir }), /002-test の前に書き込みのロックを取れない/);
+  assert.deepEqual(backups(d), []);
+  holder.exec("ROLLBACK");
+  holder.close();
+  db.close();
+});
+
+test("控えには、開いたままの接続が書いて WAL にだけ在る行も入る", () => {
+  const d = tmp();
+  const writer = openLedger(d.ledger);
+  writer.exec("PRAGMA wal_autocheckpoint = 0");
+  const sv = seedServer(writer); // 閉じないので本体に写されず WAL に残る
+  assert.ok(statSync(d.ledger + "-wal").size > 0);
+  const dir = migrationsWith(d, { "002-test.sql": "CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;" });
+  openLedger(d.ledger, { dir }).close();
+  const [name] = backups(d);
+  const bak = new DatabaseSync(join(d.dir, name!), { readOnly: true });
+  assert.deepEqual(bak.prepare("SELECT id FROM servers").all().map((r) => r.id), [sv]);
+  bak.close();
+  writer.close();
+});
+
+test("busy_timeout は WAL に切り替える前に効く（他のプロセスの読み取りが外れるまで待って WAL になる）", async () => {
+  const d = tmp();
+  const plain = new DatabaseSync(d.ledger); // まだ WAL でない DB
+  plain.exec("CREATE TABLE t (x INTEGER) STRICT; INSERT INTO t VALUES (1)");
+  plain.close();
+  // 別のプロセスが読み取りのロックを 300ms 持つ
+  const code = `const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(process.argv[1]);
+    db.exec("BEGIN"); db.prepare("SELECT * FROM t").all(); console.log("locked");
+    setTimeout(() => { db.exec("COMMIT"); db.close(); }, 300);`;
+  const child = spawn(process.execPath, ["-e", code, d.ledger], { stdio: ["ignore", "pipe", "inherit"] });
+  await once(child.stdout, "data");
+  const db = openLedger(d.ledger, { dir: migrationsWith(d, {}) });
+  assert.equal(db.prepare("PRAGMA journal_mode").get()!.journal_mode, "wal");
+  db.close();
+  await once(child, "exit");
 });

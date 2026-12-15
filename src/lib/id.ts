@@ -2,8 +2,8 @@
 // 機械をまたいでも衝突しないよう、時刻に乱数を足す。
 import { randomInt } from "node:crypto";
 
-// 接頭辞: sv = Server・p = プロジェクト・s = セッション・t = ターン・a = 承認・n = 知らせ・d = 端末
-export type IdPrefix = "sv" | "p" | "s" | "t" | "a" | "n" | "d";
+// 接頭辞: sv = Server・p = プロジェクト・s = セッション・t = ターン・a = 承認・n = 知らせ・d = 端末・b = 起動（boot_id）
+export type IdPrefix = "sv" | "p" | "s" | "t" | "a" | "n" | "d" | "b";
 
 const RANDOM_SPACE = 36 ** 8;
 

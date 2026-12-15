@@ -1,6 +1,6 @@
 // 設定（docs/design/m1-core.md §8）。項目はここで全部を一度に決め、後の issue は足さない。知らない鍵はエラー。
 // エラーの文には鍵の名前だけを出し、値（webhook_url など）を出さない。
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { refuseUnderClaudeDir } from "./paths.ts";
 
@@ -61,6 +61,21 @@ function int(obj: Obj, key: string, where: string, def: number, min: number, max
   return v;
 }
 
+// 空か https:// の URL（webhook_url）。origin は加えてパス・問い・断片が無い事（public_origin）。
+function httpsUrl(obj: Obj, key: string, originOnly: boolean): string {
+  const v = str(obj, key, "", "");
+  if (v === "") return v;
+  let u: URL;
+  try {
+    u = new URL(v);
+  } catch {
+    fail(key, "URL でない");
+  }
+  if (u.protocol !== "https:") fail(key, "https:// でない");
+  if (originOnly && u.origin !== v) fail(key, "origin でない（パスを付けない）");
+  return v;
+}
+
 function sub(obj: Obj, key: string): Obj {
   const v = key in obj ? obj[key] : {};
   if (!isObj(v)) fail(key, "オブジェクトでない");
@@ -98,37 +113,49 @@ export function parseConfig(raw: unknown): Config {
 
   const scopeRaw = sub(raw, "scope");
   refuseUnknown(scopeRaw, Object.keys(DEFAULTS.scope), "scope.");
+  const memory_max = str(scopeRaw, "memory_max", "scope.", DEFAULTS.scope.memory_max);
+  if (!/^(?:[1-9]\d*[KMG]|infinity)$/.test(memory_max)) fail("scope.memory_max", "systemd の書式（数字 + K/M/G か infinity）でない");
 
   return {
     server_name,
     port: int(raw, "port", "", DEFAULTS.port, 1, 65535),
     owner_login: str(raw, "owner_login", "", DEFAULTS.owner_login),
-    public_origin: str(raw, "public_origin", "", DEFAULTS.public_origin),
+    public_origin: httpsUrl(raw, "public_origin", true),
     timezone,
-    approval_timeout_min: int(raw, "approval_timeout_min", "", DEFAULTS.approval_timeout_min, 1, 24 * 60),
+    approval_timeout_min: int(raw, "approval_timeout_min", "", DEFAULTS.approval_timeout_min, 1, 20),
     accounts,
-    webhook_url: str(raw, "webhook_url", "", DEFAULTS.webhook_url),
+    webhook_url: httpsUrl(raw, "webhook_url", false),
     claude: {
       disable_hooks,
       model: strOrNull(claudeRaw, "model", "claude.", DEFAULTS.claude.model),
       effort: strOrNull(claudeRaw, "effort", "claude.", DEFAULTS.claude.effort),
     },
     scope: {
-      memory_max: str(scopeRaw, "memory_max", "scope.", DEFAULTS.scope.memory_max),
+      memory_max,
       tasks_max: int(scopeRaw, "tasks_max", "scope.", DEFAULTS.scope.tasks_max, 1, 1_000_000),
     },
   };
 }
 
-// path は paths.ts の resolvePaths().config。~/.claude の下なら読まずに断る。
+// path は paths.ts の resolvePaths().config。~/.claude の下・group / other から読める物は読まずに断る。
 export function loadConfig(path: string, home: string = homedir()): Config {
   refuseUnderClaudeDir("設定", path, home);
+  let text: string;
+  try {
+    if ((statSync(path).mode & 0o077) !== 0) {
+      throw new Error("設定のファイルが group / other から読めます。chmod 600 で直してください");
+    }
+    text = readFileSync(path, "utf8");
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === undefined) throw e;
+    throw new Error(`設定を読めません: ${code === "ENOENT" ? "ファイルが無い" : `読めない（${code}）`}`);
+  }
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
-  } catch (e) {
-    const why = (e as NodeJS.ErrnoException).code === "ENOENT" ? "ファイルが無い" : "JSON として読めない";
-    throw new Error(`設定を読めません: ${why}`);
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error("設定を読めません: JSON として読めない");
   }
   return parseConfig(raw);
 }

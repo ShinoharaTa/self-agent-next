@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { loadConfig, parseConfig } from "../src/config.ts";
@@ -60,12 +60,52 @@ test("型の違い・必須の欠けはエラーで、値を文に出さない",
 
 test("ファイルから読む。無い・JSON でない・~/.claude の下はエラー", () => {
   const file = join(tmp.dir, "config.json");
-  writeFileSync(file, JSON.stringify({ server_name: "n100" }));
+  writeFileSync(file, JSON.stringify({ server_name: "n100" }), { mode: 0o600 });
   assert.equal(loadConfig(file, home).server_name, "n100");
   assert.throws(() => loadConfig(join(tmp.dir, "none.json"), home), /ファイルが無い/);
-  writeFileSync(join(tmp.dir, "bad.json"), "{");
+  writeFileSync(join(tmp.dir, "bad.json"), "{", { mode: 0o600 });
   assert.throws(() => loadConfig(join(tmp.dir, "bad.json"), home), /JSON として読めない/);
   const under = join(home, ".claude", "config.json");
   writeFileSync(under, JSON.stringify({ server_name: "n100" }));
   assert.throws(() => loadConfig(under, home), /設定 を ~\/.claude の下に置けません/);
+});
+
+test("approval_timeout_min は 1〜20（§5.6）", () => {
+  assert.equal(parseConfig({ server_name: "n", approval_timeout_min: 1 }).approval_timeout_min, 1);
+  assert.equal(parseConfig({ server_name: "n", approval_timeout_min: 20 }).approval_timeout_min, 20);
+  assert.throws(() => parseConfig({ server_name: "n", approval_timeout_min: 0 }), /approval_timeout_min/);
+  assert.throws(() => parseConfig({ server_name: "n", approval_timeout_min: 21 }), /approval_timeout_min/);
+});
+
+test("group / other から読める設定は断り、直し方だけを出す（パスは出さない）", () => {
+  const file = join(tmp.dir, "open.json");
+  writeFileSync(file, JSON.stringify({ server_name: "n100" }));
+  chmodSync(file, 0o640);
+  assert.throws(() => loadConfig(file, home), (e: Error) => /chmod 600/.test(e.message) && !e.message.includes(tmp.dir));
+  chmodSync(file, 0o600);
+  assert.equal(loadConfig(file, home).server_name, "n100");
+});
+
+test("ENOENT 以外の読み込みエラーは「読めない」の文", () => {
+  // フォルダを設定として読むと EISDIR（root で動くと EACCES が出ないので、権限でなく種類で起こす）
+  const dir = join(tmp.dir, "conf-dir");
+  mkdirSync(dir, { mode: 0o700 });
+  assert.throws(() => loadConfig(dir, home), (e: Error) => /設定を読めません: 読めない（EISDIR）/.test(e.message) && !e.message.includes(tmp.dir));
+});
+
+test("webhook_url・public_origin は空か https、memory_max は systemd の書式", () => {
+  const ok = parseConfig({
+    server_name: "n", webhook_url: "https://example.invalid/hook/x", public_origin: "https://example.invalid:9445",
+    scope: { memory_max: "512M" },
+  });
+  assert.equal(ok.public_origin, "https://example.invalid:9445");
+  assert.equal(parseConfig({ server_name: "n", scope: { memory_max: "infinity" } }).scope.memory_max, "infinity");
+  assert.throws(() => parseConfig({ server_name: "n", webhook_url: "http://example.invalid/x" }), /webhook_url/);
+  assert.throws(() => parseConfig({ server_name: "n", webhook_url: "not a url" }), /webhook_url/);
+  assert.throws(() => parseConfig({ server_name: "n", public_origin: "https://example.invalid:9445/" }), /public_origin/);
+  assert.throws(() => parseConfig({ server_name: "n", public_origin: "https://example.invalid/app" }), /public_origin/);
+  assert.throws(() => parseConfig({ server_name: "n", public_origin: "http://example.invalid" }), /public_origin/);
+  for (const bad of ["2", "2GB", "0G", "-1G", "1T", "Infinity", ""]) {
+    assert.throws(() => parseConfig({ server_name: "n", scope: { memory_max: bad } }), /scope\.memory_max/, bad);
+  }
 });

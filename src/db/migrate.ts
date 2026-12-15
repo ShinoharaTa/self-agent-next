@@ -1,9 +1,9 @@
 // 追記式の移行（docs/design/m1-core.md §1）。migrations/NNN-名前.sql を番号順に、1 版 = 1 トランザクションで当てる。
-// 版を上げる前に VACUUM INTO で控えを取る（版 0 = 新規は取らない）。失敗したらロールバックして投げる（DB は元の版・控えは残る）。
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+// 版を上げる前に、書き込みのロックを取ってから VACUUM INTO で控え（0600）を取る（版 0 = 新規は取らない）。失敗したらロールバックして投げる（DB は元の版・控えは残る）。
+import { chmodSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 
 export const MIGRATIONS_DIR = fileURLToPath(new URL("./migrations/", import.meta.url));
 
@@ -44,18 +44,46 @@ export function backupPath(dbPath: string, version: number, now: number): string
 
 export type MigrateOptions = { dir?: string; now?: () => number };
 
-// 当てた移行の版を返す（何もしなければ空）。
+// 移行の前の控え。書き込みのロックは呼ぶ側が持っている（同じ接続では VACUUM できないので、読むだけの別の接続で取る）。
+function backup(dbPath: string, version: number, now: number): void {
+  const p = backupPath(dbPath, version, now);
+  const reader = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    reader.prepare("VACUUM INTO ?").run(p);
+  } catch (e) {
+    rmSync(p, { force: true });
+    throw e;
+  } finally {
+    reader.close();
+  }
+  chmodSync(p, 0o600);
+}
+
+// 当てた移行の版を返す（何もしなければ空）。DB の版がコードより新しければ何もせずに投げる。
 export function migrate(db: DatabaseSync, dbPath: string, opts: MigrateOptions = {}): number[] {
   const now = opts.now ?? Date.now;
+  const migrations = listMigrations(opts.dir);
+  const latest = migrations.at(-1)?.version ?? 0;
+  const start = currentVersion(db);
+  if (start > latest) throw new Error(`台帳の版 ${start} がコードの版 ${latest} より新しい`);
   const applied: number[] = [];
-  for (const m of listMigrations(opts.dir)) {
-    const from = currentVersion(db);
-    if (m.version <= from) continue;
-    if (from > 0 && dbPath !== ":memory:") db.prepare("VACUUM INTO ?").run(backupPath(dbPath, from, now()));
-    const sql = readFileSync(m.file, "utf8");
-    db.exec("BEGIN IMMEDIATE");
+  for (const m of migrations) {
+    if (m.version <= start) continue;
+    // ロックを取れてから控え → 移行。取れなければ控えを作らずに投げる
     try {
-      db.exec(sql);
+      db.exec("BEGIN IMMEDIATE");
+    } catch (e) {
+      throw new Error(`移行 ${String(m.version).padStart(3, "0")}-${m.name} の前に書き込みのロックを取れない`, { cause: e });
+    }
+    let from = 0;
+    try {
+      from = currentVersion(db);
+      if (m.version <= from) {
+        db.exec("COMMIT");
+        continue;
+      }
+      if (from > 0 && dbPath !== ":memory:") backup(dbPath, from, now());
+      db.exec(readFileSync(m.file, "utf8"));
       db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").run(m.version, m.name, now());
       db.exec("COMMIT");
     } catch (e) {

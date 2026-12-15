@@ -5,7 +5,7 @@
 
 ## 1. 台帳（SQLite。11 表。全部を #16 の移行 `001-m1.sql` 1 本で作る）
 共通: `STRICT`・`PRAGMA journal_mode=WAL`・`foreign_keys=ON`・`busy_timeout=5000`。時刻は UTC の ms（INTEGER）。JSON は TEXT。
-id は TEXT で `<接頭辞><ms の 36 進 9 桁><乱数 36 進 8 桁>`（`[a-z0-9]` だけ。接頭辞: sv p s t a n d）。機械をまたいでも衝突しない（M3 でホームに写せる）。
+id は TEXT で `<接頭辞><ms の 36 進 9 桁><乱数 36 進 8 桁>`（`[a-z0-9]` だけ。接頭辞: sv p s t a n d b（起動））。機械をまたいでも衝突しない（M3 でホームに写せる）。
 M3 のために `server_id` を projects・sessions・approvals・quotas・notices・audit に持つ。turns・lines は session から辿る（本文はホームに上げない。arch §6.2）。
 ```
 記法: 型の無い列は TEXT ／ int = INTEGER ／ ! = NOT NULL ／ PK = PRIMARY KEY ／ →x = REFERENCES x(id) ／ in(…) = CHECK(列 IN (…))
