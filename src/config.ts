@@ -3,7 +3,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { refuseUnderClaudeDir } from "./paths.ts";
-import { ROUTE_NAMES } from "./runtime/claude/settings-guard.ts";
+import { LOCKED_NAMES } from "./runtime/claude/settings-guard.ts";
 
 export type Config = {
   server_name: string;
@@ -111,9 +111,14 @@ export function parseConfig(raw: unknown): Config {
   refuseUnknown(claudeRaw, Object.keys(DEFAULTS.claude), "claude.");
   const disable_hooks = "disable_hooks" in claudeRaw ? claudeRaw.disable_hooks : DEFAULTS.claude.disable_hooks;
   if (typeof disable_hooks !== "boolean") fail("claude.disable_hooks", "真偽値でない");
-  const env_allow = "env_allow" in claudeRaw ? claudeRaw.env_allow : DEFAULTS.claude.env_allow;
-  if (!Array.isArray(env_allow) || env_allow.some((n) => typeof n !== "string" || n === "")) fail("claude.env_allow", "空でない文字列の並びでない");
-  for (const n of env_allow as string[]) if (ROUTE_NAMES.includes(n)) fail("claude.env_allow", `${n} は認証と行き先の名前なので入れられない`);
+  const allowRaw = "env_allow" in claudeRaw ? claudeRaw.env_allow : DEFAULTS.claude.env_allow;
+  if (!Array.isArray(allowRaw) || allowRaw.some((n) => typeof n !== "string")) fail("claude.env_allow", "文字列の並びでない");
+  const env_allow = (allowRaw as string[]).map((n) => n.trim());
+  const locked = new Set(LOCKED_NAMES.map((n) => n.toUpperCase()));
+  for (const n of env_allow) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(n)) fail("claude.env_allow", "環境変数の名前（英数字と _）でない物が在る");
+    if (locked.has(n.toUpperCase())) fail("claude.env_allow", `${n} は認証・行き先・置き場の名前なので入れられない`);
+  }
 
   const scopeRaw = sub(raw, "scope");
   refuseUnknown(scopeRaw, Object.keys(DEFAULTS.scope), "scope.");
@@ -133,7 +138,7 @@ export function parseConfig(raw: unknown): Config {
       disable_hooks,
       model: strOrNull(claudeRaw, "model", "claude.", DEFAULTS.claude.model),
       effort: strOrNull(claudeRaw, "effort", "claude.", DEFAULTS.claude.effort),
-      env_allow: [...(env_allow as string[])],
+      env_allow,
     },
     scope: {
       memory_max,

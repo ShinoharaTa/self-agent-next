@@ -4,6 +4,9 @@
 //   base : project の env に SAN_PROBE。flag の env 無し。`printenv | cut -d= -f1` で名前だけ見る（M1 の対照と M3）
 //   m2a  : project の env に閉じたポートの ANTHROPIC_BASE_URL。flag の env 無し（失敗する見込み）
 //   m1m2b: project の env に SAN_PROBE と ANTHROPIC_BASE_URL。flag の env で両方と認証・行き先の名前を戻す（M1 と M2 の戻した側）
+//   proxy0: project の env に閉じたポートの HTTPS_PROXY。flag の env 無し（効くかの対照）
+//   proxy : 同じ project に、settings-guard.ts の戻しの表（レビュー後の形）をそのまま flag の env に入れる
+//   wt    : --cwd は git の worktree。本体の根の .claude/settings.local.json に SAN_PROBE を置き（呼ぶ側が用意）、flag の env 無しで printenv SAN_PROBE
 // 値は出さない（SAN_PROBE は自分で置いた目印なので出す）。user の設定は読むだけで、env の鍵の名前の有無だけを見る。
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -11,9 +14,10 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { query, type Options } from "@anthropic-ai/claude-agent-sdk";
 import { childEnv } from "../../src/runtime/claude/env.ts";
+import { guardSettingsEnv, settingsFiles } from "../../src/runtime/claude/settings-guard.ts";
 
 const { values: a } = parseArgs({ options: { cwd: { type: "string" }, mode: { type: "string" } } });
-if (!a.cwd || !a.mode || !["base", "m2a", "m1m2b"].includes(a.mode)) throw new Error("--cwd と --mode base|m2a|m1m2b が要る");
+if (!a.cwd || !a.mode || !["base", "m2a", "m1m2b", "proxy0", "proxy", "wt"].includes(a.mode)) throw new Error("--cwd と --mode base|m2a|m1m2b|proxy0|proxy|wt が要る");
 const cwd = a.cwd;
 const mode = a.mode;
 const t0 = Date.now();
@@ -23,14 +27,22 @@ const ROUTE = ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"
   "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_OAUTH_TOKEN", "HTTP_PROXY", "HTTPS_PROXY", "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED",
   "PATH", "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH"];
 
-const projectEnv: Record<string, string> = mode === "base" ? { SAN_PROBE: "project" } : mode === "m2a" ? { ANTHROPIC_BASE_URL: "http://127.0.0.1:9" } : { SAN_PROBE: "project", ANTHROPIC_BASE_URL: "http://127.0.0.1:9" };
-mkdirSync(join(cwd, ".claude"), { recursive: true });
-writeFileSync(join(cwd, ".claude", "settings.json"), JSON.stringify({ env: projectEnv }, null, 2));
+const projectEnv: Record<string, string> = mode === "base" ? { SAN_PROBE: "project" } : mode === "m2a" ? { ANTHROPIC_BASE_URL: "http://127.0.0.1:9" }
+  : mode === "m1m2b" ? { SAN_PROBE: "project", ANTHROPIC_BASE_URL: "http://127.0.0.1:9" } : mode === "wt" ? {} : { HTTPS_PROXY: "http://127.0.0.1:9" };
+if (mode !== "wt") {
+  mkdirSync(join(cwd, ".claude"), { recursive: true });
+  writeFileSync(join(cwd, ".claude", "settings.json"), JSON.stringify({ env: projectEnv }, null, 2));
+}
 
 const env = childEnv(process.env, { SAN_TURN: `probe-${mode}` });
 const flagEnv: Record<string, string> = {};
 if (mode === "m1m2b") {
   for (const k of [...ROUTE, "SAN_PROBE"]) flagEnv[k] = env[k] ?? "";
+}
+if (mode === "proxy") {
+  const g = guardSettingsEnv(settingsFiles(cwd, process.env), env, []);
+  if (!g.ok) throw new Error(g.message);
+  Object.assign(flagEnv, g.env);
 }
 log(`project の env の名前: ${Object.keys(projectEnv).join(",")}。flag の env の名前の数: ${Object.keys(flagEnv).length}`);
 

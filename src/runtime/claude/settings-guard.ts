@@ -1,50 +1,116 @@
 // 設定ファイルの env を子に届かせない守り（docs/design/m1-core.md §5.5 の 6。issue #38）。
 // settingSources を絞らない（D9）ので、user・project・local の settings.json の env は子の claude に入る【確: m0-results.md「#38」】。
-// ターンを起こす前に 4 つのファイルを読み、在った名前を flag 層の settings.env で「アダプタが子に渡す値」に戻す（flag 層が勝つ【確】）。
+// ターンを起こす前にファイルを読み、在った名前を flag 層の settings.env で「アダプタが子に渡す値」に戻す（flag 層が勝つ【確】）。
 // - 認証と行き先の名前（ROUTE_NAMES）はファイルに無くても常に戻す
+// - 子の置き場の名前（PLACE_NAMES）は、子の環境に在ればその値に戻し、無ければ空で戻さずファイルに在れば断る
 // - user の設定の env の名前で、設定 claude.env_allow に在る物は戻さない（プロジェクト側にも在れば user の値を明示して入れる）
-// - プロジェクト側のファイルに helper の鍵が在る・JSON として読めない → 子を起こさない（文にはファイルの場所と鍵の名前だけ）
-import { existsSync, readFileSync } from "node:fs";
+// - プロジェクト側のファイルに HELPER_KEYS の鍵が在る・読めない → 子を起こさない（文にはファイルの場所と鍵の名前だけ）
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
-// 認証と行き先を差し替える名前。常に戻す。claude.env_allow に入れられない（config.ts が断る）。
+// 認証と行き先・子の起動に効く名前。子の環境の値（無ければ ""）に常に戻す。""で戻してもサブスクのまま通る【確】。
 export const ROUTE_NAMES: readonly string[] = [
-  "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS",
-  "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
-  "CLAUDE_CODE_OAUTH_TOKEN", "HTTP_PROXY", "HTTPS_PROXY", "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED",
-  "PATH", "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH",
+  "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_UNIX_SOCKET",
+  "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_FOUNDRY_API_KEY",
+  "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_OAUTH_TOKEN",
+  "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+  "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "SSL_CERT_FILE", "SSL_CERT_DIR",
+  "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "ENV",
 ];
 
-// プロジェクト側のファイルに在れば子を起こさない鍵（命令を走らせて認証や送り先の値を作る物）。user の設定の物は断らない。
-export const HELPER_KEYS: readonly string[] = ["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper"];
+// 子の置き場を決める名前。"" で戻すと壊れるので、子の環境に無ければ戻さず、設定ファイルに在れば断る。
+export const PLACE_NAMES: readonly string[] = ["PATH", "HOME", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR"];
 
-export type SettingsFiles = { user: string; project: string[] };
+// claude.env_allow に入れられない名前（config.ts が大文字小文字を無視して比べる）
+export const LOCKED_NAMES: readonly string[] = [...ROUTE_NAMES, ...PLACE_NAMES];
 
-// 読む 4 つ（cwd と git の根が同じなら 3 つ）。user は ${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json。
+// プロジェクト側のファイルに在れば子を起こさない鍵（命令を走らせる・認証や行き先を変える物。SDK の Settings 型から）。user の設定の物は断らない。
+export const HELPER_KEYS: readonly string[] = [
+  "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper",
+  "customHeadersHelper", "proxyAuthHelper", "gcpAuthRefresh", "processWrapper", "policyHelper",
+  "fileSuggestion", "statusLine", "subagentStatusLine", "sshHostCommands",
+  "forceLoginMethod", "forceLoginGatewayUrl", "gatewayInternalNetworks",
+];
+
+const MAX_BYTES = 1024 * 1024;
+
+export type SettingsFiles = { user: string; project: string[]; refuse?: string };
+
+// .git がファイル（worktree）のとき、その中の gitdir: から本体の根を解く。commondir が無ければ（submodule など）worktree の根だけ。
+function mainRootOf(gitFile: string): string | null {
+  const text = readSmall(gitFile);
+  if (text === null || text === "absent") return null;
+  const m = /^gitdir:\s*(.+?)\s*$/m.exec(text);
+  if (!m) return null;
+  const gitdir = resolve(dirname(gitFile), m[1]!);
+  const common = readSmall(join(gitdir, "commondir"));
+  if (common === null) return null;
+  if (common === "absent") return dirname(gitFile);
+  return dirname(resolve(gitdir, common.trim()));
+}
+
+// 読む物: user・<cwd>/.claude の 2 つ・git の根の settings.local.json（worktree なら本体の根の物も）。cwd は実体に直してから辿る。
 export function settingsFiles(cwd: string, parentEnv: Record<string, string | undefined>, home: string = homedir()): SettingsFiles {
-  const project = [join(cwd, ".claude", "settings.json"), join(cwd, ".claude", "settings.local.json")];
-  for (let d = cwd; ; d = dirname(d)) {
-    if (existsSync(join(d, ".git"))) {
-      if (d !== cwd) project.push(join(d, ".claude", "settings.local.json"));
+  let real = cwd;
+  try {
+    real = realpathSync(cwd);
+  } catch {}
+  const project = [join(real, ".claude", "settings.json"), join(real, ".claude", "settings.local.json")];
+  const user = join(parentEnv.CLAUDE_CONFIG_DIR || join(home, ".claude"), "settings.json");
+  const add = (root: string) => {
+    const f = join(root, ".claude", "settings.local.json");
+    if (!project.includes(f)) project.push(f);
+  };
+  for (let d = real; ; d = dirname(d)) {
+    const git = join(d, ".git");
+    let st;
+    try {
+      st = statSync(git);
+    } catch {
+      st = null;
+    }
+    if (st) {
+      add(d);
+      if (!st.isDirectory()) {
+        const main = mainRootOf(git);
+        if (main === null) return { user, project, refuse: `git の ${git} を読めないので、子を起こさない` };
+        add(main);
+      }
       break;
     }
     if (dirname(d) === d) break;
   }
-  return { user: join(parentEnv.CLAUDE_CONFIG_DIR || join(home, ".claude"), "settings.json"), project };
+  return { user, project };
+}
+
+// 通常ファイル（symlink は実体）で 1MiB 以下の物だけ読む。無い → "absent"、読めない・FIFO・フォルダ・大きすぎる → null。
+// O_NONBLOCK で開いてから fstat で確かめる（FIFO で固まらない・確かめた物と読む物が同じ）。
+function readSmall(path: string): string | null | "absent" {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? "absent" : null;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_BYTES) return null;
+    return readFileSync(fd, "utf8");
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 type Read = { found: false } | { found: true; obj: Record<string, unknown> } | { found: true; obj: null };
 
 function readSettings(path: string): Read {
-  let text: string;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return { found: false };
-    return { found: true, obj: null };
-  }
+  const text = readSmall(path);
+  if (text === "absent") return { found: false };
+  if (text === null) return { found: true, obj: null };
   try {
     const v: unknown = JSON.parse(text);
     if (!v || typeof v !== "object" || Array.isArray(v)) return { found: true, obj: null };
@@ -62,27 +128,41 @@ export type GuardResult = { ok: true; env: Record<string, string> } | { ok: fals
 
 // childEnv はアダプタが子に渡す環境（env.ts の childEnv の結果）。返す env を SDK の settings.env に入れる。
 export function guardSettingsEnv(files: SettingsFiles, childEnv: Record<string, string>, envAllow: readonly string[]): GuardResult {
+  if (files.refuse) return { ok: false, message: files.refuse };
   const projectNames = new Set<string>();
+  const where = new Map<string, string>();   // 名前 → 最初に在ったファイル（PLACE_NAMES を断る文に使う）
   for (const path of files.project) {
     const r = readSettings(path);
     if (!r.found) continue;
-    if (r.obj === null) return { ok: false, message: `プロジェクトの設定ファイル ${path} を JSON として読めないので、子を起こさない` };
+    if (r.obj === null) return { ok: false, message: `プロジェクトの設定ファイル ${path} を読めない（JSON でない・通常のファイルでない・1MiB を超える）ので、子を起こさない` };
     const helpers = HELPER_KEYS.filter((k) => Object.hasOwn(r.obj!, k));
     if (helpers.length) return { ok: false, message: `プロジェクトの設定ファイル ${path} に ${helpers.join("・")} が在るので、子を起こさない` };
-    for (const k of Object.keys(envOf(r.obj))) projectNames.add(k);
+    for (const k of Object.keys(envOf(r.obj))) {
+      projectNames.add(k);
+      if (!where.has(k)) where.set(k, path);
+    }
   }
   const user = readSettings(files.user);
-  if (user.found && user.obj === null) return { ok: false, message: `user の設定ファイル ${files.user} を JSON として読めないので、子を起こさない` };
+  if (user.found && user.obj === null) return { ok: false, message: `user の設定ファイル ${files.user} を読めない（JSON でない・通常のファイルでない・1MiB を超える）ので、子を起こさない` };
   const userEnv = user.found && user.obj ? envOf(user.obj) : {};
+  for (const k of Object.keys(userEnv)) if (!where.has(k)) where.set(k, files.user);
 
-  const allow = new Set(envAllow.filter((n) => !ROUTE_NAMES.includes(n)));
-  const back = (name: string) => childEnv[name] ?? "";
-  const env: Record<string, string> = {};
+  // 子の環境に無い置き場の名前がファイルに在れば断る（"" で戻すと子の置き場が壊れる）
+  for (const name of PLACE_NAMES) {
+    const file = where.get(name);
+    if (file && !Object.hasOwn(childEnv, name)) return { ok: false, message: `設定ファイル ${file} の env に ${name} が在り、戻す値が無いので、子を起こさない` };
+  }
+
+  const locked = new Set(LOCKED_NAMES.map((n) => n.toUpperCase()));
+  const allow = new Set(envAllow.filter((n) => !locked.has(n.toUpperCase())));
+  const back = (name: string) => (Object.hasOwn(childEnv, name) ? childEnv[name]! : "");
+  const env: Record<string, string> = Object.create(null);   // __proto__ などの名前も普通の鍵として持つ
   for (const name of Object.keys(userEnv)) {
     if (!allow.has(name)) env[name] = back(name);
     else if (projectNames.has(name)) env[name] = String(userEnv[name]);   // プロジェクトが上書きできないように user の値を明示する
   }
   for (const name of projectNames) if (!(allow.has(name) && Object.hasOwn(userEnv, name))) env[name] = back(name);
   for (const name of ROUTE_NAMES) env[name] = back(name);
+  for (const name of PLACE_NAMES) if (Object.hasOwn(childEnv, name)) env[name] = childEnv[name]!;
   return { ok: true, env };
 }

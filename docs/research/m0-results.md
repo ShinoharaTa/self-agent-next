@@ -311,3 +311,16 @@
 
 - 設計への意味: §5.5 の 6 の (a)(b) は「戻す」のまま作る（「在れば断る」に倒す要は無い）。(c) の helper は戻せない（env でない）ので、在れば断る
 - 空の値の `""` は「在るが空」として子に入る。`ANTHROPIC_*` が空でも Claude Code はサブスクの認証で動く【確】
+
+## レビューの後の追試（PR #44。同じスクリプトに `proxy0`・`proxy`・`wt` を足した）
+
+- 版・認証・起こし方は上と同じ。作業フォルダは `mktemp -d` の一時フォルダ（worktree の試しは、その中に `git init` した本体と `git worktree add` した worktree）。終わった後に消した
+- `proxy` は `settings-guard.ts` の表（レビュー後の形: 常に戻す 30 の名前・置き場の名前は子に在る物だけ・user の env の名前 2 つ）をそのまま flag の env に入れた。user の設定は読むだけ
+
+| 試し | 中身 | 結果 | `num_turns` |
+|---|---|---|---|
+| proxy0 | project の env に閉じたポートの `HTTPS_PROXY`。flag の env 無し | **効く**。`api_retry` が続き、120 秒で止めた | 0 |
+| proxy | 同じ project に、戻しの表（34 の名前）を flag の env で | **通る**。`success`・`apiKeySource=none`。project の `HTTPS_PROXY` は残らなかった（起動の時に 1 回読む物も flag の値になっている）。`SSL_CERT_FILE` などを空で入れても TLS は壊れない | 2 |
+| wt | cwd は worktree。本体の根の `.claude/settings.local.json` に `SAN_PROBE`。flag の env 無し | **入る**。子の `printenv SAN_PROBE` が本体の根の値を返した | 2 |
+
+- 設計への意味: プロキシ・証明書の名前も「戻す」のまま（「在れば断る」に倒す要は無い）。worktree では本体の根の `settings.local.json` も読む（§5.5 の 6）

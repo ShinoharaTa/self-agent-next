@@ -51,6 +51,11 @@ test("claude.env_allow: 名前の並びを受ける。認証と行き先の名�
   assert.throws(() => parseConfig({ server_name: "n", claude: { env_allow: "X" } }), /claude\.env_allow/);
   assert.throws(() => parseConfig({ server_name: "n", claude: { env_allow: [1] } }), /claude\.env_allow/);
   assert.throws(() => parseConfig({ server_name: "n", claude: { env_allow: [""] } }), /claude\.env_allow/);
+  assert.deepEqual(parseConfig({ server_name: "n", claude: { env_allow: [" MY_TOOL_HOME "] } }).claude.env_allow, ["MY_TOOL_HOME"]);
+  for (const name of [" https_proxy ", "anthropic_base_url", "Home", "CLAUDE_CONFIG_DIR", "BASH_ENV", "ANTHROPIC_FOUNDRY_API_KEY"]) {
+    assert.throws(() => parseConfig({ server_name: "n", claude: { env_allow: [name] } }), /claude\.env_allow が不正です: .* は認証/, name);
+  }
+  for (const name of ["A-B", "1X", "A B", "X=1"]) assert.throws(() => parseConfig({ server_name: "n", claude: { env_allow: [name] } }), /環境変数の名前/, name);
 });
 
 test("型の違い・必須の欠けはエラーで、値を文に出さない", () => {

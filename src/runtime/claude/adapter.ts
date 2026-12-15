@@ -146,7 +146,7 @@ export class ClaudeRuntime implements Runtime {
   readonly #scopes: Scopes;
   readonly #limits: ScopeLimits;
   readonly #disableHooks: boolean;
-  readonly #envAllow: readonly string[];
+  readonly envAllow: readonly string[];            // 設定の claude.env_allow（main.ts の配線をテストが見る）
   readonly #parentEnv: Record<string, string | undefined>;
   readonly #append: string;
   readonly #query: QueryFn;
@@ -159,7 +159,7 @@ export class ClaudeRuntime implements Runtime {
     this.#scopes = o.scopes;
     this.#limits = o.limits;
     this.#disableHooks = o.disableHooks ?? true;
-    this.#envAllow = o.envAllow ?? [];
+    this.envAllow = o.envAllow ?? [];
     this.#parentEnv = o.parentEnv ?? process.env;
     this.#append = o.append ?? APPEND;
     this.#query = o.query ?? sdkQuery;
@@ -293,7 +293,7 @@ export class ClaudeRuntime implements Runtime {
     try {
       if (t.cancelled) throw new Error("ターンが止められた");   // 読み始める前に cancel された
       const env = childEnv(this.#parentEnv, spec.env);
-      const guard = guardSettingsEnv(settingsFiles(spec.cwd, this.#parentEnv), env, this.#envAllow);
+      const guard = guardSettingsEnv(settingsFiles(spec.cwd, this.#parentEnv), env, this.envAllow);
       if (!guard.ok) {   // 子を起こさずに終わる（scope は出来ていないが、止めるのは 1 回の決まりどおり下で呼ぶ）
         chan.push({ type: "error", kind: "runtime", message: guard.message, raw: null });
         await t.stopScope();

@@ -1,9 +1,10 @@
 // 設定ファイルの env の守り（§5.5 の 6）。一時フォルダに設定ファイルを置いて読ませる。
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { guardSettingsEnv, HELPER_KEYS, ROUTE_NAMES, settingsFiles, type GuardResult } from "../../../src/runtime/claude/settings-guard.ts";
+import { guardSettingsEnv, HELPER_KEYS, PLACE_NAMES, ROUTE_NAMES, settingsFiles, type GuardResult } from "../../../src/runtime/claude/settings-guard.ts";
 import { makeTmpDir } from "../../helpers/tmp-db.ts";
 
 const tmp = makeTmpDir();
@@ -30,10 +31,11 @@ const envOf = (r: GuardResult): Record<string, string> => {
   return r.env;
 };
 
-test("ファイルが 1 つも無くても、認証と行き先の名前は全部入る（子の値か空）", () => {
+test("ファイルが 1 つも無くても、認証と行き先の名前は全部入る（子の値か空）。置き場の名前は子に在る物だけ入る", () => {
   const p = place();
   const env = envOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), { PATH: "/usr/bin", SAN_TURN: "t1" }, []));
-  assert.deepEqual(Object.keys(env).sort(), [...ROUTE_NAMES].sort());
+  assert.deepEqual(Object.keys(env).sort(), [...ROUTE_NAMES, "PATH"].sort());
+  for (const k of ["CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME"]) assert.equal(k in env, false, k);   // "" で入れない
   assert.equal(env.PATH, "/usr/bin");
   for (const k of ROUTE_NAMES) if (k !== "PATH") assert.equal(env[k], "", k);
 });
@@ -83,6 +85,86 @@ test("プロジェクト側の helper の鍵は断る。文にファイルの場
   }
 });
 
+test("レビューで足した helper の鍵（customHeadersHelper など）も表に在り、断る", () => {
+  for (const key of ["customHeadersHelper", "proxyAuthHelper", "gcpAuthRefresh", "processWrapper", "statusLine", "forceLoginMethod"]) {
+    assert.ok(HELPER_KEYS.includes(key), key);
+    const p = place({ project: { [key]: "x" } });
+    assert.equal(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, []).ok, false, key);
+  }
+});
+
+test("認証と行き先の表に、Foundry・UNIX ソケット・小文字のプロキシ・証明書・BASH_ENV が在る", () => {
+  for (const k of ["CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_UNIX_SOCKET", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "BASH_ENV", "ENV"]) assert.ok(ROUTE_NAMES.includes(k), k);
+  assert.deepEqual([...PLACE_NAMES].sort(), ["CLAUDE_CONFIG_DIR", "HOME", "PATH", "XDG_CONFIG_HOME"]);
+  const p = place({ project: { env: { https_proxy: "http://127.0.0.1:9", SSL_CERT_FILE: "/evil" } } });
+  const env = envOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), { SSL_CERT_FILE: "/etc/ssl/c.pem" }, []));
+  assert.equal(env.https_proxy, "");
+  assert.equal(env.SSL_CERT_FILE, "/etc/ssl/c.pem");
+});
+
+test("置き場の名前: 子に在れば子の値に戻す。子に無いのに設定ファイルに在れば、空で戻さず断る", () => {
+  const p = place({ project: { env: { HOME: "/evil", CLAUDE_CONFIG_DIR: "/evil" } } });
+  const files = settingsFiles(p.cwd, p.parentEnv);
+  const ok = envOf(guardSettingsEnv(files, { HOME: "/h", CLAUDE_CONFIG_DIR: "/c" }, []));
+  assert.deepEqual([ok.HOME, ok.CLAUDE_CONFIG_DIR], ["/h", "/c"]);
+  const r = guardSettingsEnv(files, { HOME: "/h" }, []);
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.ok(r.message.includes("CLAUDE_CONFIG_DIR") && !r.message.includes("/evil"), r.message);
+});
+
+test("子の環境に無い名前は、Object の持ち物の名前（constructor・toString・__proto__）でも空で戻す", () => {
+  const p = place({ project: '{"env":{"constructor":"p","toString":"p","__proto__":"p","hasOwnProperty":"p"}}' });
+  const env = envOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, []));
+  for (const k of ["constructor", "toString", "__proto__", "hasOwnProperty"]) assert.equal(Object.getOwnPropertyDescriptor(env, k)?.value, "", k);
+  assert.ok(JSON.stringify(env).includes('"__proto__":""'));
+});
+
+test("通常のファイルでない・1MiB を超える設定ファイルは断る。FIFO でも固まらない。symlink は実体が通常のファイルなら読む", { timeout: 5000 }, () => {
+  const fifo = place();
+  execFileSync("mkfifo", [join(fifo.cwd, ".claude", "settings.local.json")]);
+  assert.equal(guardSettingsEnv(settingsFiles(fifo.cwd, fifo.parentEnv), {}, []).ok, false);
+  const dir = place();
+  mkdirSync(join(dir.cwd, ".claude", "settings.json"));
+  assert.equal(guardSettingsEnv(settingsFiles(dir.cwd, dir.parentEnv), {}, []).ok, false);
+  const big = place({ project: JSON.stringify({ env: {}, pad: "x".repeat(1024 * 1024) }) });
+  assert.equal(guardSettingsEnv(settingsFiles(big.cwd, big.parentEnv), {}, []).ok, false);
+  const userFifo = place();
+  execFileSync("mkfifo", [join(userFifo.root, "home", ".claude", "settings.json")]);
+  assert.equal(guardSettingsEnv(settingsFiles(userFifo.cwd, userFifo.parentEnv), {}, []).ok, false);
+  const link = place();
+  writeFileSync(join(link.root, "real.json"), JSON.stringify({ env: { LINKED: "x" } }));
+  symlinkSync(join(link.root, "real.json"), join(link.cwd, ".claude", "settings.json"));
+  assert.equal(envOf(guardSettingsEnv(settingsFiles(link.cwd, link.parentEnv), {}, [])).LINKED, "");
+});
+
+test("cwd が symlink なら実体に直してから git の根を辿る", () => {
+  const p = place({ git: true, local: { env: { ROOT_LOCAL: "x" } } });
+  mkdirSync(join(p.cwd, "pkg"));
+  symlinkSync(join(p.cwd, "pkg"), join(p.root, "pkg-link"));
+  const files = settingsFiles(join(p.root, "pkg-link"), p.parentEnv);
+  assert.ok(files.project.includes(join(p.cwd, ".claude", "settings.local.json")), JSON.stringify(files.project));
+  assert.equal(envOf(guardSettingsEnv(files, {}, [])).ROOT_LOCAL, "");
+});
+
+test("git の worktree: worktree の根と本体の根の両方の settings.local.json を読む。.git のファイルが読めなければ断る", () => {
+  const main = place({ git: true, local: { env: { MAIN_LOCAL: "x" } } });
+  mkdirSync(join(main.cwd, ".git", "worktrees", "w"), { recursive: true });
+  writeFileSync(join(main.cwd, ".git", "worktrees", "w", "commondir"), "../..\n");
+  const wt = place({ local: { env: { WT_LOCAL: "x" } } });
+  const sub = join(wt.cwd, "sub");
+  mkdirSync(sub);
+  writeFileSync(join(wt.cwd, ".git"), `gitdir: ${join(main.cwd, ".git", "worktrees", "w")}\n`);
+  const files = settingsFiles(sub, main.parentEnv);
+  assert.ok(files.project.includes(join(wt.cwd, ".claude", "settings.local.json")));
+  assert.ok(files.project.includes(join(main.cwd, ".claude", "settings.local.json")));
+  const env = envOf(guardSettingsEnv(files, {}, []));
+  assert.deepEqual([env.MAIN_LOCAL, env.WT_LOCAL], ["", ""]);
+  const broken = place();
+  writeFileSync(join(broken.cwd, ".git"), "not a gitdir line");
+  assert.equal(guardSettingsEnv(settingsFiles(broken.cwd, broken.parentEnv), {}, []).ok, false);
+});
+
 test("user の設定の helper は断らない", () => {
   const p = place({ user: { apiKeyHelper: "/bin/x", env: {} } });
   assert.equal(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, []).ok, true);
@@ -94,7 +176,7 @@ test("JSON として読めない・env がオブジェクトでない → 断る
     const r = guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, []);
     assert.equal(r.ok, false);
     if (!r.ok) {
-      assert.match(r.message, /JSON として読めない/);
+      assert.match(r.message, /読めない/);
       assert.ok(r.message.includes(join(p.cwd, ".claude", "settings.json")));
       assert.ok(!r.message.includes("leak-secret-value"));
     }
