@@ -221,10 +221,10 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 ### 5.1 判定の順（`src/approvals/rules.ts`。先に当たった物で決まる）
 (1) **必ず訊く型**（コードの定数）→ 訊く。`danger` の印もここで付く → (2) 許可の組（プロジェクトの `policy`）→ 通す → (3) **通す型**（コードの定数）→ 通す → (4) どれにも当たらない → 訊く。柵ではなく鳴子（arch §8.2）だが、文字列の一致ではなく下の手順で読む。
 ### 5.2 Bash の読み方（命令を文字列の一致で見ない）
-1. **切る**: クォートを追いながら `;` `&&` `||` `|` `|&` `&` 改行で区切る。`$(…)`・バッククォート・`<(…)`・`>(…)` の中身は、別の区切りとして足す
-2. **包みを剥がす**: 先頭の `VAR=値`、`env`・`sudo`・`nohup`・`time`・`timeout`・`nice`・`command`・`exec`・`xargs`（とそのオプション・値）は剥がし、残りを命令として読む（`sudo` は剥がした上で priv にも当たる）。`bash` / `sh` / `zsh` の `-c '<文字列>'` と `eval '<文字列>'` は、文字列を 1 から読み直す
+1. **切る**: クォートを追いながら `;` `&&` `||` `|` `|&` `&` 改行で区切る。`$(…)`・バッククォート・`<(…)`・`>(…)` の中身は、別の区切りとして足す。語のクォートと `\` を外してから命令の名前と副コマンドを読む（`\git push`・`git 'push'` も vcs に当たる）
+2. **包みを剥がす**（剥がすのは **必ず訊く型を探すときだけ**。先頭に `VAR=値` か `env` が付いた区切りは、通す側に当てない = 訊く。例: `GIT_EXTERNAL_DIFF='sh ./x.sh' git diff`・`LD_PRELOAD=… ls`・`PATH=.:$PATH ls`。`VAR=値` だけの区切りは後ろの区切りに効くので、その命令の全体を通す側に当てない）: 先頭の `VAR=値`、`env`・`sudo`・`nohup`・`time`・`timeout`・`nice`・`command`・`exec`・`xargs`（とそのオプション・値）は剥がし、残りを命令として読む（`sudo` は剥がした上で priv にも当たる）。`bash` / `sh` / `zsh` の `-c '<文字列>'` と `eval '<文字列>'` は、文字列を 1 から読み直す
 3. **命令と副コマンド**: 命令の名前は basename（`/usr/bin/git` → `git`）。`git` `gh` `npm` `pnpm` `yarn` `docker` `systemctl` `loginctl` `tailscale` は **大域オプションを飛ばして** 副コマンドを見る。`-` で始まる語を飛ばし、値を取る物（git の `-C` `-c` `--git-dir` `--work-tree` `--namespace`／gh の `-R` `--repo`／npm の `--prefix` `-w` `--workspace`／docker の `-H` `--context` `--config`／systemctl の `-M` `-H`）は次の語も飛ばす。例: `git -C x push`・`git -c a=b commit`・`gh -R o/r pr merge` は vcs に当たる
-4. **読めない形は `opaque`（必ず訊く）**: クォートが閉じない・命令の位置が変数や展開（`$X` `${…}`）・`-c` / `eval` / `xargs` の中身が直書きの文字列でない・シェルに流し込む形（`| sh`・`| bash`・`bash <<EOF`・`sh < file`・`source` / `.`）・関数や alias の定義・剥がしが 5 段を超える
+4. **読めない形は `opaque`（必ず訊く）**: クォートが閉じない・命令の位置が変数や展開（`$X` `${…}`・`$(…)`・バッククォート）・`-c` / `eval` / `xargs` の中身が直書きの文字列でない・シェルに流し込む形（`| sh`・`| bash`・`bash <<EOF`・`sh < file`・`source` / `.`）・関数や alias の定義・剥がしが 5 段を超える
 5. **決める**: 区切りの 1 つでも必ず訊く型 → 訊く（危険が 1 つでも在れば `danger`）。**全部の区切り**が許可の組か通す型 → 通す。ほかは訊く。`/dev/null`・`&1`・`&2` 以外へのリダイレクトが在る区切りは通さない
 ### 5.3 最初の表
 | 型 | 当たる物 | 危険（2 段階） |
@@ -233,16 +233,16 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | 必ず訊く `deploy` | `gh workflow run`・`gh release create`・`npm` / `pnpm` / `yarn` の `publish`・`docker push`・任意の命令の副コマンド `deploy`・`tailscale` の `serve` `funnel` `up` `down` `set`・名前に `deploy` `merge` `push` `publish` `delete` `destroy` `rollback` `restart` `stop` を含む `mcp__*` の道具 | `gh repo delete` |
 | 必ず訊く `priv` | `sudo`・`pkill`・`killall`・`pgrep -f`・`systemctl` / `loginctl` の `stop` `restart` `disable` `kill` `mask` `edit` | `sudo` |
 | 必ず訊く `listen` | `0.0.0.0`・`[::]`・値が `127.0.0.1` `localhost` でない `--host` | — |
-| 必ず訊く `outside` | Edit・Write・NotebookEdit の先（realpath）が cwd と `/tmp` の外。Bash の書き込み系（`rm` `mv` `cp` `tee` `ln` `chmod` `chown` `mkdir` `touch` `dd` `truncate` `install`・`>` `>>`）で、語の先が cwd と `/tmp` の外 | — |
+| 必ず訊く `outside` | Edit・Write・NotebookEdit の先（realpath）が cwd と `/tmp` の外。Bash の書き込み系（`rm` `mv` `cp` `tee` `ln` `chmod` `chown` `mkdir` `touch` `dd` `truncate` `install`・`>` `>>`・git の `--output`）で、語の先が cwd と `/tmp` の外 | — |
 | 必ず訊く `guard` | cwd の中でも、`.git/`・`.claude/`・`.husky/`・`.githooks/` の下と `.mcp.json` への Edit・Write・NotebookEdit と Bash の書き込み系（フックと設定は、次の命令で任意実行になる） | — |
 | 必ず訊く `secret` | Read・Grep・Glob の先と Bash の語の先（realpath）が、`~/.ssh`・`~/.gnupg`・`~/.aws`・`~/.netrc`・`~/.config/gh`・`~/.codex`・`~/.claude/.credentials*`・Server のデータと設定の置き場の下、または名前が `.env` `.env.*` のファイル（場所を問わない） | — |
-| 必ず訊く `exec` | 読むだけに見えて任意実行になる口: `git -c …`・`git --exec-path=…`・`find` の `-exec` `-execdir` `-ok` `-okdir`・`rg --pre` | — |
+| 必ず訊く `exec` | 読むだけに見えて任意実行になる口: `git -c …`・`git --exec-path=…`・`find` の `-exec` `-execdir` `-ok` `-okdir` `-fprint` `-fprintf` `-fls`・`rg --pre` | — |
 | 必ず訊く `self` | 語の先（realpath）が Server のデータ・設定・ソケットの置き場の下（コードの置き場は含めない。自分自身の開発は普通の作業）・`san` の `approve` `deny` `answer` `project` `device`・自分の待ち受け（`127.0.0.1:<port>`・`localhost:<port>`・ソケットのパス）を含む命令（`curl` など） | — |
 | 必ず訊く `destroy` | `rm` の再帰（`-r` `-R` `--recursive`。`-rf` などの束ねた形も）・`git reset --hard`・`git clean -f`・`find … -delete`・SQL の `DROP` `TRUNCATE` | 全部 |
 | 必ず訊く `opaque` | §5.2 の 4 | — |
 | 通す `read` | Read・Glob・Grep・LSP・TodoWrite・Task*・ToolSearch・WebSearch・Agent・EnterPlanMode・ExitPlanMode | — |
 | 通す `edit` | Edit・Write・NotebookEdit の先が cwd の中（`policy.edit_in_cwd` が false なら訊く） | — |
-| 通す `bash-read` | `ls` `cat` `head` `tail` `wc` `grep` `rg` `find` `pwd` `which` `stat` `du` `df` `date`・`git` の `status` `diff` `log` `show` `rev-parse` `ls-files`・`gh pr` の `view` `list` `diff` `checks`・`gh issue` の `view` `list` | — |
+| 通す `bash-read` | `ls` `cat` `head` `tail` `wc` `grep` `rg` `pwd` `which` `stat` `du` `df` `date`・`git` の `status` `diff` `log` `show` `rev-parse` `ls-files`・`gh pr` の `view` `list` `diff` `checks`・`gh issue` の `view` `list`。`find` は入れない（抜け道が多い）。git の `--output` 付きは通さない（書き込みとして訊く） | — |
 | 危険の基準 | 戻せない消去か上書き（履歴の書き換え・再帰の削除・リポジトリや表の削除）と `sudo`。危険は必ず訊く型の部分集合。カードに `danger:true` が付き、許可には `confirm:true` が要る（Server が守る。2 段目のボタンの位置は画面の決まり。#26） | — |
 ### 5.4 許可の組（`policy`）と、保存で断る物
 - 形は `Policy`（§3.2）。`bash_allow` は「命令 + 副コマンド」の接頭辞（例 `npm test`・`npm run check`）で、§5.2 の 3 で読んだ後の語の並びと比べる（文字列の頭の一致ではない）。`tools_allow` は道具の名前そのまま（例 `WebFetch`）
@@ -303,7 +303,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | #23 | `main.ts`（配線は此処だけ）`http/server.ts` `auth.ts` `routes.ts` `sse.ts` `static.ts` | `http/*`（一時のソケットと空きポートで実際に待ち受ける） |
 | #24 | `cli/san.ts` `cli/client.ts` `cli/commands/*.ts`、`bin/san` | `cli/*` |
 | #25 | `web/index.html` `web/app.js` `web/app.css`、`deploy/self-agent-next.service` `deploy/install.md` | `ui-check` の手順（画面写し）。unit は手順どおりの実物の確認 |
-- **繋ぎ目は `ports.ts`（§3.2）**。core（#19）は `Runtime`・`Scopes`・`Gate`・`QuotaPolicy`・`Clock` を引数で受け、`os/` も `runtime/claude/` も `approvals/` も `quota/` も import しない。#18 は `core/` を import しない。#20・#21 は `Gate`・`QuotaPolicy` の実装を出し、#22 は `Bus` を聞く。**`main.ts` を触るのは #23 だけ**
+- **繋ぎ目は `ports.ts`（§3.2）**。core（#19）は `Runtime`・`Scopes`・`Gate`・`QuotaPolicy`・`Clock` を引数で受け、`os/` も `runtime/claude/` も `approvals/` も `quota/` も import しない。#18 は `core/` を import しない。#20・#21 は `Gate`・`QuotaPolicy` の実装を出し（`QuotaPolicy` は組み立てのときに、基盤ごとの `caps.quotaResetTime` と account を受け取る）、#22 は `Bus` を聞く。**`main.ts` を触るのは #23 だけ**。`policy` の 422 の検査（`approvals/policy.ts`）と「承認を決める」関数（`approvals/gate.ts`）は `Gate` の口の外で、#23 の http が `approvals/` を直に呼んでよい
 - OS に依る所は `os/scope.ts` だけ（arch §10）。他から `systemd-run`・`systemctl`・`/proc` を呼ばない。`Date.now()` と素の `setTimeout` を core・approvals・quota・notify で直に呼ばない（`Clock` を使う）
 - 依存（`[ ]` の中は並べて進められる）: `#15 → [#16 | #17] → [#18 | #19] → [#20 | #21 | #22] → #23 → [#24 | #25]`。#19 は #16・#17 の後、#18 は #17 の後（#23 までに在ればよい）
 
@@ -331,8 +331,8 @@ M1 で満たす範囲: G2 は前半（起こした物を scope で止める・`p
 | #19 | `fingerprint` を変えた偽の基盤で `cache-check` が変わるセッションの数を返す（G3） |
 | #20 | 許可が要る道具でカード（approvals + notices）が出来、allow の答えの後でだけ台本の allow の枝へ進む（S4） |
 | #20 | 偽の時計を 15 分進めると expired・基盤に deny・notices の行は未処理のまま・audit に 1 行。答えと時間切れを同時に走らせても、勝つのは 1 つで、基盤に返る答えも 1 つ。2 度目の答えは 409 |
-| #20 | `git push`・`git -C x push`・`git -c a=b commit`・`gh -R o/r pr merge`・`env X=1 git push`・`bash -c "git push"`・`echo x \| sh`・`$(git push)` は、`policy` に何を入れても（`bash_allow:["git"]` を DB に直に書いても）判定が「訊く」（S5） |
-| #20 | `bash_allow` の `git`・`gh`・`gh pr`・`sudo`・`npm`・`*`・空と、`tools_allow` の `Bash`・`Edit`・`Write` は 422。`npm test` は保存でき、`npm test && git push` は訊く・`npm test && ls` は通る |
+| #20 | `git push`・`git -C x push`・`git -c a=b commit`・`gh -R o/r pr merge`・`env X=1 git push`・`bash -c "git push"`・`echo x \| sh`・`$(git push)`・`\git push`・`git 'push'` は、`policy` に何を入れても（`bash_allow:["git"]` を DB に直に書いても）判定が「訊く」（S5） |
+| #20 | `bash_allow` の `git`・`gh`・`gh pr`・`sudo`・`npm`・`*`・空と、`tools_allow` の `Bash`・`Edit`・`Write` は 422。`npm test` は保存でき、`npm test && git push` は訊く・`npm test && ls` は通る。`GIT_EXTERNAL_DIFF='sh ./x.sh' git diff`・`LD_PRELOAD=x ls`・`PATH=.:$PATH ls`・`env X=1 ls`・`X=1; ls`・`$(echo ls)`・`find .`・`git diff --output=x` は通らない（訊く） |
 | #20 | §5.3 の表の各行に、当たる例と当たらない例のテストが在る（cwd の中の `.git/hooks/pre-commit` への Write・`.env` の Read・`cat ~/.ssh/x`・`find . -exec`・`rg --pre`・`gh api -X POST`・自分のポートへの `curl`・データ置き場の下の語は当たる。**リポジトリの中の普通のファイルは `self` に当たらない**）。危険の行は `danger=1` |
 | #21 | 台本が「quota(rejected, 1 時間後) → error(quota)」だと quota_wait になり、notices は増えない（R2）。窓が 2 つ在れば quotas は 2 行で、`blockedUntil` は遅い方 |
 | #21 | 時計を解ける時刻 + 60 秒まで進めると、同じ `conversationId` で origin=retry のターンが 1 つ始まる。2 件在れば 2 件目は 1 件目の終わりから 10 分後 |
