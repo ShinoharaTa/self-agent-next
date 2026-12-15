@@ -84,22 +84,31 @@ export function settingsFiles(cwd: string, parentEnv: Record<string, string | un
   return { user, project };
 }
 
-// 通常ファイル（symlink は実体）で 1MiB 以下の物だけ読む。無い → "absent"、読めない・FIFO・フォルダ・大きすぎる → null。
+// 通常ファイル（symlink は実体）で max（既定 1MiB）以下の物だけ読む。無い → "absent"、読めない・FIFO・フォルダ・大きすぎる → null。
 // O_NONBLOCK で開いてから fstat で確かめる（FIFO で固まらない・確かめた物と読む物が同じ）。
-export function readSmall(path: string): string | null | "absent" {
+export function readSmall(path: string, max: number = MAX_BYTES): string | null | "absent" {
+  const r = readSmallWhy(path, max);
+  return typeof r === "string" ? r : r.text ?? null;
+}
+
+export type ReadWhy = "absent" | { text: string; why?: undefined } | { text?: undefined; why: "too-big" | "not-file" | "unreadable" };
+
+// readSmall と同じ読み方で、読めなかった理由も返す。
+export function readSmallWhy(path: string, max: number = MAX_BYTES): ReadWhy {
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ENOTDIR" ? "absent" : null;
+    return code === "ENOENT" || code === "ENOTDIR" ? "absent" : { why: "unreadable" };
   }
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || st.size > MAX_BYTES) return null;
-    return readFileSync(fd, "utf8");
+    if (!st.isFile()) return { why: "not-file" };
+    if (st.size > max) return { why: "too-big" };
+    return { text: readFileSync(fd, "utf8") };
   } catch {
-    return null;
+    return { why: "unreadable" };
   } finally {
     closeSync(fd);
   }

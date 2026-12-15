@@ -17,7 +17,7 @@ import { scopeCommand, type ScopeLimits } from "../../os/scope.ts";
 import type { Answer, Effort, Event, Probe, Question, Runtime, TurnSpec, Usage } from "../types.ts";
 import { classify, type TurnFacts } from "./classify.ts";
 import { childEnv, scrubKeys } from "./env.ts";
-import { readUserMcp, userMcpPath, type UserMcp } from "./mcp-user.ts";
+import { readUserMcp, UNREADABLE_TEXT, userMcpPath, type UserMcp } from "./mcp-user.ts";
 import { execProbe, probeClaude, type ProbeExec } from "./probe.ts";
 import { guardSettingsEnv, settingsFiles } from "./settings-guard.ts";
 
@@ -305,10 +305,10 @@ export class ClaudeRuntime implements Runtime {
         chan.close();
         return;
       }
-      // §5.7: user 範囲の MCP をターンごとに読み直す。読めなければ空で起こす（記録には数だけ。中身は書かない）
-      const mcp = readUserMcp(userMcpPath(this.#parentEnv));
-      if (mcp.state === "unreadable") this.#log("claude: user 範囲の MCP の設定を読めないので、MCP サーバー無しで起こす");
-      else if (mcp.dropped) this.#log(`claude: user 範囲の MCP の設定のうち ${mcp.dropped} 個は型・形が違うので渡さない`);
+      // §5.7: user 範囲の MCP をターンごとに読み直す。読めなければ空で起こす。Event に警告の種類が無い（§3.1）ので、理由と数を記録に出す（中身は書かない）
+      const mcp = await readUserMcp(userMcpPath(this.#parentEnv));
+      if (mcp.state !== "ok" && mcp.state !== "absent") this.#log(`claude: user 範囲の MCP の設定を読めなかったので、MCP 無しで起こした（理由: ${UNREADABLE_TEXT[mcp.state]}）`);
+      else if (mcp.dropped) this.#log(`claude: user 範囲の MCP の設定のうち ${mcp.dropped} 個は名前・型・形が違う・数の上限を超えるので渡さない`);
       for await (const m of this.#query({ prompt: spec.prompt, options: this.#options(spec, t, chan, env, guard.env, mcp) })) {
         if (m.type === "system" && m.subtype === "init") {
           conversationId = m.session_id;

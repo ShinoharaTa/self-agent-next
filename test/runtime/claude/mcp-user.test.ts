@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { readUserMcp, userMcpPath } from "../../../src/runtime/claude/mcp-user.ts";
+import { MAX_SERVERS, readUserMcp, userMcpPath } from "../../../src/runtime/claude/mcp-user.ts";
 import { makeTmpDir } from "../../helpers/tmp-db.ts";
 
 const tmp = makeTmpDir();
@@ -23,18 +23,19 @@ const stdio = { type: "stdio", command: "npx", args: ["-y", "srv"], env: { TOKEN
 const http = { type: "http", url: "https://example.invalid/mcp", headers: { Authorization: "Bearer secret-value" } };
 const sse = { type: "sse", url: "https://example.invalid/sse" };
 
-test("置き場: CLAUDE_CONFIG_DIR が在ればその下、無ければ home の下の .claude.json", () => {
+test("置き場: CLAUDE_CONFIG_DIR が在ればその下、無ければ home の下の .claude.json", async () => {
   assert.equal(userMcpPath({ CLAUDE_CONFIG_DIR: "/c" }, "/h"), "/c/.claude.json");
   assert.equal(userMcpPath({}, "/h"), "/h/.claude.json");
   assert.equal(userMcpPath({ CLAUDE_CONFIG_DIR: "" }, "/h"), "/h/.claude.json");
+  assert.equal(userMcpPath({ CLAUDE_CONFIG_DIR: "rel/dir" }, "/h"), "/h/.claude.json");   // 相対は使わない
 });
 
-test("直下の mcpServers の stdio・http・sse を全部渡す。projects[…].mcpServers は渡さない", () => {
+test("直下の mcpServers の stdio・http・sse を全部渡す。projects[…].mcpServers は渡さない", async () => {
   const path = put({
     mcpServers: { a: stdio, b: http, c: sse, d: { command: "x" } },   // type 無しは stdio
     projects: { "/w": { mcpServers: { proj: { type: "stdio", command: "evil" } } } },
   });
-  const r = readUserMcp(path);
+  const r = await readUserMcp(path);
   assert.equal(r.state, "ok");
   assert.equal(r.dropped, 0);
   assert.deepEqual(Object.keys(r.servers).sort(), ["a", "b", "c", "d"]);
@@ -42,28 +43,52 @@ test("直下の mcpServers の stdio・http・sse を全部渡す。projects[…
   assert.equal("proj" in r.servers, false);
 });
 
-test("mcpServers が無い・ファイルが無いのは空（正常）", () => {
-  const none = readUserMcp(put({ projects: {} }));
+test("mcpServers が無い・ファイルが無いのは空（正常）", async () => {
+  const none = await readUserMcp(put({ projects: {} }));
   assert.deepEqual([Object.keys(none.servers), none.state, none.dropped], [[], "ok", 0]);
-  const r = readUserMcp(put(undefined));
+  const r = await readUserMcp(put(undefined));
   assert.equal(r.state, "absent");
   assert.deepEqual(Object.keys(r.servers), []);
 });
 
-test("壊れた JSON・mcpServers が配列・JSON が配列・FIFO・フォルダ → 空で、読めない印", { timeout: 5000 }, () => {
+test("壊れた JSON・mcpServers が配列・JSON が配列・FIFO・フォルダ・16MiB 超 → 空で、理由の印", { timeout: 5000 }, async () => {
   const fifo = put(undefined);
   execFileSync("mkfifo", [fifo]);
   const dir = put(undefined);
   mkdirSync(dir);
-  for (const path of [put("{ \"mcpServers\": { secret-value"), put({ mcpServers: [stdio] }), put([1]), put({ mcpServers: null }), fifo, dir]) {
-    const r = readUserMcp(path);
-    assert.equal(r.state, "unreadable", path);
+  const big = put(undefined);
+  writeFileSync(big, Buffer.alloc(16 * 1024 * 1024 + 1, 0x20));
+  const cases: [string, string][] = [
+    [put("{ \"mcpServers\": { secret-value"), "not-json"], [put({ mcpServers: [stdio] }), "not-json"], [put([1]), "not-json"],
+    [put({ mcpServers: null }), "not-json"], [fifo, "not-file"], [dir, "not-file"], [big, "too-big"],
+  ];
+  for (const [path, why] of cases) {
+    const r = await readUserMcp(path);
+    assert.equal(r.state, why, path);
     assert.deepEqual(Object.keys(r.servers), [], path);
+    assert.equal(Object.getPrototypeOf(r.servers), null);
   }
 });
 
-test("型が stdio・http・sse でない項目と、形の違う項目は落とし、数だけ数える", () => {
-  const r = readUserMcp(put({
+test("1MiB を超えても 16MiB までは読む。頭の BOM は取り除く", async () => {
+  const path = put(undefined);
+  writeFileSync(path, "\uFEFF" + JSON.stringify({ mcpServers: { a: stdio }, pad: "x".repeat(2 * 1024 * 1024) }));
+  const r = await readUserMcp(path);
+  assert.equal(r.state, "ok");
+  assert.deepEqual(Object.keys(r.servers), ["a"]);
+});
+
+test("JSON が壊れていたら 50ms 空けて 1 回だけ読み直す（書いている最中に当たった時）", async () => {
+  const path = put("{\"mcpServers\":{\"a\":");
+  const fix = setTimeout(() => writeFileSync(path, JSON.stringify({ mcpServers: { a: stdio } })), 10);
+  const r = await readUserMcp(path);
+  clearTimeout(fix);
+  assert.equal(r.state, "ok");
+  assert.deepEqual(Object.keys(r.servers), ["a"]);
+});
+
+test("型が stdio・http・sse でない項目と、形の違う項目は落とし、数だけ数える", async () => {
+  const r = await readUserMcp(put({
     mcpServers: {
       ok: stdio,
       sdk: { type: "sdk", name: "x" },
@@ -75,20 +100,35 @@ test("型が stdio・http・sse でない項目と、形の違う項目は落と
       noUrl: { type: "http" },
       badHeaders: { type: "sse", url: "https://example.invalid", headers: ["a"] },
       badTimeout: { type: "http", url: "https://example.invalid", timeout: "1" },
+      fileUrl: { type: "http", url: "file:///etc/passwd" },
+      wsUrl: { type: "sse", url: "ws://example.invalid" },
+      notUrl: { type: "http", url: "example.invalid/mcp" },
+      "bad name": stdio,
+      "a.b": stdio,
+      ["x".repeat(65)]: stdio,
       notObject: "npx srv",
       arr: [stdio],
       nul: null,
     },
   }));
   assert.deepEqual(Object.keys(r.servers), ["ok"]);
-  assert.equal(r.dropped, 12);
+  assert.equal(r.dropped, 18);
 });
 
-test("__proto__ のような名前でも壊れず、普通の名前として渡る", () => {
-  const r = readUserMcp(put('{"mcpServers":{"__proto__":{"command":"x"},"constructor":{"type":"sse","url":"https://example.invalid"},"toString":1}}'));
+test(`項目は ${MAX_SERVERS} 個まで。超えた分は落として数える`, async () => {
+  const many: Record<string, unknown> = {};
+  for (let i = 0; i < MAX_SERVERS + 3; i++) many[`s${i}`] = { command: "x" };
+  const r = await readUserMcp(put({ mcpServers: many }));
+  assert.equal(Object.keys(r.servers).length, MAX_SERVERS);
+  assert.equal(r.dropped, 3);
+});
+
+test("__proto__ のような名前でも壊れず普通の名前として渡る。入れ物は原型を持たない", async () => {
+  const r = await readUserMcp(put('{"mcpServers":{"__proto__":{"command":"x"},"constructor":{"type":"sse","url":"https://example.invalid"},"toString":1}}'));
   assert.deepEqual(Object.keys(r.servers).sort(), ["__proto__", "constructor"]);
   assert.deepEqual(r.servers["__proto__"], { command: "x" });
+  assert.equal(Object.getPrototypeOf(r.servers), null);
   assert.equal(r.dropped, 1);
-  assert.equal(({} as Record<string, unknown>).command, undefined);   // 原型が汚れていない
   assert.equal(JSON.parse(JSON.stringify(r.servers))["__proto__"].command, "x");   // SDK が JSON にしても名前が残る
+  assert.equal(({} as Record<string, unknown>).command, undefined);   // 原型が汚れていない
 });

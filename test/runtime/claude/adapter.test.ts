@@ -201,6 +201,7 @@ test("MCP: ファイルが無い・壊れた JSON・mcpServers が配列・FIFO 
     assert.deepEqual(Object.keys(h.seen[0]!.mcpServers!), [], name);
     assert.deepEqual(events.map((e) => e.type), ["started", "result"], name);
     assert.equal(h.logs.length, name === "absent" ? 0 : 1, name);   // 無いのは正常なので記録しない
+    if (name !== "absent") assert.match(h.logs[0]!, new RegExp(`MCP 無しで起こした（理由: ${name === "fifo" ? "通常ファイルでない" : "JSON でない"}）`), name);
     assert.ok(!JSON.stringify([events, h.logs]).includes("secret-value"), name);
   }
 });
