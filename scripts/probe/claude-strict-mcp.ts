@@ -47,7 +47,7 @@ if (mode.startsWith("mcpjson")) {
 const env = childEnv(process.env, { SAN_TURN: `probe-${mode}` });
 const g = guardSettingsEnv(settingsFiles(cwd, process.env), env, []);
 if (!g.ok) throw new Error(g.message);
-const user = readUserMcp(userMcpPath(process.env));
+const user = await readUserMcp(userMcpPath(process.env));
 const kinds = (xs: { type?: unknown }[]) => {
   const n: Record<string, number> = {};
   for (const x of xs) n[String(x.type ?? "stdio")] = (n[String(x.type ?? "stdio")] ?? 0) + 1;
