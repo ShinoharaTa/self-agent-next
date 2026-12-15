@@ -181,6 +181,16 @@ test("A9 sessions: 一覧と display の絞り込み。知らない display は 
   assert.equal((await app.call("GET", "/api/sessions?display=nope")).status, 422);
 });
 
+test("A9 sessions: last_line の body は A12 と同じオブジェクト", async () => {
+  app = await startApp({ turns: [okTurn("おわり")] });
+  const { sid } = await newSession(app, "やって");
+  await until(async () => (await app!.call("GET", "/api/sessions")).json[0].status === "idle", "idle");
+  const last = (await app.call("GET", "/api/sessions")).json[0].last_line;
+  const lines = (await app.call("GET", `/api/sessions/${sid}/lines`)).json.lines;
+  assert.equal(typeof last.body, "object");
+  assert.deepEqual(last, lines.at(-1));
+});
+
 test("A10 セッションを作る: text 在り → {session,turn}、無し → {session}。知らない鍵・effort は 422", async () => {
   app = await startApp({ turns: [okTurn()] });
   const p = await app.project();

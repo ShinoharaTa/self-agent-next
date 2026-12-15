@@ -1,13 +1,21 @@
-# 入れ方・起こし方・止め方（Server の常駐と、仮の Web）
+# 入れ方・起こし方・止め方（Server の常駐・`san`・仮の Web）
 
 正は `docs/design/m1-core.md` の §4.1（待ち受けと段）・§7（認証）・§8（置き場と unit）。ここは手で打つ手順だけを書く。
-コマンドは全部オーナーが打つ。`sudo` が要る所は印を付けた。
+コマンドは全部オーナーが打つ。`sudo` が要る所は【sudo】と印を付けた。
+
+> **issue #43 が閉じるまで常駐させない**（unit を入れて `enable` しない）。それまでは 8 の「常駐の前に確かめる事」を、手で起こした Server で確かめる段。
 
 ## 0. 前提
 
 - Node は `~/.nvm` の v24（`source ~/.nvm/nvm.sh` の後に `node -v`）
 - リポジトリの直下で `npm ci` が済んでいる
 - 待ち受けは `127.0.0.1:8810` とソケット `$XDG_RUNTIME_DIR/self-agent-next/api.sock` だけ。`0.0.0.0` には出さない
+- ログアウトしていても user unit が動く設定（linger）か確かめる: `loginctl show-user "$USER" -p Linger` が `Linger=yes`。`no` なら【sudo】`sudo loginctl enable-linger "$USER"`
+
+### 今の self-agent と並べて動かす
+
+今の self-agent は別の unit 名（`self-agent.service`）・別のポート・別のデータ置き場で動いている。こちらは unit 名 `self-agent-next.service`・ポート 8810・置き場 `~/.local/share/self-agent-next` と `~/.config/self-agent-next` で、名前もポートも重ならない。
+起こす前に `ss -ltnp | grep 8810` が空である事を確かめる（塞がっていれば Server は終了コード 1 で上がらない）。今の self-agent の unit には触らない。
 
 ## 1. 設定ファイル
 
@@ -18,7 +26,7 @@ mkdir -p ~/.config/self-agent-next && chmod 700 ~/.config/self-agent-next
 cat > ~/.config/self-agent-next/config.json <<'EOF'
 {
   "server_name": "<この機械の呼び名>",
-  "owner_login": "<Tailscale のログイン名（tailscale status で見える物）>",
+  "owner_login": "<Tailscale のログイン名>",
   "public_origin": "https://<機械の名前>.<tailnet の名前>.ts.net:9445",
   "timezone": "Asia/Tokyo"
 }
@@ -30,7 +38,20 @@ chmod 600 ~/.config/self-agent-next/config.json
 - `public_origin` は 5 の `tailscale serve` の URL と同じにする（Host と Origin の検査に使う。違うと全部 403 `bad_host`）
 - 知らせを Discord に送るなら `"webhook_url": "<Discord の Webhook の URL>"` を足す（ログには出ない）
 
-## 2. unit を書き出す
+## 2. `san`（CLI）を入れる
+
+Server と同じ機械で、Unix ソケット越しに API を使う。`bin/san` を `~/.local/bin/san` に symlink する。
+
+```sh
+cd <リポジトリ>
+ln -s "$PWD/bin/san" ~/.local/bin/san
+san --help
+```
+
+- `bin/san` は `#!/usr/bin/env node` で動く。**PATH に node（24 以上）が無いと、シェルは終了コード 127（`env: 'node': No such file or directory`）で止まる**。非対話のシェル（ssh の 1 行・cron）は nvm の PATH が無いので、`source ~/.nvm/nvm.sh` の後に呼ぶか、`~/.local/bin/node` に node の symlink を置く
+- Node が 24 より古いと「Node 24 以上が要る」で終了コード 1
+
+## 3. unit を書き出す
 
 `deploy/self-agent-next.service` はひな形。node とリポジトリの場所を埋めて、`~/.config/systemd/user/` に書く。
 unit の中で nvm.sh を読まないので、node の絶対パスを埋める（`~/.local/bin/node` のような symlink は `readlink -f` で実体にする）。
@@ -52,35 +73,23 @@ systemctl --user daemon-reload
 
 Node を上げたら（nvm の版が変わったら）、もう一度書き出して `daemon-reload` と `restart` をする。
 
-## 3. 起こす・止める・見る
+## 4. 起こす・止める・見る
 
 ```sh
-systemctl --user enable --now self-agent-next   # 起こす（ログインしていなくても上がる。linger は有効済み）
+systemctl --user enable --now self-agent-next   # 起こす（#43 が閉じるまでは打たない）
 systemctl --user status self-agent-next          # 状態
 journalctl --user -u self-agent-next -f          # ログ
 systemctl --user restart self-agent-next         # 起こし直す（コードを更新した後）
 systemctl --user stop self-agent-next            # 止める（Restart=always でも stop なら上がり直さない）
-systemctl --user disable --now self-agent-next   # 常駐をやめる
 ss -ltnp | grep 8810                             # 127.0.0.1:8810 だけで、0.0.0.0 が無い事
 ```
 
 - 止めても、実行中のターンの子（`san-<server_id>-<turn_id>.scope`）は止まらない。次の起動でそのターンは「中断」になり、scope は止められる。［続ける］で続きから頼める
 - SIGTERM でも SIGKILL でも 5 秒後に上がり直す（`Restart=always`）。5 分に 5 回より多く落ちると止まる（移行の失敗など）。そのときは `journalctl` を見て直し、`systemctl --user reset-failed self-agent-next` の後に起こす
-- 上がり直しの確かめ（V1）: `kill -TERM $(systemctl --user show -p MainPID --value self-agent-next)`（と `-KILL`）の後、30 秒以内に `status` が active で、一覧が元のまま
-
-## 4. 端末の登録（承認と設定の変更に要る）
-
-ブラウザで承認・許可の組・端末の操作をするには、その端末を 1 回だけ登録する（§7）。
-
-1. SSH 先で `san device pair`（CLI。出る URL は `<public_origin>/#pair=<合言葉>`。合言葉は 1 回きり・10 分）
-   - CLI がまだ無い間は、ソケットに直に頼む:
-     `curl -s --unix-socket "$XDG_RUNTIME_DIR/self-agent-next/api.sock" -X POST http://localhost/api/devices/pair-code`
-2. その URL を、登録したい端末（スマホ）のブラウザで開き、名前を確かめて［この端末を登録］を押す
-3. 設定の画面の「端末」に出る。失くした端末は同じ画面の［失効］で外す
-
-合言葉と URL はログ・チャットに貼らない（10 分の間は、それを開いた人が端末になれる）。
 
 ## 5. 外から開く（tailscale serve）
+
+端末の登録（6）より先に済ませる（登録の URL は `public_origin` で出る）。
 
 ```sh
 tailscale serve --bg --https=9445 http://127.0.0.1:8810
@@ -89,19 +98,52 @@ tailscale serve status
 
 - 9443・9444・8444 は使用中なので 9445 を使う（§8）
 - operator の設定が無いと `sudo` が要る【sudo】: `sudo tailscale serve --bg --https=9445 http://127.0.0.1:8810`
-- 確かめ: スマホ（tailnet の中）で `https://<機械の名前>.<tailnet の名前>.ts.net:9445/` を開き、上に「仮」と出て、接続が「接続」になる事。
+- 確かめ: スマホ（tailnet の中）で `https://<機械の名前>.<tailnet の名前>.ts.net:9445/` を開き、上に「仮」と出て、右上が「接続」になる事。
   403 `bad_host` なら、`public_origin` が開いた URL の origin と違う（Host がそのまま渡っていない時も同じ。その時は `tailscale serve status` を貼って相談）
 - やめる: `tailscale serve --https=9445 off`
 
-## 6. 仮の Web の画面
+## 6. 端末の登録（承認と設定の変更に要る）
+
+ブラウザで承認・許可の組・端末の操作をするには、その端末を 1 回だけ登録する（§7）。
+
+1. SSH 先で `san device pair`（出る URL は `<public_origin>/#pair=<合言葉>`。合言葉は 1 回きり・10 分）
+2. その URL を、登録したい端末（スマホ）のブラウザで開き、名前を確かめて［この端末を登録］を押す
+3. 設定の画面の「端末」に出る。失くした端末は同じ画面の［失効］か `san device revoke <id>` で外す
+
+合言葉と URL はログ・チャットに貼らない（10 分の間は、それを開いた人が端末になれる）。
+
+## 7. 戻し方（常駐をやめて、跡を消す）
+
+```sh
+systemctl --user disable --now self-agent-next
+rm ~/.config/systemd/user/self-agent-next.service
+systemctl --user daemon-reload
+systemctl --user reset-failed self-agent-next 2>/dev/null
+systemctl --user list-units 'san-*.scope'          # 残ったターンの子。在れば 1 つずつ止める
+systemctl --user stop <上で出た san-….scope>
+tailscale serve --https=9445 off                   # 5 をした時だけ
+rm ~/.local/bin/san                                # 2 をした時だけ
+```
+
+- データ（台帳・控え）は `~/.local/share/self-agent-next/`、設定は `~/.config/self-agent-next/`。消すと台帳と端末の登録が無くなる（戻せない）。残しておけば、もう一度入れた時にそのまま続きから使える
+
+## 8. 常駐の前に確かめる事（#43 が閉じる前に、手で起こした Server で）
+
+- [ ] SIGTERM と SIGKILL のどちらで止めても、30 秒以内に上がり直し、一覧が元のまま: `kill -TERM $(systemctl --user show -p MainPID --value self-agent-next)`（`-KILL` も）の後に `status`
+- [ ] 実行中のターンが在る間に止めて上げ直すと、そのターンが「中断」になり、`systemctl --user list-units 'san-*.scope'` に何も残らない
+- [ ] `tailscale serve` 越しで Host がそのまま渡る（`bad_host` にならない）
+- [ ] iOS Safari で: `#pair=` の URL から登録できる（Cookie が残る）・画面を裏にして戻ると流れが続く（SSE の繋ぎ直し）・承認カードの［許す］が通る
+- [ ] `ss -ltnp` に `0.0.0.0:8810` が無い
+
+## 9. 仮の Web の画面
 
 | 画面 | 何ができるか |
 |---|---|
 | あなたの番 | 承認待ち・質問・失敗・中断と、完了などの知らせ。上の 1 行に実行中・順番待ち・枠待ちの数 |
 | セッション | 全部のセッション。あなたの番が先頭 |
 | セッションの中 | 行の流れ（SSE）・発言・止める・続ける・やり直さない・片付ける・承認カード |
-| 承認カード | 命令の全文・型・危険の印・残り時間・許す / 断る。危険な物は 2 段目の確認がカードの上に出る |
-| 新しく | プロジェクトを選び、最初の発言で始める（モデルと effort は後から変えられない） |
+| 承認カード | セッションの題・命令の全文（見えない文字は ‹U+…› で出す）・型・危険の印・残り時間・許す / 断る。危険な物は 2 段目の確認がカードの上に出る。決まったカードはその場に結果を出して残る |
+| 新しく | プロジェクトを選び、最初の発言で始める（モデルと考える深さは後から変えられない） |
 | 設定 | この端末・端末の一覧と失効・プロジェクトの許可の組・プロジェクトの登録 |
 
 本番の画面は #26。仮の画面は「仮」と出す。

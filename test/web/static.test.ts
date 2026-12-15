@@ -85,7 +85,7 @@ test("app.js: SSE は Last-Event-ID で繋ぎ直し、hello のたびに取り�
 test("承認カードと許可の組に、設計の限界の文を出す（§5.4）", () => {
   const js = read("app.js");
   assert.match(js, /その作業フォルダを信頼する事と同じ/);
-  assert.match(js, /approvalCard[\s\S]*LIMIT_NOTE/);
+  assert.match(js, /function approvalCard[\s\S]*LIMIT_NOTE/);
   assert.match(js, /policyForm[\s\S]*LIMIT_NOTE/);
   assert.match(js, /confirm: true/, "危険な物の許可は confirm:true を付ける");
 });
@@ -97,4 +97,17 @@ test("app.css: 文字は 16px 以上・押す所の高さは 44px 以上", () =>
   for (const s of sizes) assert.ok(s >= 16, `font ${s}px`);
   for (const m of css.matchAll(/min-height:\s*(\d+)px/g)) assert.ok(Number(m[1]) >= 44, `min-height ${m[1]}px`);
   assert.match(css, /\.btn\s*\{[^}]*min-height:\s*44px/);
+});
+
+test("見えない文字の範囲は CLI の visible と同じ（改行・タブは本文では残す）", async () => {
+  const { visible } = await import("../../src/cli/commands/common.ts");
+  const src = /const HIDDEN = (\/\[[^\n]+\]\/g);/.exec(read("app.js"))?.[1];
+  assert.ok(src, "app.js に HIDDEN が在る");
+  const web = new RegExp(src.slice(1, -2));
+  for (let cp = 0; cp <= 0xffff; cp++) {
+    if (cp >= 0xd800 && cp <= 0xdfff) continue;
+    const ch = String.fromCharCode(cp);
+    const cli = visible(ch, true) !== ch;
+    assert.equal(web.test(ch), cli, `U+${cp.toString(16).padStart(4, "0")}`);
+  }
 });
