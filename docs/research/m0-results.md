@@ -324,3 +324,34 @@
 | wt | cwd は worktree。本体の根の `.claude/settings.local.json` に `SAN_PROBE`。flag の env 無し | **入る**。子の `printenv SAN_PROBE` が本体の根の値を返した | 2 |
 
 - 設計への意味: プロキシ・証明書の名前も「戻す」のまま（「在れば断る」に倒す要は無い）。worktree では本体の根の `settings.local.json` も読む（§5.5 の 6）
+
+# #43: プロジェクトの `.mcp.json` などの MCP サーバーが承認なしで起きるか（issue #43。m1-core §5.7）
+
+- 測った日: 2026-12-15。SDK 0.3.346（同梱の claude）・サブスクの `/login` のまま（`apiKeySource=none`）。モデルは既定
+- 試しのスクリプト: `scripts/probe/claude-strict-mcp.ts`（捨て。本体からは使わない）。アダプタと同じ起こし方（`childEnv`・`settings-guard.ts` の戻しの表・`permissionMode:"default"`・`disableAllHooks`・`settingsDelivery:"initialize"`・`settingSources` は渡さない）。strict の回は `strictMcpConfig:true` と `mcp-user.ts` で読んだ user 範囲を `mcpServers` で渡した。scope には入れず直に起こした。発言を 8 秒遅らせ、その間に `mcpServerStatus()` を引いた（#12 の c2 と同じ形）
+- 作業フォルダ: 回ごとに `mktemp -d` で `/tmp` の下に作った空のフォルダ（git のリポジトリではない・未信頼）。終わった後に消した
+- 印のサーバー: `sh -c 'touch <cwd>/mark-<回>; exec cat'` の stdio。起きれば印のファイルが出来る
+- `~/.claude.json` と `~/.claude` の下は読むだけ（会話の記録は claude 自身が `~/.claude/projects/` の下に書いた）。user 範囲の中身は stdio 2・http 1。名前・URL・env は出していない
+
+## 使ったターン
+
+| 試し | 置いた物 | strict | `num_turns` |
+|---|---|---|---|
+| mcpjson | `.mcp.json` に印のサーバー | 無し | 1 |
+| mcpjson-strict | 同じ | 有り（user 範囲を渡す） | 1 |
+| agent | `.claude/agents/p.md` の frontmatter の `mcpServers` に印のサーバー。p を呼ばせる | 無し | 2 |
+| agent-strict | 同じ | 有り（user 範囲を渡す） | 2 |
+| 計 | 発言 4 つ | | **6** |
+
+## 結果 — **T1 は塞がる。T2 は通る。T3 はコネクタが消える。T4 は未信頼のフォルダでは元々起きない**
+
+| 項目 | 結果 |
+|---|---|
+| T1 穴の再現: 今の起こし方で `.mcp.json` のサーバーが起きるか | **起きる**。8 秒目に印が在った（サーバー自身は MCP を話さないので `failed`）。確認・承認は無かった |
+| T1 strict で同じ事 | **起きない**。印は最後まで無く、`mcpServerStatus()` にも出ない |
+| T2 strict + user 範囲の渡し直し | **通る**。stdio 2 つ・http 1 つとも `connected`（8 秒目と result の後）。http の物は `needs-auth` に落ちない |
+| T3 claude.ai のコネクタ（scope が claudeai の物）が残るか | **残らない**。strict 無しでは 4 つ（`connected` 1・`needs-auth` 3）在ったが、strict では `mcpServerStatus()` にも init の `mcp_servers` にも出ない（init の `mcp_servers` は 8 → 3、道具は 149 → 141） |
+| T4 エージェント定義の frontmatter の `mcpServers` | **strict の有無によらず起きなかった**。p は呼ばれた（下請けの記録の `agentType` が `p`・built-in でない）が、印は出来ない。未信頼のフォルダで止まったのか書き方のせいかは切り分けていない。信頼済みのフォルダでは試していない（既存のリポジトリを汚すため） |
+
+- 設計への意味: §5.7 のとおり常に strict で、user 範囲だけを渡す。M1 はコネクタ無しで進める（オーナーの決定）。コネクタを strict のまま戻す道（`mcpServers` に渡せる形が在るか）は未確認
+- `Agent` の呼び出しは `canUseTool` に来なかった（既定で通る道具）

@@ -86,7 +86,7 @@ export function settingsFiles(cwd: string, parentEnv: Record<string, string | un
 
 // 通常ファイル（symlink は実体）で 1MiB 以下の物だけ読む。無い → "absent"、読めない・FIFO・フォルダ・大きすぎる → null。
 // O_NONBLOCK で開いてから fstat で確かめる（FIFO で固まらない・確かめた物と読む物が同じ）。
-function readSmall(path: string): string | null | "absent" {
+export function readSmall(path: string): string | null | "absent" {
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);

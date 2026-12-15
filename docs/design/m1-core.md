@@ -147,7 +147,7 @@ export interface Bus { emit(e: BusEvent): void; on(fn: (e: BusEvent) => void): (
 ```
 ### 3.3 Claude のアダプタ（#18）と、偽の基盤（#17）
 - **対応**【確: 型】: `system/init` → started ／ assistant の text → text ／ tool_result → tool ／ `canUseTool` → permission_request（道具が `AskUserQuestion` なら question。答えは `updatedInput.answers`【確: sdk-tools の型。通るかは【未: #18】】）／ `rate_limit_event` → quota（`resetsAt` 秒 → ms、`rateLimitType` → window）／ result → result か error。`Usage.modelCalls` は result の `num_turns`
-- **起こし方**: `permissionMode:"default"` 固定・`settings:{disableAllHooks:true, env:<§5.5 の 6 で作る戻しの表>}`（`settingsDelivery:"initialize"`）・`systemPrompt:{type:"preset",preset:"claude_code",append:<固定の文>}`・`settingSources` は渡さない（D9）・`spawnClaudeCodeProcess` で scope に入れる・`forceAsk` の扱いは §5.5
+- **起こし方**: `permissionMode:"default"` 固定・`settings:{disableAllHooks:true, env:<§5.5 の 6 で作る戻しの表>}`（`settingsDelivery:"initialize"`）・`systemPrompt:{type:"preset",preset:"claude_code",append:<固定の文>}`・`settingSources` は渡さない（D9）・`strictMcpConfig:true` 固定（外せない）と `mcpServers:<${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json の直下の mcpServers のうち形の正しい物>`（§5.7。ターンごとに読み直す）・`spawnClaudeCodeProcess` で scope に入れる・`forceAsk` の扱いは §5.5
 - **発言の頭**（core が付ける）: `[2026-12-15 16:40 +09:00 出どころ=owner 入口=web]` + 改行 + 本文。時刻帯は設定の `timezone`（IANA の名前。既定は null = 機械の時刻帯）。`signin` の日付も同じ時刻帯
 - **multiSelect の答え**: API は `answers:{<問いの文>:[label,…]}`（自由入力は 1 要素）。Runtime の `Answer.answers` は `", "` で繋いだ 1 つの文字列【確: sdk-tools の型のコメント】
 - **終わり方と `ErrorKind`**（`classify.ts`。純関数。上から順に当てる。`subtype` だけでは決めない）:
@@ -273,6 +273,13 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 - 時間切れは **Server のタイマー**: `expires_at = 作った時刻 + approval_timeout_min`（既定 15。設定で 1〜20。20 分までは待てる【確: m0】）。切れたら `expired`・via=timer・基盤に deny（「時間切れで拒否」）・audit。notices の行は残り、鳴らし直さない。起動時にも切れた行を掃く。答えと同時のときは §2 の先勝ち
 - 質問は同じ行（kind=question）。答えは `answers` で返し、lines に「オーナーの答え」として残す。時間切れは deny
 - 答え・拒否・時間切れ・取り消しは全部 audit に残す（`via`・`device_id`）
+### 5.7 MCP サーバーの起動（#43。`runtime/claude/mcp-user.ts`）
+- **目的**: 登録したリポジトリの `.mcp.json`（と local 範囲・プラグイン・エージェント定義の `mcpServers`）のサーバーが、承認なしで起きる経路を塞ぐ。今の起こし方では、未信頼の一時フォルダの `.mcp.json` の stdio のサーバーが確認なしで起きる【確: m0-results.md「#43」の T1】
+- **常に strict・外せない**: アダプタは `strictMcpConfig:true` を必ず渡す。設定・`TurnSpec`・API に切る口を作らない。起きるのはアダプタが `mcpServers` で渡した物だけ（strict で `.mcp.json` のサーバーは起きない【確: T1】）
+- **渡す物**: `${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json` の直下の `mcpServers`（user 範囲）のうち、型が stdio（`type` 無しを含む）・http・sse で、要る項目（stdio は空でない `command`、http・sse は空でない `url`）と知っている項目（`args` は文字列の並び、`env`・`headers` は文字列の値の表、`timeout` は数、`alwaysLoad` は真偽）の型が合う物を全部。知らない項目はそのまま渡す。ターンごとに読み直す。`projects[…]` と cwd の下は読まない。渡した物は strict でも `connected` になり、http の物も `needs-auth` に落ちない【確: T2】
+- **読めないときは空**: ファイルが無い・読めない（通常のファイルでない・1MiB を超える。§5.5 の 6 と同じ読み方）・JSON でない・`mcpServers` がオブジェクトでない → `mcpServers:{}` で起こす（断らない）。型・形の違う項目は 1 つずつ落とす。記録（`log`）には「読めない」と落とした数だけを書き、中身（env・headers・URL・命令の引数）はログ・audit・Event・エラーの文に書かない。無いのは正常なので記録しない
+- **claude.ai のコネクタ**: strict では起きない（`mcpServerStatus()` から消える）【確: T3】。M1 はコネクタ無しで進める（オーナーの決定）。戻すなら後の段で（strict を外さずに戻す道は未確認）
+- **M2 以降**: プロジェクトの `.mcp.json` を承認つきで使う道・プラグインの MCP（M1 では失う）・コネクタ
 
 ## 6. 枠待ちとやり直し（#21。数値は arch §2.3・#21 の追記・今の self-agent の #483 の決定のまま）
 - 枠の行は `quota` の Event のたびに upsert（`QuotaPolicy.seen`。毎ターン 1 回来る【確: m0】）。鍵は「基盤・account・window」で、窓が複数在れば行も複数。account は設定の `accounts.<基盤>`
@@ -385,4 +392,5 @@ M1 で満たす範囲: G2 は前半（起こした物を scope で止める・`p
 ## 11. 未確認（オーナーが決める事は無い）
 - 【未 → #18 の最初の確認】`PreToolUse` の呼び戻しが `disableAllHooks` の下でも走り、ask が allow の設定に勝つか（§5.5）。【未 → #18 の仕上げ】`disableAllHooks` の効き目／`AskUserQuestion` の答えの返し方／途中で止めた会話の resume
 - 【確 → #38】設定ファイルの env: user・project の env は今の起こし方で子の Bash に入る／flag 層の `settings.env` が project の env に勝つ／project の `ANTHROPIC_BASE_URL`・`HTTPS_PROXY` は効き、§5.5 の 6 の表で戻すとサブスクのまま通る／worktree の中でも本体の根の `settings.local.json` の env が入る（m0-results.md「#38」。§5.5 の 6 は実測のとおり「戻す」で作った）
+- 【確 → #43】MCP: 今の起こし方では cwd の `.mcp.json` の stdio のサーバーが確認なしで起き、`strictMcpConfig:true` で起きない／strict + user 範囲を渡し直すと stdio・http とも `connected`／claude.ai のコネクタは strict で消える／エージェント定義の frontmatter の `mcpServers` は未信頼のフォルダでは strict の有無によらず起きなかった（信頼済みのフォルダでは試していない）（m0-results.md「#43」。§5.7）
 - 【未 → 当たった時】利用枠の上限の実際の形（`classify` は印が無ければ unknown に倒す）。【未 → #25】`tailscale serve` に 1 本足す操作に sudo が要るか／iOS Safari の実機
