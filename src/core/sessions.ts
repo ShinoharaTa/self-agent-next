@@ -29,9 +29,18 @@ export type SessionView = {
   id: string; title: string;
   project: { id: string; name: string }; runtime: string; server: { id: string; name: string };
   status: SessionStatus; display: Display; detail: string | null; status_at: number;
-  last_line: Omit<LineRow, "session_id"> | null; pending_approvals: number; retry_due_at?: number;
+  last_line: (Omit<LineRow, "session_id" | "body"> & { body: unknown }) | null; pending_approvals: number; retry_due_at?: number;
   caps: Runtime["caps"] | null;
 };
+
+// 行の本文は台帳では JSON の文字列。応答では A12・SSE の line と同じくオブジェクトにする（§4.2）。
+function lineBody(body: string): unknown {
+  try {
+    return JSON.parse(body);
+  } catch {
+    return null;
+  }
+}
 
 // ---- プロジェクトの登録（A7。policy の検査は approvals/policy.ts で、http が先に呼ぶ）----
 
@@ -245,7 +254,7 @@ export class Sessions implements TurnControl {
     const { display, detail } = this.#display(s, turn);
     const v: SessionView = {
       id: s.id, title: s.title, project: { id: project.id, name: project.name }, runtime: s.runtime, server,
-      status: s.status, display, detail, status_at: s.status_at, last_line: last ?? null, pending_approvals: pending,
+      status: s.status, display, detail, status_at: s.status_at, last_line: last ? { ...last, body: lineBody(last.body) } : null, pending_approvals: pending,
       caps: this.#runtimes.get(s.runtime)?.caps ?? null,
     };
     if (s.status === "quota_wait" && turn?.retry_due_at != null) v.retry_due_at = turn.retry_due_at;

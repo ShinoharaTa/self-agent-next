@@ -10,9 +10,4 @@
 
 ## CLI（`san`）
 
-Server と同じ機械で、Unix ソケット越しに API を使う。入れるときは `bin/san` を symlink する（node 24 が PATH に在ること）。
-
-```sh
-ln -s "$PWD/bin/san" ~/.local/bin/san
-san --help
-```
+Server と同じ機械で、Unix ソケット越しに API を使う。入れ方は `deploy/install.md` の 2（Server の常駐・端末の登録も同じ文書）。

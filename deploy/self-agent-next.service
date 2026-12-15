@@ -1,0 +1,33 @@
+# self-agent-next の Server（docs/design/m1-core.md §8 の unit。入れ方は deploy/install.md）。
+# ひな形。@NODE@ = node の絶対パス、@NODE_BIN@ = その在るフォルダ、@REPO@ = リポジトリの絶対パス。
+# 入れる時に `command -v node` と `pwd` で埋める（unit の中で nvm.sh を読まない）。ホームの下なら %h に置き換えて書く。
+#
+# 基盤の子（claude）は Server が systemd-run --user --scope で別の scope（san-<server_id>-<turn_id>.scope）に起こすので、
+# この unit の cgroup の外に居る。Server を止めても実行中のターンの子は止めず、次の起動の recover が
+# そのターンを interrupted にして scope を止める（§2 の interrupted の行。m0 #11 の 2）。
+
+[Unit]
+Description=self-agent-next Server
+# 移行の失敗などで上がり直しを繰り返さない（5 分に 5 回まで）
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+WorkingDirectory=@REPO@
+ExecStart=@NODE@ @REPO@/src/main.ts
+# 子（基盤）が nvm.sh を読まずに node・npm を使えるように、node の bin を先頭に置く
+Environment=PATH=@NODE_BIN@:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# SIGTERM・SIGKILL のどちらで終わっても上がり直す（V1）
+Restart=always
+RestartSec=5
+MemoryMax=1G
+CPUQuota=200%
+# SIGTERM はメインの node にだけ送る（終了の手順で待ち受け・Webhook の送り・台帳を閉じる）。
+# 上限を過ぎて残った物はこの unit の cgroup の中だけ SIGKILL。scope の中の子には届かない
+KillMode=mixed
+# 終了は Webhook の送りを待つので最長でおよそ 5 秒。上限を置いて、それを過ぎたら SIGKILL
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

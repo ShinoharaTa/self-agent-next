@@ -49,8 +49,8 @@ export function paint(c: Cmd, color: keyof typeof CODES, s: string): string {
   return c.color ? `\x1b[${CODES[color]}m${s}\x1b[0m` : s;
 }
 
-// 端末の表示を書き換える・向きを変える・見えない文字: C0・DEL・C1・幅の無い文字と向きの印・双方向の埋め込みと上書き・分離・BOM。
-const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+// 端末の表示を書き換える・向きを変える・見えない文字: C0・DEL・C1・ソフトハイフン・幅の無い文字と向きの印・双方向の埋め込みと上書き・分離・BOM。web/app.js の HIDDEN と同じ範囲。
+const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
 
 // 見える形に直す。multiline なら改行とタブを残し、ほかは改行を ⏎・タブを空白に。残りは <U+XXXX>。
 export function visible(s: unknown, multiline = false): string {
