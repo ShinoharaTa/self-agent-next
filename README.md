@@ -7,3 +7,12 @@
 - 要求と決定: `docs/REQUIREMENTS.md`
 - 全体構成: `docs/design/architecture.md`
 - 下調べ: `docs/research/`
+
+## CLI（`san`）
+
+Server と同じ機械で、Unix ソケット越しに API を使う。入れるときは `bin/san` を symlink する（node 24 が PATH に在ること）。
+
+```sh
+ln -s "$PWD/bin/san" ~/.local/bin/san
+san --help
+```

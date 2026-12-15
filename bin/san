@@ -1,0 +1,10 @@
+#!/usr/bin/env node
+// `san` の実体（docs/design/m1-core.md §8）。~/.local/bin/san から symlink で呼ぶ。中身は src/cli/san.ts。
+// Node 24 より古いと .ts を読めないので、先に版を確かめて分かる文で終わる（静的な import は版の検査より先に読まれるので、動的に読む）。
+const major = Number(process.versions.node.split(".")[0]);
+if (!(major >= 24)) {
+  process.stderr.write(`san: Node 24 以上が要る（今は ${process.version}）\n`);
+  process.exit(1);
+}
+const { main } = await import("../src/cli/san.ts");
+await main();
