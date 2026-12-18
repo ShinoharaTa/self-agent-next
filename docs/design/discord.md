@@ -185,11 +185,11 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 | 見分ける物 | 規則（機械的。コードの定数） | 最適度 |
 |---|---|---|
 | MCP の道具（`mcp__<server>__<tool>`） | 道具の名前を `_`・`-`・大文字の境で語に切り、`delete` `remove` `destroy` `drop` `purge` `terminate` `revoke` `wipe` `erase` `uninstall` `truncate` のどれかが在る → カード。名前だけで決まるので、起動の直後でも判定できる | ◎ |
-| 〃 の注記 | `mcpServerStatus()` の `tools[].annotations.destructive === true`【確: 型】も足す（どちらかで当たる）。注記は相手の自己申告で、無い物が多く、起動の直後は取れない事が在る【確: arch §4.1】ので、これだけには頼らない。`false` でも名前の語が勝つ。取れる時期は【未】 | ○（足し） |
-| クラウド・SaaS の CLI | 命令ごとの表（m1 §5.2 の読み方で、大域オプションを飛ばして副コマンドを見る）: `gh` の `repo delete` `release delete` `secret delete` `run delete` `issue delete` `api -X DELETE`／`aws` の副コマンドが `delete-*` `terminate-*` `remove-*`・`s3 rm` `s3 rb`／`gcloud … delete`／`az … delete`／`kubectl delete`／`docker` の `volume rm` `system prune` `image prune -a`／`terraform` `pulumi` `cdk` の `destroy`／`npm unpublish`／`fly` `vercel` `heroku` `supabase` の `destroy` `remove` `delete`／`curl` `wget` の `-X DELETE` | ◎ |
+| 〃 の注記 | `mcpServerStatus()` の `tools[].annotations.destructive === true`【確: 型】も足す（どちらかで当たる）。注記は相手の自己申告で、無い物が多く、起動の直後は取れない事が在る【確: arch §4.1】ので、これだけには頼らない。`false` でも名前の語が勝つ。取れる時期は【未】。**D5a では使っていない**: 判定の関数（`judge`）の入力に注記が無い（道具名・入力・cwd・policy だけ）ので、渡す口を足すまで名前の語だけで見る | ○（足し） |
+| クラウド・SaaS の CLI | 命令ごとの表（m1 §5.2 の読み方で、大域オプションを飛ばして副コマンドを見る）: `gh` の `repo delete` `release delete` `secret delete` `run delete` `issue delete` `api -X DELETE`／`aws` の副コマンドが `delete-*` `terminate-*` `remove-*`・`s3 rm` `s3 rb`／`gcloud … delete`／`az … delete`／`kubectl delete`／`docker` の `volume rm` `system prune` `image prune -a`／`terraform` `pulumi` `cdk` の `destroy`／`npm unpublish`／`fly` `vercel` `heroku` `supabase` の `destroy` `remove` `delete`／`curl` `wget` の `-X DELETE`。D5a で厳しい側に足した物: `gh` の `<組> delete` の全部（`variable` `label` `gist` `codespace` `cache` など）・`release delete-asset`・`repo deploy-key|autolink delete`／`helm` の `uninstall` `delete`／`terraform apply -destroy`・`pulumi down`／`docker volume remove`／`pnpm` `yarn` の `unpublish`／`flyctl` `netlify` `wrangler` と `rm`・`apps:destroy` の形／`http` `xh` の `DELETE`。細かい規則は m1 §5.3 の `remote_destroy` の行 | ◎ |
 | 見分けられない物（表に無い CLI・語の無い道具・`update` で実は消す道具） | **分類器へ**（オートモードは「クラウドの大量削除」「`terraform destroy`」などを既定で止める【公式】）。当たったら表に足す | — |
 
-- **決め**: 名前の語 + CLI の表を主に、注記を足しに。今の `deploy` の型のうち MCP の名前の語（`deploy` `merge` `push` `publish` `rollback` `restart` `stop`）は分類器に回し、`delete` `destroy` を `remote_destroy` に移す。`gh repo delete` は危険の印のまま（PIN）
+- **決め**: 名前の語 + CLI の表を主に、注記を足しに。今の `deploy` の型のうち MCP の名前の語（`deploy` `merge` `push` `publish` `rollback` `restart` `stop`）は分類器に回し、`delete` `destroy` を `remote_destroy` に移す（D5a: モードを変えないので `deploy` の部分一致は残し、`remote_destroy` を表の順の先頭に置いて型の名前に出す。部分一致を外すのは D5b）。`gh repo delete` は危険の印のまま（PIN）
 - **`secret` の今の限界（変わらない）**: 作業フォルダを再帰で読む `grep -r x .`・`rg x` は `.env` を読める（m1 §5.3 に明記の限界）。`python3 -c` などの中の読み出しは型に当たらず、分類器行き。許可の組には今までどおり入れられない（422）
 - **`secret` の出口の伏せ（二重の守り。カードを許した後・限界を抜けた後に効く）**: `secret` の型に当たる読み出しが在ったターンは、(1) 進み具合に「秘密の置き場を読んだ: 型の名前」（パスの最後の名前まで。中身は出さない）(2) 要約・右腕への報告・右腕の返事に、出口の関数（§5）を「厳しい」設定で掛ける (3) `/san full`（全文）は Discord に出さず「CLI で」と返す。Server は秘密のファイルを自分では読まない（G4 のまま。値の一覧を作って消し込む事はしない）
 - **許可の組との関係**: オートモードでは、許可の組に在っても分類器が見る（san は allow を返さない。Claude 側の deny を上書きしないため【確: m1 §5.5 の 8】。`allow` を返すと分類器を飛ばす【確: D1 Q3】）。許可の組が効くのは退き先の時だけなので、カードの［この組を足す］は作らない。カードに残す型は今までどおり許可の組・`tools_allow` に入れられない（422）
@@ -335,7 +335,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 | CLAUDE.md の文で分類器が緩むか | 【未】 |
 | オートモードが使えない時の誤りの形・`askWhenAutoModeCannotCheck` の実物の出方 | 【未】 |
 | 分類器が枠に数えられるか | 【未】 |
-| MCP の注記が取れる時期 | 【未】D5a |
+| MCP の注記が取れる時期 | 【未】（D5a では判定の入力に注記が無く、使っていない） |
 | `hard_deny` の文がプロンプトキャッシュを外すか | D5b |
 | `Transient`・`FragmentPath` を引く遅れ（承認系 1 回に何 ms か） | D2a で測る |
 | 秘密らしい文字列の検査の誤検知の量（commit の id・ハッシュ・パスを伏せすぎないか） | D4 で例を集めて決める |

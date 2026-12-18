@@ -6,9 +6,10 @@ import { type Dirent, existsSync, lstatSync, readdirSync, readlinkSync, realpath
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { Policy } from "../ports.ts";
 
-export type MustRule = "vcs" | "deploy" | "priv" | "listen" | "outside" | "guard" | "secret" | "exec" | "self" | "destroy" | "opaque";
-// 表（§5.3）の順。複数に当たったら、先の物を rule にする（danger はどれか 1 つでも在れば付く）
-export const MUST_ORDER: MustRule[] = ["vcs", "deploy", "priv", "listen", "outside", "guard", "secret", "exec", "self", "destroy", "opaque"];
+export type MustRule = "remote_destroy" | "vcs" | "deploy" | "priv" | "listen" | "outside" | "guard" | "secret" | "exec" | "self" | "destroy" | "opaque";
+// 表（§5.3）の順。複数に当たったら、先の物を rule にする（danger はどれか 1 つでも在れば付く）。
+// remote_destroy はカードに残す型（discord.md §3.2）なので先頭に置き、deploy・vcs と重なっても型の名前に出す
+export const MUST_ORDER: MustRule[] = ["remote_destroy", "vcs", "deploy", "priv", "listen", "outside", "guard", "secret", "exec", "self", "destroy", "opaque"];
 
 // 判定に要る置き場と待ち受け。表はコードの定数で、ここには場所だけを渡す（§5.5 の 1）。
 export type RuleEnv = {
@@ -938,6 +939,115 @@ function isSqlDestroy(t: string): boolean {
   return /\bdrop\s{1,64}(table|database|schema|index|view|trigger|user|role|column|if)\b/i.test(t) || /\btruncate\s{1,64}(table\s{1,64})?[A-Za-z_"`]/i.test(t);
 }
 
+// Discord のホスト（discord.md §3.2。コードの定数）。下位（ptb.・canary.・gateway.）も。語の中のどこに在っても当てる（self）
+const DISCORD_HOSTS = ["discord.com", "discordapp.com", "discord.gg"];
+const DISCORD_HOST_RE = new RegExp(`(^|[^A-Za-z0-9-])([A-Za-z0-9-]+\\.)*(${DISCORD_HOSTS.map((h) => h.replace(/\./g, "\\.")).join("|")})(?![A-Za-z0-9-])`, "i");
+function touchesDiscord(t: string): boolean {
+  return DISCORD_HOST_RE.test(t);
+}
+
+// ---- 外のサービスの取り返しのつかない操作（remote_destroy。discord.md §3.2）----
+
+// MCP の道具の名前の語（tool の部分を _・-・大文字の境で切った語のどれかが一致すれば当てる）
+const REMOTE_DESTROY_WORDS = ["delete", "remove", "destroy", "drop", "purge", "terminate", "revoke", "wipe", "erase", "uninstall", "truncate"];
+// mcp__<server>__<tool> の tool の部分を語に切る（英数字でない字・大文字の境。DELETEItem → delete・item）
+function toolWords(tool: string): string[] {
+  const at = tool.indexOf("__", 5);
+  const name = at < 0 ? tool.slice(5) : tool.slice(at + 2);
+  return (name.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+/g) ?? []).map((x) => x.toLowerCase());
+}
+function mcpRemoteDestroy(tool: string): boolean {
+  return toolWords(tool).some((w) => REMOTE_DESTROY_WORDS.includes(w));
+}
+
+// 大域オプションの値（vals）を飛ばした位置引数と、最初の depth 個の位置引数より前に、値を取るか分からないオプション（= の無い知らない物）が在ったか
+function leadWords(texts: string[], vals: string[], flags: string[], depth: number): { pos: string[]; unsure: boolean } {
+  const pos: string[] = [];
+  let unsure = false;
+  for (let i = 0; i < texts.length; i++) {
+    const t = texts[i]!;
+    if (t === "--") { pos.push(...texts.slice(i + 1)); break; }
+    if (!t.startsWith("-") || t === "-") { pos.push(t); continue; }
+    if (vals.includes(t)) { i++; continue; }
+    if (pos.length < depth && !t.includes("=") && !flags.includes(t) && !vals.includes(t.slice(0, 2))) unsure = true;
+  }
+  return { pos, unsure };
+}
+// HTTP の方法が DELETE か（-X DELETE・-XDELETE・--request DELETE・--request=DELETE・--method DELETE・--method=DELETE）
+function methodDelete(texts: string[], short: string | null, long: string[]): boolean {
+  return texts.some((t, k) => {
+    let v: string | undefined;
+    const name = t.split("=")[0]!;
+    if (t.startsWith("--") && long.some((l) => longIs(name, l))) v = t.includes("=") ? t.slice(t.indexOf("=") + 1) : texts[k + 1];
+    else if (short && /^-[^-]/.test(t) && t.includes(short)) {   // 束の中の -X（-sX DELETE・-sXDELETE）。前の字が値を取る物でも当てる側に倒す
+      const at = t.indexOf(short);
+      v = at < t.length - 1 ? t.slice(at + 1) : texts[k + 1];
+    }
+    return v !== undefined && v.toUpperCase() === "DELETE";
+  });
+}
+const KUBECTL_VALS = ["-n", "--namespace", "--context", "--cluster", "--kubeconfig", "-s", "--server", "--user", "--token", "--as", "--as-group", "--as-uid",
+  "--request-timeout", "--certificate-authority", "--client-certificate", "--client-key", "--cache-dir", "--tls-server-name", "-v", "--v", "--log-file", "--profile", "--profile-output"];
+const KUBECTL_FLAGS = ["--insecure-skip-tls-verify", "--match-server-version", "--warnings-as-errors", "--disable-compression"];
+const HELM_VALS = ["-n", "--namespace", "--kube-context", "--kubeconfig", "--kube-apiserver", "--kube-token", "--kube-as-user", "--kube-as-group", "--kube-ca-file",
+  "--kube-tls-server-name", "--registry-config", "--repository-cache", "--repository-config", "--burst-limit", "--qps"];
+const AWS_VALS = ["--profile", "--region", "--output", "--endpoint-url", "--query", "--color", "--ca-bundle", "--cli-read-timeout", "--cli-connect-timeout", "--cli-binary-format"];
+const AWS_FLAGS = ["--debug", "--no-verify-ssl", "--no-paginate", "--no-sign-request", "--no-cli-pager", "--cli-auto-prompt", "--no-cli-auto-prompt"];
+const PULUMI_VALS = ["-C", "--cwd", "-s", "--stack", "--color", "--tracing", "--logflow", "-v", "--verbose"];
+const CDK_VALS = ["-a", "--app", "-c", "--context", "-p", "--plugin", "--profile", "-r", "--role-arn", "-o", "--output", "--ca-bundle-path", "--proxy"];
+// 削除を副コマンドの語（: で区切った一節も。heroku apps:destroy・netlify sites:delete）で受ける SaaS の CLI
+const SAAS_CMDS = ["fly", "flyctl", "vercel", "heroku", "supabase", "netlify", "wrangler"];
+const SAAS_WORDS = ["destroy", "remove", "delete", "rm"];
+
+// name は剥がした後の名前、texts はその後ろの語。sub・sub2 は大域オプションを飛ばした位置引数（gh・docker・npm）
+function cliRemoteDestroy(name: string, texts: string[], sub: string | undefined, sub2: string | undefined, pos: string[]): boolean {
+  switch (name) {
+    case "gh":
+      // gh <組> delete（repo・release・secret・variable・label・gist・codespace・run・cache・issue など）・release delete-asset・repo deploy-key|autolink delete
+      return sub2 === "delete" || sub2 === "delete-asset" || (sub === "repo" && (sub2 === "deploy-key" || sub2 === "autolink") && pos[2] === "delete")
+        || (sub === "api" && methodDelete(texts, "X", ["method"]));
+    case "curl": return methodDelete(texts, "X", ["request"]);
+    case "wget": return methodDelete(texts, null, ["method"]);
+    case "http": case "https": case "xh": case "xhs": {   // HTTPie・xh: 最初の位置引数が方法
+      const p = positional(texts);
+      return p[0]?.toUpperCase() === "DELETE";
+    }
+    case "aws": {
+      const r = leadWords(texts, AWS_VALS, AWS_FLAGS, 2);
+      const op = (t: string | undefined): boolean => t !== undefined && /^(delete|terminate|remove)-/.test(t);
+      const s3 = (k: number): boolean => r.pos[k] === "s3" && ["rm", "rb"].includes(r.pos[k + 1] ?? "");
+      return op(r.pos[1]) || s3(0) || (r.unsure && r.pos.some((t, k) => op(t) || s3(k)));
+    }
+    case "gcloud": case "az":   // 組の深さが決まらないので、位置引数のどこかに delete
+      return positional(texts).includes("delete");
+    case "kubectl": {
+      const r = leadWords(texts, KUBECTL_VALS, KUBECTL_FLAGS, 1);
+      return r.pos[0] === "delete" || (r.unsure && r.pos.includes("delete"));
+    }
+    case "helm": {
+      const r = leadWords(texts, HELM_VALS, [], 1);
+      const del = ["uninstall", "delete", "del", "un"];
+      return del.includes(r.pos[0] ?? "") || (r.unsure && r.pos.some((t) => del.includes(t)));
+    }
+    case "terraform": {   // 大域オプションは -chdir=x の形だけ
+      const p = positional(texts);
+      return p[0] === "destroy" || (p[0] === "apply" && texts.some((t) => t === "-destroy" || t === "--destroy"));
+    }
+    case "pulumi": case "cdk": {
+      const r = leadWords(texts, name === "pulumi" ? PULUMI_VALS : CDK_VALS, [], 1);
+      const del = name === "pulumi" ? ["destroy", "down"] : ["destroy"];
+      return del.includes(r.pos[0] ?? "") || (r.unsure && r.pos.some((t) => del.includes(t)));
+    }
+    case "docker":
+      return (sub === "volume" && (sub2 === "rm" || sub2 === "remove")) || (sub === "system" && sub2 === "prune")
+        || (sub === "image" && sub2 === "prune" && texts.some((t) => longIs(t, "all") || shortHas(t, "a")));
+    case "npm": case "pnpm": case "yarn":
+      return sub === "unpublish";
+  }
+  if (SAAS_CMDS.includes(name)) return positional(texts).some((t) => t.split(":").some((x) => SAAS_WORDS.includes(x)));
+  return false;
+}
+
 // 自分の待ち受けを指す形（:8810・ホスト名とポートの語）。
 const LOCAL_HOST = /(^|[^A-Za-z0-9.])(localhost|ip6-localhost|127(\.\d{1,3}){0,3}|\[?::1\]?|0\.0\.0\.0|0)([^A-Za-z0-9.]|$)/;
 function touchesSelf(ts: string[], port: number): boolean {
@@ -1371,6 +1481,7 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     }
   }
   if (touchesSelf(ws.map((w) => w.text), st.at.port)) hit(acc, "self");
+  if (ws.some((w) => touchesDiscord(w.text))) hit(acc, "self");   // Discord へ直に送る道（discord.md §3.2・§4）
   if ([...ws, ...seg.redirs.map((r) => r.target)].some((w) => touchesBus(w.text, st.at))) hit(acc, "self");
 
   let redirOk = true;
@@ -1472,6 +1583,7 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   let notPass = false;
 
   // 副コマンドで配る・消す（その語を副コマンドとして取る命令だけ）
+  if (cliRemoteDestroy(name, texts, sub, sub2, pos)) hit(acc, "remote_destroy");
   const dsubs = DEPLOY_SUBS[name];
   if (dsubs && sub !== undefined && (dsubs.includes(sub) || sub.startsWith("deploy:"))) hit(acc, "deploy");
   if (name === "vercel" && (sub === undefined || texts.some((t) => longIs(t, "prod")))) hit(acc, "deploy");
@@ -1796,6 +1908,15 @@ function isLocalUrl(url: string, port: number): boolean {
     || /^\d+$/.test(host);   // 10 進の 1 つの数（2130706433 = 127.0.0.1）
 }
 
+// URL のホストが Discord のホストか（読めない URL は文字列のまま見る）。
+function isDiscordUrl(url: string): boolean {
+  try {
+    return touchesDiscord(new URL(url).hostname);
+  } catch {
+    return touchesDiscord(url);
+  }
+}
+
 function verdictOf(acc: Acc, pass: string | null): Verdict {
   const must = MUST_ORDER.find((r) => acc.must.has(r));
   if (must) return { ask: true, must: true, rule: must, danger: acc.danger };
@@ -1863,10 +1984,11 @@ function judgeInner(req: JudgeInput, env: RuleEnv): Verdict {
       return verdictOf(acc, "read");
     }
     if (tool === "WebFetch" || tool === "WebSearch") {
-      if (typeof input.url === "string" && isLocalUrl(input.url, at.port)) hit(acc, "self");
+      if (typeof input.url === "string" && (isLocalUrl(input.url, at.port) || isDiscordUrl(input.url))) hit(acc, "self");
     }
     if (tool.startsWith("mcp__")) {
       if (MCP_DEPLOY.test(tool)) hit(acc, "deploy");
+      if (mcpRemoteDestroy(tool)) hit(acc, "remote_destroy");
       for (const { key, value } of strings(input)) {
         if (isSqlDestroy(value)) hit(acc, "destroy", true);
         if (COMMAND_KEYS.includes(key.toLowerCase())) analyzeBash(value, st);

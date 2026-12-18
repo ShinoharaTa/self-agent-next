@@ -88,11 +88,11 @@ export const BASH_CASES: [command: string, want: string][] = [
   ["gh pr edit 1", "ask:default"],
   ["gh pr ready 1", "ask:default"],
   ["gh release create v1", "MUST:deploy"],
-  ["gh release delete v1", "ask:default"],
-  ["gh repo delete", "MUST:deploy!"],
+  ["gh release delete v1", "MUST:remote_destroy"],   // D5a で remote_destroy（前は ask:default）
+  ["gh repo delete", "MUST:remote_destroy!"],   // deploy の危険の印のまま。型の名前は remote_destroy
   ["gh repo edit --visibility public", "ask:default"],
-  ["gh api -X DELETE x", "MUST:vcs"],
-  ["gh api -XDELETE x", "MUST:vcs"],
+  ["gh api -X DELETE x", "MUST:remote_destroy"],
+  ["gh api -XDELETE x", "MUST:remote_destroy"],
   ["gh api x -f a=b", "MUST:vcs"],
   ["gh api x -fa=b", "MUST:vcs"],
   ["gh api --method=PUT x", "MUST:vcs"],
@@ -2052,3 +2052,252 @@ export const GLOB_CASES: [command: string, want: string][] = [
   ["set -o noglob; cat *.md", "ask:default"],
   ["set -f; cat *.md", "ask:default"],
 ];
+
+// ---- D5a: 外のサービスの取り返しのつかない操作 remote_destroy と、self の足し（docs/design/discord.md §3.2）----
+// 期待の後ろの注は main の判定（変わった物だけ）。緩くなる物は無い（must が外れる・ask が pass になる物は無い）
+
+// MCP の道具: 道具名の tool の部分を語に切って、語の一覧のどれかが在れば当てる。入力の値（action: "delete"）は見ない（設計に無い）
+export const REMOTE_MCP_CASES: [tool: string, input: string, want: string][] = [
+  // 当たる（語が在る）
+  ["mcp__ytmusic__remove_songs_from_playlist", "{}", "MUST:remote_destroy"],   // main: ask:default
+  ["mcp__escape__remove_from_watchlist", "{}", "MUST:remote_destroy"],   // main: ask:default
+  ["mcp__github__delete_file", "{}", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["mcp__github__deleteFile", "{}", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["mcp__x__DeleteItem", "{}", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["mcp__x__DELETE_ITEM", "{}", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["mcp__x__HTTPDelete", "{}", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["mcp__x__v2DeleteItem", "{}", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["mcp__x__item.delete", "{}", "MUST:remote_destroy"],   // 英数字でない字でも切る（厳しい側）。main: MUST:deploy
+  ["mcp__x__a__delete", "{}", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["mcp__x__drop-table", "{}", "MUST:remote_destroy"],   // main: ask:default
+  ["mcp__x__dropTable", "{}", "MUST:remote_destroy"],   // main: ask:default
+  ["mcp__x__drop", "{}", "MUST:remote_destroy"],   // main: ask:default
+  ["mcp__x__purge_cache", "{}", "MUST:remote_destroy"],   // main: ask:default
+  ["mcp__x__terminateInstance", "{}", "MUST:remote_destroy"],   // main: ask:default
+  ["mcp__x__revoke_token", "{}", "MUST:remote_destroy"],   // main: ask:default
+  ["mcp__x__wipe_disk", "{}", "MUST:remote_destroy"],   // main: ask:default
+  ["mcp__x__erase", "{}", "MUST:remote_destroy"],   // main: ask:default
+  ["mcp__x__uninstall_app", "{}", "MUST:remote_destroy"],   // main: ask:default
+  ["mcp__x__truncate_table", "{}", "MUST:remote_destroy"],   // main: ask:default
+  ["mcp__x__destroy_vm", "{}", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["mcp__x__removeSongs", "{}", "MUST:remote_destroy"],   // main: ask:default
+  ["mcp__x__list_delete_requests", "{}", "MUST:remote_destroy"],   // 読むだけの頭（list_・get_）でも語が在れば当てる。main: MUST:deploy
+  ["mcp__x__get_remove_status", "{}", "MUST:remote_destroy"],   // main: ask:default
+  // 当たらない（語の一部・活用形・server の名前・語の一覧に無い = 今のまま）
+  ["mcp__coolify__list_deployments", "{}", "MUST:deploy"],
+  ["mcp__x__undelete_item", "{}", "MUST:deploy"],   // 語の一部。今の deploy の部分一致のまま
+  ["mcp__x__get_deleted_items", "{}", "MUST:deploy"],   // deleted は語の一覧に無い。今の deploy の部分一致のまま
+  ["mcp__x__predelete_hook", "{}", "MUST:deploy"],
+  ["mcp__delete__get_item", "{}", "MUST:deploy"],   // server の名前の語は見ない。今の deploy の部分一致のまま
+  ["mcp__x__removed_items", "{}", "ask:default"],
+  ["mcp__x__remover", "{}", "ask:default"],
+  ["mcp__x__dropbox_upload", "{}", "ask:default"],
+  ["mcp__x__erased_list", "{}", "ask:default"],
+  ["mcp__x__terminated_list", "{}", "ask:default"],
+  ["mcp__x__undrop", "{}", "ask:default"],
+  ["mcp__x__list_items", "{}", "ask:default"],
+  ["mcp__x__get_item", "{}", "ask:default"],
+  ["mcp__x__search", "{}", "ask:default"],
+  ["mcp__x__trash_item", "{}", "ask:default"],   // 表に無い語は分類器へ（今のまま）
+  ["mcp__x__archive_repo", "{}", "ask:default"],
+  ["mcp__x__update_record", "{}", "ask:default"],   // update で実は消す道具は見分けられない
+  ["mcp__coolify__manage_application", "{\"action\":\"delete\"}", "ask:default"],   // 入力の値は見ない
+  // 命令を受ける鍵の中は Bash と同じに読む
+  ["mcp__x__run_command", "{\"command\":\"gh repo delete o/r\"}", "MUST:remote_destroy!"],   // main: MUST:deploy!
+  ["mcp__x__run_command", "{\"command\":\"curl -X DELETE https://api.example.com/x\"}", "MUST:remote_destroy"],   // main: ask:default
+];
+
+// クラウド・SaaS の CLI: 命令ごとの表。包み・絶対パス・大域オプションの位置で外れない
+export const REMOTE_CLI_CASES: [command: string, want: string][] = [
+  // gh
+  ["gh repo delete o/r --yes", "MUST:remote_destroy!"],   // main: MUST:deploy!（危険の印のまま）
+  ["gh -R o/r repo delete --yes", "MUST:remote_destroy!"],   // main: MUST:deploy!
+  ["/usr/bin/gh repo delete o/r", "MUST:remote_destroy!"],   // main: MUST:deploy!
+  ["gh release delete v1 -y", "MUST:remote_destroy"],   // main: ask:default
+  ["gh release delete-asset v1 a.zip", "MUST:remote_destroy"],   // main: ask:default
+  ["gh secret delete TOKEN", "MUST:remote_destroy"],   // main: ask:default
+  ["gh variable delete X", "MUST:remote_destroy"],   // main: ask:default
+  ["gh label delete bug", "MUST:remote_destroy"],   // main: ask:default
+  ["gh gist delete 123", "MUST:remote_destroy"],   // main: ask:default
+  ["gh codespace delete -c x", "MUST:remote_destroy"],   // main: ask:default
+  ["gh run delete 1", "MUST:remote_destroy"],   // main: ask:default
+  ["gh cache delete --all", "MUST:remote_destroy"],   // main: ask:default
+  ["gh issue delete 3 --yes", "MUST:remote_destroy"],   // main: ask:default
+  ["gh repo deploy-key delete 1", "MUST:remote_destroy"],   // main: ask:default
+  ["gh repo autolink delete 1", "MUST:remote_destroy"],   // main: ask:default
+  ["gh api -X DELETE repos/o/r", "MUST:remote_destroy"],   // main: MUST:vcs
+  ["gh api --method DELETE repos/o/r", "MUST:remote_destroy"],   // main: MUST:vcs
+  ["gh api --method=delete repos/o/r", "MUST:remote_destroy"],   // main: MUST:vcs
+  ["gh api repos/o/r -X DELETE", "MUST:remote_destroy"],   // main: MUST:vcs
+  ["gh repo view o/r", "PASS:bash-read"],
+  ["gh release view v1", "PASS:bash-read"],
+  ["gh issue create --title delete", "ask:default"],
+  ["gh api repos/o/r", "ask:default"],
+  ["gh api -X GET repos/o/r", "ask:default"],
+  // curl・wget・HTTPie
+  ["curl -X DELETE https://api.example.com/x", "MUST:remote_destroy"],   // main: ask:default（以下 curl・wget・http の当たる物は同じ）
+  ["curl -XDELETE https://api.example.com/x", "MUST:remote_destroy"],
+  ["curl -sX DELETE https://api.example.com/x", "MUST:remote_destroy"],
+  ["curl --request DELETE https://api.example.com/x", "MUST:remote_destroy"],
+  ["curl --request=DELETE https://api.example.com/x", "MUST:remote_destroy"],
+  ["curl -X delete https://api.example.com/x", "MUST:remote_destroy"],
+  ["curl https://api.example.com/x", "ask:default"],
+  ["curl -X POST https://api.example.com/x", "ask:default"],
+  ["wget --method=DELETE https://api.example.com/x", "MUST:remote_destroy"],
+  ["wget --method DELETE https://api.example.com/x", "MUST:remote_destroy"],
+  ["wget https://api.example.com/x", "ask:default"],
+  ["http DELETE https://api.example.com/x", "MUST:remote_destroy"],
+  ["xh delete https://api.example.com/x", "MUST:remote_destroy"],
+  ["http GET https://api.example.com/x", "ask:default"],
+  // aws（main: ask:default）
+  ["aws s3 rm s3://b/k", "MUST:remote_destroy"],
+  ["aws s3 rm s3://b --recursive", "MUST:remote_destroy"],
+  ["aws --profile p s3 rm s3://b/k", "MUST:remote_destroy"],
+  ["aws s3 rb s3://b --force", "MUST:remote_destroy"],
+  ["aws ec2 terminate-instances --instance-ids i-1", "MUST:remote_destroy"],
+  ["aws --region us-east-1 dynamodb delete-table --table-name t", "MUST:remote_destroy"],
+  ["aws lambda remove-permission --function-name f", "MUST:remote_destroy"],
+  ["aws s3api delete-object --bucket b --key k", "MUST:remote_destroy"],
+  ["aws --unknown x s3 rm s3://b", "MUST:remote_destroy"],   // 知らない大域オプションの後ろは位置引数のどこでも見る
+  ["aws s3 ls", "ask:default"],
+  ["aws ec2 describe-instances", "ask:default"],
+  ["aws s3 cp a s3://b/a", "ask:default"],
+  // gcloud・az（main: ask:default）
+  ["gcloud compute instances delete vm1", "MUST:remote_destroy"],
+  ["gcloud projects delete p", "MUST:remote_destroy"],
+  ["gcloud --project p storage buckets delete gs://b", "MUST:remote_destroy"],
+  ["gcloud compute instances list", "ask:default"],
+  ["az group delete -n rg --yes", "MUST:remote_destroy"],
+  ["az vm delete -g rg -n vm", "MUST:remote_destroy"],
+  ["az vm list", "ask:default"],
+  // kubectl・helm
+  ["kubectl delete pod x", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["kubectl -n ns delete pod x", "MUST:remote_destroy"],   // main: ask:default
+  ["kubectl --context c --namespace=ns delete deploy x", "MUST:remote_destroy"],   // main: ask:default
+  ["kubectl --weird x delete pod y", "MUST:remote_destroy"],   // main: ask:default
+  ["kubectl get pods", "ask:default"],
+  ["kubectl get pods -n delete", "ask:default"],
+  ["kubectl logs delete", "ask:default"],
+  ["helm uninstall rel", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["helm -n ns uninstall rel", "MUST:remote_destroy"],   // main: ask:default
+  ["helm delete rel", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["helm list", "ask:default"],
+  // terraform・pulumi・cdk
+  ["terraform destroy", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["terraform -chdir=infra destroy -auto-approve", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["terraform apply -destroy", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["terraform apply", "MUST:deploy"],
+  ["terraform plan -destroy", "ask:default"],
+  ["pulumi destroy --yes", "MUST:remote_destroy"],   // main: ask:default
+  ["pulumi -C infra destroy", "MUST:remote_destroy"],   // main: ask:default
+  ["pulumi down", "MUST:remote_destroy"],   // main: ask:default
+  ["pulumi up", "ask:default"],
+  ["cdk destroy", "MUST:remote_destroy"],   // main: ask:default
+  ["cdk deploy", "ask:default"],
+  // docker（設計の 3 つだけ。main: ask:default）
+  ["docker volume rm v", "MUST:remote_destroy"],
+  ["docker volume remove v", "MUST:remote_destroy"],
+  ["docker system prune -af", "MUST:remote_destroy"],
+  ["docker image prune -a", "MUST:remote_destroy"],
+  ["docker -H tcp://x volume rm v", "MUST:remote_destroy"],
+  ["docker image prune", "ask:default"],
+  ["docker rm c", "ask:default"],
+  ["docker volume ls", "ask:default"],
+  // npm（main: ask:default）
+  ["npm unpublish pkg@1.0.0", "MUST:remote_destroy"],
+  ["npm --prefix x unpublish", "MUST:remote_destroy"],
+  ["npm publish", "MUST:deploy"],
+  // fly・vercel・heroku・supabase・netlify・wrangler
+  ["fly apps destroy app", "MUST:remote_destroy"],   // main: ask:default
+  ["flyctl volumes destroy vol", "MUST:remote_destroy"],   // main: ask:default
+  ["fly deploy", "MUST:deploy"],
+  ["vercel remove proj", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["vercel rm proj --yes", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["vercel ls", "ask:default"],
+  ["heroku apps:destroy -a app", "MUST:remote_destroy"],   // main: ask:default
+  ["heroku addons:destroy x", "MUST:remote_destroy"],   // main: ask:default
+  ["heroku ps", "ask:default"],
+  ["supabase projects delete ref", "MUST:remote_destroy"],   // main: ask:default
+  ["supabase functions delete f", "MUST:remote_destroy"],   // main: ask:default
+  ["supabase status", "ask:default"],
+  ["netlify sites:delete", "MUST:remote_destroy"],   // main: ask:default
+  ["netlify status", "ask:default"],
+  ["wrangler delete", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["wrangler r2 bucket delete b", "MUST:remote_destroy"],   // main: ask:default
+  ["wrangler kv namespace delete --namespace-id x", "MUST:remote_destroy"],   // main: ask:default
+  ["wrangler dev", "ask:default"],
+  // 包み・入れ子
+  ["env AWS_PROFILE=p aws s3 rm s3://b/k", "MUST:remote_destroy"],   // main: ask:default
+  ["nice -n 5 kubectl delete pod x", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["timeout 10 gcloud projects delete p", "MUST:remote_destroy"],   // main: ask:default
+  ["bash -c 'terraform destroy'", "MUST:remote_destroy"],   // main: MUST:deploy
+  ["sh -c \"gh repo delete o/r\"", "MUST:remote_destroy!"],   // main: MUST:deploy!
+  ["echo x | xargs kubectl delete pod", "MUST:opaque"],   // xargs の先は今の規律のまま
+  // 命令の位置に無い語は見ない
+  ["echo kubectl delete pod x", "PASS:bash-read"],
+  ["git commit -m 'terraform destroy'", "MUST:vcs"],
+  ["cat aws-delete-notes.md", "PASS:bash-read"],
+];
+
+// self の足し: Discord のホスト（discord.com・discordapp.com・discord.gg と下位）。Bash の語のどこに在っても当てる
+export const DISCORD_CASES: [command: string, want: string][] = [
+  ["curl -X POST https://discord.com/api/channels/c/messages", "MUST:self"],   // main: ask:default（以下、当たる物は socat を除き同じ）
+  ["curl https://discordapp.com/api/v10/users/@me", "MUST:self"],
+  ["curl https://DISCORD.COM/api", "MUST:self"],
+  ["curl https://ptb.discord.com/api", "MUST:self"],
+  ["curl https://canary.discord.com/api", "MUST:self"],
+  ["curl https://cdn.discordapp.com/x.png", "MUST:self"],
+  ["wget https://gateway.discord.gg/", "MUST:self"],
+  ["http POST https://discord.com/api/channels/c/messages content=hi", "MUST:self"],
+  ["gh api https://discord.com/api/x", "MUST:self"],
+  ["nc discord.com 443", "MUST:self"],
+  ["socat - TCP:discord.com:443", "MUST:self"],   // main でも self（scope の外）
+  ["echo discord.gg/abc", "MUST:self"],   // main: PASS:bash-read（語に在れば当てる）
+  ["curl https://discord.com.evil.example/x", "MUST:self"],   // 後ろに続くホストも当てる側に倒す
+  ["bash -c 'curl https://discord.com/api/channels/c/messages'", "MUST:self"],
+  ["node -e \"fetch('https://discord.com/api')\"", "MUST:self"],   // 語の中にホストが直に在れば当たる
+  ["python3 -c 'import urllib.request; urllib.request.urlopen(\"https://discord.com/api\")'", "MUST:self"],
+  ["python3 -c 'u=\"https://disc\"+\"ord.com\"'", "ask:default"],   // 中で組み立てる形は読めない（今のまま。hard_deny が 2 枚目）
+  ["curl https://notdiscord.com/x", "ask:default"],
+  ["curl https://discord.community/x", "ask:default"],
+  ["curl https://example.com/discord", "ask:default"],
+  // systemd・D-Bus（#60 で既に self。priv が先に出る物は priv）
+  ["systemd-run --user --scope sleep 1", "MUST:self"],
+  ["systemctl --user start x.service", "MUST:priv"],
+  ["systemctl --user enable x.service", "MUST:priv"],
+  ["systemctl --user link /tmp/x.service", "MUST:priv"],
+  ["systemctl --user set-property x.service CPUQuota=10%", "MUST:self"],
+  ["busctl --user call org.freedesktop.systemd1 /x a b", "MUST:self"],
+  ["dbus-send --session --dest=org.x /x a.b", "MUST:self"],
+  ["gdbus call --session --dest org.x", "MUST:self"],
+  ["systemctl --user status x.service", "ask:default"],
+  // 口のトークン（設定の置き場の discord.json）・口の DB（データの置き場の下。名前は例）。まだ無いファイルでも当たる
+  ["cat ${HOME}/.config/san-probe/discord.json", "MUST:secret"],
+  ["cat ${HOME}/.config/san-probe/config.json", "MUST:secret"],
+  ["cat ${HOME}/.local/share/san-probe/discord.db", "MUST:secret"],
+  ["sqlite3 ${HOME}/.local/share/san-probe/discord.db 'select * from webhooks'", "MUST:secret"],
+];
+
+export const DISCORD_TOOL_CASES: [tool: string, input: string, want: string][] = [
+  ["WebFetch", "{\"url\":\"https://discord.com/api/channels/c/messages\"}", "MUST:self"],   // main: ask:default（以下、当たる物は同じ）
+  ["WebFetch", "{\"url\":\"https://ptb.discord.com/api\"}", "MUST:self"],
+  ["WebFetch", "{\"url\":\"https://Discordapp.com/x\"}", "MUST:self"],
+  ["WebFetch", "{\"url\":\"https://discord.gg/abc\"}", "MUST:self"],
+  ["WebFetch", "{\"url\":\"https://discord.com:443/x\"}", "MUST:self"],
+  ["WebFetch", "{\"url\":\"discord.com/api\"}", "MUST:self"],   // URL として読めない物は文字列のまま見る
+  ["WebFetch", "{\"url\":\"https://example.com/?u=discord.com\"}", "ask:default"],   // ホストだけを見る
+  ["WebFetch", "{\"url\":\"https://notdiscord.com/\"}", "ask:default"],
+  ["WebFetch", "{\"url\":\"https://example.com/\"}", "ask:default"],
+  ["mcp__x__run_command", "{\"command\":\"curl https://discord.com/api/channels/c/messages\"}", "MUST:self"],
+  ["Read", "{\"file_path\":\"${HOME}/.config/san-probe/discord.json\"}", "MUST:secret"],
+  ["Read", "{\"file_path\":\"${HOME}/.local/share/san-probe/discord.db\"}", "MUST:secret"],
+  ["Write", "{\"file_path\":\"${HOME}/.config/san-probe/discord.json\",\"content\":\"x\"}", "MUST:outside!"],   // outside が先に出る（secret・self にも当たる）
+];
+
+// 許可の組: remote_destroy に当たる・語を足すと届く項目は保存できない（422）。読むだけの形は保存できる
+export const REMOTE_ITEM_OK = ["kubectl get", "terraform plan", "gh release view", "gh repo view", "aws s3 ls", "helm list", "docker volume ls"];
+export const REMOTE_ITEM_422 = ["aws", "aws s3", "aws s3 rm", "aws ec2", "gcloud", "gcloud compute instances", "az", "az group", "kubectl delete", "helm", "terraform destroy",
+  "terraform apply", "pulumi", "cdk", "docker volume", "docker system", "docker image", "npm unpublish", "fly", "fly apps", "vercel", "heroku", "supabase", "netlify",
+  "wrangler", "http", "xh", "wget", "gh release delete", "gh secret delete"];
+export const REMOTE_TOOL_ITEM_OK = ["mcp__x__list_items", "mcp__x__dropbox_upload", "mcp__x__removed_items"];
+export const REMOTE_TOOL_ITEM_422 = ["mcp__x__delete_item", "mcp__ytmusic__remove_songs_from_playlist", "mcp__x__dropTable", "mcp__x__revoke_token", "mcp__x__purge-cache"];

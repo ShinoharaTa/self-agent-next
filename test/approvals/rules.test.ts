@@ -7,7 +7,8 @@ import { judge, mustAsk, parseBash, type RuleEnv, type Verdict } from "../../src
 import { makeTmpDir } from "../helpers/tmp-db.ts";
 import { bashItemProblem, effectivePolicy, toolItemProblem } from "../../src/approvals/policy.ts";
 import { AUTORUN_CASES, AUTORUN_TOOL_CASES, BASH_CASES, BASH_CASES_2, GLOB_CASES, ITEM_422, ITEM_OK, POLICY_CASES, POLICY_CASES_2, POLICY_ITEMS_2, SCOPE_CASES, SCOPE_ITEM_422, SCOPE_ITEM_OK, SCOPE_TOOL_CASES,
-  TOOL_CASES, TOOL_CASES_2, TOOL_ITEM_422, TOOL_ITEM_OK } from "./cases.ts";
+  TOOL_CASES, TOOL_CASES_2, TOOL_ITEM_422, TOOL_ITEM_OK, REMOTE_MCP_CASES, REMOTE_CLI_CASES, DISCORD_CASES, DISCORD_TOOL_CASES, REMOTE_ITEM_OK, REMOTE_ITEM_422,
+  REMOTE_TOOL_ITEM_OK, REMOTE_TOOL_ITEM_422 } from "./cases.ts";
 
 const tmp = makeTmpDir();
 after(() => tmp.cleanup());
@@ -106,6 +107,51 @@ test(`道具の表（${TOOL_CASES.length + TOOL_CASES_2.length} 件）`, () => {
     if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
   }
   assert.deepEqual(bad, []);
+});
+
+test(`remote_destroy（D5a）: MCP の道具名 ${REMOTE_MCP_CASES.length} 件・CLI ${REMOTE_CLI_CASES.length} 件`, () => {
+  assert.ok(REMOTE_MCP_CASES.length >= 30);
+  assert.ok(REMOTE_CLI_CASES.length >= 60);
+  const bad: string[] = [];
+  for (const [name, input, want] of REMOTE_MCP_CASES) {
+    const got = t(name, JSON.parse(place(input)));
+    if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
+  }
+  for (const [cmd, want] of REMOTE_CLI_CASES) {
+    const got = b(place(cmd));
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test(`self の足し（D5a）: Discord のホスト・systemd・口の置き場（${DISCORD_CASES.length + DISCORD_TOOL_CASES.length} 件）`, () => {
+  const bad: string[] = [];
+  for (const [cmd, want] of DISCORD_CASES) {
+    const got = b(place(cmd));
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
+  }
+  for (const [name, input, want] of DISCORD_TOOL_CASES) {
+    const got = t(name, JSON.parse(place(input)));
+    if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test("remote_destroy（D5a）: 許可の組・tools_allow に入れられない（422）。入れても判定は訊く", () => {
+  const bad: string[] = [];
+  for (const it of REMOTE_ITEM_OK) if (bashItemProblem(it, env) !== null) bad.push(`保存できるはず: ${it}（${bashItemProblem(it, env)}）`);
+  for (const it of REMOTE_ITEM_422) if (bashItemProblem(it, env) === null) bad.push(`422 のはず: ${it}`);
+  for (const it of REMOTE_TOOL_ITEM_OK) if (toolItemProblem(it, env) !== null) bad.push(`保存できるはず: ${it}`);
+  for (const it of REMOTE_TOOL_ITEM_422) if (toolItemProblem(it, env) === null) bad.push(`422 のはず: ${it}`);
+  assert.deepEqual(bad, []);
+  // DB に直に書かれた形でも effectivePolicy で落ち、判定は必ず訊く
+  const eff = effectivePolicy({ bash_allow: ["aws s3 rm", "kubectl delete", "gh release delete"], tools_allow: ["mcp__x__delete_item"] }, env);
+  assert.deepEqual(eff.bash_allow, []);
+  assert.deepEqual(eff.tools_allow, []);
+  const raw: Policy = { bash_allow: ["aws s3 rm", "kubectl delete"], tools_allow: ["mcp__x__delete_item"] };
+  assert.equal(b("aws s3 rm s3://b/k", raw), "MUST:remote_destroy");
+  assert.equal(b("kubectl delete pod x", raw), "MUST:remote_destroy");
+  assert.equal(t("mcp__x__delete_item", {}, raw), "MUST:remote_destroy");
 });
 
 test(`scope の外へ出る命令（${SCOPE_CASES.length + SCOPE_TOOL_CASES.length} 件。#50）: 必ず訊く。読むだけの形は今のまま`, () => {
