@@ -8,7 +8,7 @@ import { makeTmpDir } from "../helpers/tmp-db.ts";
 import { bashItemProblem, effectivePolicy, toolItemProblem } from "../../src/approvals/policy.ts";
 import { AUTORUN_CASES, AUTORUN_TOOL_CASES, BASH_CASES, BASH_CASES_2, GLOB_CASES, ITEM_422, ITEM_OK, POLICY_CASES, POLICY_CASES_2, POLICY_ITEMS_2, SCOPE_CASES, SCOPE_ITEM_422, SCOPE_ITEM_OK, SCOPE_TOOL_CASES,
   TOOL_CASES, TOOL_CASES_2, TOOL_ITEM_422, TOOL_ITEM_OK, REMOTE_MCP_CASES, REMOTE_CLI_CASES, DISCORD_CASES, DISCORD_TOOL_CASES, REMOTE_ITEM_OK, REMOTE_ITEM_422,
-  REMOTE_TOOL_ITEM_OK, REMOTE_TOOL_ITEM_422, REVIEW_BASH_CASES, REVIEW_TOOL_CASES } from "./cases.ts";
+  REMOTE_TOOL_ITEM_OK, REMOTE_TOOL_ITEM_422, REVIEW_BASH_CASES, REVIEW_TOOL_CASES, SELF_BODY_CASES } from "./cases.ts";
 
 const tmp = makeTmpDir();
 after(() => tmp.cleanup());
@@ -163,6 +163,16 @@ test(`PR #74 のレビューの探り（Bash ${REVIEW_BASH_CASES.length} 件・�
   for (const [name, input, want] of REVIEW_TOOL_CASES) {
     const got = t(name, JSON.parse(place(input)));
     if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test(`解釈系・シェルの本文で scope の外へ出る形（${SELF_BODY_CASES.length} 件。#76 のレビュー）`, () => {
+  const bad: string[] = [];
+  for (const [cmd, want] of SELF_BODY_CASES) {
+    const v = bash(place(cmd));
+    const got = fmt(v);
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
   }
   assert.deepEqual(bad, []);
 });

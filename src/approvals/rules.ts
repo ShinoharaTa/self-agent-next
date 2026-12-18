@@ -976,6 +976,12 @@ const NET_CMDS = ["curl", "wget", "http", "https", "xh", "xhs", "nc", "ncat", "n
   "aria2c", "lftp", "ftp"];
 const INTERP_CMDS = ["node", "nodejs", "python", "python2", "python3", "perl", "ruby", "php", "deno", "bun", "lua", "Rscript", "osascript"];
 
+// 解釈系・シェルの本文と opaque の粗い読みで self に当てる形（scope の外へ出る道。#76 のレビュー）。当たり過ぎてよい
+const SELF_BODY = /cgroup\.(procs|threads)|\/sys\/fs\/cgroup|\/proc\/(\d+|self|thread-self)\/|org\.freedesktop\.systemd1|(^|[^A-Za-z0-9_-])(busctl|systemctl|systemd-run|dbus-send|gdbus)([^A-Za-z0-9_-]|$)|self-agent-next[^\s'"\/]*\.(service|scope|socket|timer|slice|target)/;
+function selfInBody(t: string, at: Where): boolean {
+  return SELF_BODY.test(t) || at.selfDirs.some((d) => t.includes(d)) || at.sockDirs.some((d) => t.includes(d));
+}
+
 // ---- 外のサービスの取り返しのつかない操作（remote_destroy。discord.md §3.2）----
 
 // MCP の道具の名前の語（tool の部分を語に切り、語がこれと一致するか、これで始まるか終われば当てる。un で始まる語は除く）
@@ -1170,7 +1176,7 @@ function coarse(raw: string, st: State): void {
       if (COARSE_DESTROY.test(t.slice(m.index + m[0].length, m.index + m[0].length + 200))) { hit(st.acc, "remote_destroy"); break; }
     }
   }
-  if (touchesDiscord(t) || COARSE_SELF.test(t) || st.at.selfDirs.some((d) => t.includes(d)) || st.at.sockDirs.some((d) => t.includes(d))
+  if (touchesDiscord(t) || COARSE_SELF.test(t) || selfInBody(t, st.at) || st.at.selfDirs.some((d) => t.includes(d)) || st.at.sockDirs.some((d) => t.includes(d))
     || touchesSelf(t.split(/\s+/), st.at.port)) hit(st.acc, "self");
   if (SECRET_TOKENS.some((x) => t.includes(x)) || HOME_SECRETS.some((x) => t.includes(x)) || t.includes("/proc/") || st.at.secrets.some((d) => t.includes(d))) hit(st.acc, "secret");
   if (COARSE_DANGER.some((re) => re.test(t)) || isSqlDestroy(t.slice(0, MAX_COMMAND))) st.acc.danger = true;
@@ -1665,6 +1671,8 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   // Discord へ直に送る道（discord.md §3.2・§4）: 通信する命令の引数・解釈系とシェルの語と本文（-c・-e・ヒアドキュメント）・| でそれらへ流す前の語
   if ((NET_CMDS.includes(name) || INTERP_CMDS.includes(name) || SHELLS.includes(name) || name === "eval" || (name === "gh" && texts.includes("api")))
     && [...segTexts, ...prevChain].some(touchesDiscord)) hit(acc, "self");
+  // 解釈系・シェル・eval の語と本文（-c・-e・ヒアドキュメント）で cgroup・/proc・systemd・san の置き場・口の unit に触れる形
+  if ((INTERP_CMDS.includes(name) || SHELLS.includes(name) || name === "eval") && segTexts.some((x) => selfInBody(x, st.at))) hit(acc, "self");
   // 外のサービスの削除（表の命令と、パッケージを走らせる包みの中の命令）
   if (cliRemoteDestroy(name, texts)) hit(acc, "remote_destroy");
   const inner = runnerInner(name, texts);
