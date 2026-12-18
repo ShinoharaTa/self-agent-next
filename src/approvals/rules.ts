@@ -1020,7 +1020,7 @@ function readDest(name: string, args: Word[]): { targets: DestArg[]; pos: Word[]
 }
 const WRITE_CMDS = ["rm", "mv", "cp", "tee", "ln", "chmod", "chown", "chgrp", "mkdir", "touch", "dd", "truncate", "install", "rmdir", "unlink", "shred"];
 // xargs の先に来てよい物（標準入力から来る語で命令が変わらない）
-const XARGS_OK = ["grep", "rg", "cat", "head", "tail", "wc", "ls", "echo", "printf", "stat", "file", "basename", "dirname", "realpath", "sort", "uniq", "du", "diff"];
+const XARGS_OK = ["grep", "rg", "cat", "head", "tail", "wc", "ls", "echo", "printf", "stat", "file", "basename", "dirname", "realpath", "sort", "du", "diff"];   // uniq は入れない（足した 2 つ目が出力先）
 const MCP_DEPLOY = /deploy|merge|push|publish|delete|destroy|rollback|restart|stop/i;
 const SYSTEMCTL_BAD = ["stop", "restart", "disable", "kill", "mask", "edit", "kill-user", "kill-session", "terminate-user", "terminate-session",
   "poweroff", "reboot", "halt", "isolate", "start", "enable", "link", "daemon-reexec", "set-environment", "import-environment", "try-restart", "reload-or-restart"];
@@ -1620,7 +1620,11 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
       if (longIs(t, "compress-program")) notPass = true;
     });
   }
-  if (name === "uniq" && positional(texts).length > 1) { notPass = true; writeTo(positional(texts)[1]); }
+  if (name === "uniq") {
+    // 2 つ目の位置は出力先。位置の語にグロブ・展開が在ると、当たりの数で出力先が変わる（uniq .git/c* の 2 つ目を上書き）
+    if (args.some((w) => !w.text.startsWith("-") && (!w.lit || isGlob(w.uq) || hasBrace(w.uq)))) opaque("uniq の位置のグロブ・展開");
+    if (positional(texts).length > 1) { notPass = true; writeTo(positional(texts)[1]); }
+  }
   if (name === "file" && texts.some((t) => shortHas(t, "C") || longIs(t, "compile"))) notPass = true;
   if (name === "date" && texts.some((t) => shortHas(t, "s") || longIs(t, "set"))) notPass = true;
   if (name === "sed") {

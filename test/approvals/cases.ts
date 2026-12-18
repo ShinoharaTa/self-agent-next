@@ -2000,6 +2000,24 @@ export const GLOB_CASES: [command: string, want: string][] = [
   ["uniq .git/hooks/*", "MUST:opaque"],
   ["uniq src/*", "MUST:opaque"],
   ["uniq a.md src/*", "MUST:opaque"],
+  // uniq の位置の語にグロブ・展開が在れば常に opaque（当たりの数で 2 つ目 = 出力先が変わる。#64 の再確認）
+  ["uniq pats/p?", "MUST:opaque"],
+  ["uniq .git/c*", "MUST:opaque"],
+  ["uniq pats/p[ab]", "MUST:opaque"],
+  ["uniq {a,b}.md", "MUST:opaque"],
+  ["uniq $(echo a.md)", "MUST:opaque"],
+  ["uniq -c pats/p?", "MUST:opaque"],
+  ["ls | xargs uniq", "MUST:opaque"],
+  // 直に書いた 2 つ: 2 つ目は書き込み（cwd の中の普通のファイルは訊く・guard・outside）
+  ["uniq a.md", "PASS:bash-read"],
+  ["uniq -c a.md", "PASS:bash-read"],
+  ["uniq a.md b.md", "ask:default"],
+  ["uniq a.md .git/config", "MUST:guard"],
+  ["uniq a.md ../x", "MUST:outside"],
+  ["uniq a.md 'p*'", "ask:default"],
+  // 型の位置の […] は厳しい側のまま（引用すれば通る）
+  ["grep [[:space:]] a.md", "MUST:opaque"],
+  ["grep '[[:space:]]' a.md", "PASS:bash-read"],
   ["diff src/*", "MUST:opaque"],
   ["sort src/*", "PASS:bash-read"],
   ["sort -o x src/*", "MUST:opaque"],   // -o は表に無いので展開しない（今のまま）
