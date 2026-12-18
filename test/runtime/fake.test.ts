@@ -17,7 +17,7 @@ const RESULT: Event = { type: "result", conversationId: "c1", usage: USAGE };
 function spec(turnId = "t1"): TurnSpec {
   return {
     turnId, sessionId: "s1", cwd: "/tmp", model: null, effort: null, conversationId: null,
-    prompt: "やって", env: { SAN_TURN: turnId }, unit: `san-x-${turnId}`, forceAsk: () => false,
+    prompt: "やって", env: { SAN_TURN: turnId }, unit: `san-x-${turnId}`, judge: () => "pass",
   };
 }
 
@@ -280,8 +280,8 @@ test("ports.ts と runtime/types.ts は型だけ（実行時の値を持たな�
   }
   // 型として使えることの確認（型検査で落ちなければよい）。
   const scopes: Scopes = { list: async () => [], stop: async () => {} };
-  const gate: Pick<Gate, "mustAsk"> = { mustAsk: () => true };
-  assert.equal(gate.mustAsk("/tmp", "Bash", {}), true);
+  const gate: Pick<Gate, "judge"> = { judge: () => "ask" };
+  assert.equal(gate.judge("/tmp", {}, "Bash", {}), "ask");
   assert.deepEqual(await scopes.list("san-"), []);
 });
 

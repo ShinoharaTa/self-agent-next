@@ -7,10 +7,10 @@ import { createNotice, handleApprovalNotice } from "../core/notices.ts";
 import { CoreError, type Ctx } from "../core/store.ts";
 import { newId } from "../lib/id.ts";
 import type { PeerOrigin } from "../os/peer.ts";
-import type { Ask, Gate } from "../ports.ts";
+import type { Ask, Gate, Policy } from "../ports.ts";
 import type { Answer, Question } from "../runtime/types.ts";
 import { effectivePolicy } from "./policy.ts";
-import { judge, mustAsk, type RuleEnv } from "./rules.ts";
+import { judge, type RuleEnv, type Verdict } from "./rules.ts";
 
 export const EXPIRED_TEXT = "時間切れで拒否";
 export const ENDED_TEXT = "ターンが終わった";
@@ -97,16 +97,20 @@ export class ApprovalGate implements Gate {
     this.#timeoutMs = opts.timeoutMin * 60_000;
   }
 
-  // §5.1 の (1)。core が TurnSpec.forceAsk に束ねる。
-  mustAsk(cwd: string, tool: string, input: Record<string, unknown>): boolean {
-    return mustAsk(cwd, tool, input, this.#env);
+  // §5.1 の判定（ask と同じ物）。core が TurnSpec.judge に束ね、アダプタが PreToolUse の呼び戻しで使う（§5.5 の 8）。
+  judge(cwd: string, policy: Policy, tool: string, input: Record<string, unknown>): "ask" | "pass" {
+    return this.#verdict(cwd, policy, tool, input).ask ? "ask" : "pass";
+  }
+
+  #verdict(cwd: string, policy: Policy, tool: string, input: Record<string, unknown>): Verdict {
+    return judge({ cwd, policy: effectivePolicy(policy, this.#env), tool, input: input ?? {} }, this.#env);
   }
 
   // 通す物は行を作らずに allow。訊く物は approvals + notices の行を作り、答えを待つ。質問は必ず訊く。
   ask(req: Ask): { pending: boolean; answer: Promise<Answer> } {
     const verdict = req.kind === "question"
       ? { ask: true, rule: "question", danger: false }
-      : judge({ cwd: req.cwd, policy: effectivePolicy(req.policy, this.#env), tool: req.tool, input: req.input ?? {} }, this.#env);
+      : this.#verdict(req.cwd, req.policy, req.tool, req.input);
     if (!verdict.ask) return { pending: false, answer: Promise.resolve({ requestId: req.requestId, behavior: "allow" }) };
     const ctx = this.#ctx;
     const now = ctx.clock.now();
