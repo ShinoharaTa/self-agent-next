@@ -14,6 +14,8 @@
 
 ### 今の self-agent と並べて動かす
 
+> 今の self-agent は 2026-12-18 に止めた（フックを外し、unit を止めて自動起動を無効に）。下は並べて動かしていた時の決まり
+
 今の self-agent は別の unit 名（`self-agent.service`）・別のポート・別のデータ置き場で動いている。こちらは unit 名 `self-agent-next.service`・ポート 8810・置き場 `~/.local/share/self-agent-next` と `~/.config/self-agent-next` で、名前もポートも重ならない。
 起こす前に `ss -ltnp | grep 8810` が空である事を確かめる（塞がっていれば Server は終了コード 1 で上がらない）。今の self-agent の unit には触らない。
 
@@ -89,6 +91,8 @@ ss -ltnp | grep 8810                             # 127.0.0.1:8810 だけで、0.
 
 ## 5. 外から開く（tailscale serve）
 
+> スマホには不要（仮の Web を開く時だけ）。D12（試験 2 でオーナーが Discord で 1 周を確かめた後）に消す。`docs/design/discord.md` §10
+
 端末の登録（6）より先に済ませる（登録の URL は `public_origin` で出る）。
 
 ```sh
@@ -103,6 +107,8 @@ tailscale serve status
 - やめる: `tailscale serve --https=9445 off`
 
 ## 6. 端末の登録（承認と設定の変更に要る）
+
+> スマホには不要（仮の Web を開く時だけ）。D12（試験 2 でオーナーが Discord で 1 周を確かめた後）に消す。`docs/design/discord.md` §10
 
 ブラウザで承認・許可の組・端末の操作をするには、その端末を 1 回だけ登録する（§7）。
 

@@ -1,6 +1,6 @@
 # self-agent-next
 
-個人用の「作業セッションの司令塔」。複数の機械の Server で動く作業セッション（Claude・Codex・agy）を、スマホと Discord から一か所で見て、承認し、頼む。
+個人用の「作業セッションの司令塔」。複数の機械の Server で動く作業セッション（Claude・Codex・agy）を、Discord から一か所で見て、承認し、頼む。
 タスク・リマインド・予定を扱う常駐の相棒（右腕）はその後に足す。
 Node 24 の TypeScript をビルドせずに直接動かす。公開リポジトリ。
 
@@ -8,6 +8,7 @@ Node 24 の TypeScript をビルドせずに直接動かす。公開リポジト
 
 - 要求・決定・制約: `docs/REQUIREMENTS.md`
 - 全体構成・段（M0〜M7）: `docs/design/architecture.md`
+- Discord と右腕のハブ（決定・形・承認・段取り D0〜D12）: `docs/design/discord.md`
 - 進み具合（1 か所）: `docs/status.md`
 - 決定の記録: `docs/decisions.md`
 
