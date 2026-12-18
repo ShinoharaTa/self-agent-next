@@ -546,10 +546,11 @@ function hasCreds(real: string, at: Where): boolean {
   }
 }
 
-// 秘密を持ちうる置き場の名前（最後の階層がグロブのとき、その親がこれなら secret。cat .claude/*・cat .ssh/*）
-const SECRET_PLACES = [...HOME_SECRETS, ".claude"];
-function isSecretPlace(p: string): boolean {
-  return SECRET_PLACES.some((e) => p === e || p.endsWith(`/${e}`));
+// 最後の階層がグロブのとき、その親が秘密を持ちうる置き場か（cat .ssh/*・cat ~/.claude/*）。
+// ほかの .claude は直下に資格情報が在るときだけ（cat .claude/settings*.json は当てない）
+function isSecretPlace(abs: string, real: string, at: Where): boolean {
+  if ([abs, real].some((p) => HOME_SECRETS.some((e) => p === e || p.endsWith(`/${e}`)))) return true;
+  return real === at.claudeDir || hasCreds(real, at);
 }
 
 function isSelfPath(real: string, at: Where): boolean {
@@ -695,7 +696,7 @@ function checkPath(text: string, uq: string, st: State, write: boolean): PathInf
     if (isSecret(abs, real, st.at)) hit(st.acc, "secret");
     if (isSelfPath(real, st.at)) hit(st.acc, "self");
     if (glob && !lastGlob && isSecretAncestor(real, st.at)) hit(st.acc, "secret");
-    if (lastGlob && (isSecretPlace(abs) || isSecretPlace(real))) hit(st.acc, "secret");   // 途中の階層のグロブは、固定の頭の下を全部読みうる
+    if (lastGlob && isSecretPlace(abs, real, st.at)) hit(st.acc, "secret");   // 途中の階層のグロブは、固定の頭の下を全部読みうる
     if (lastGlob && ((real === "/" && globMatch(lastGlob.pattern, lastGlob.uq, "proc"))
       || st.at.secrets.some((d) => dirname(d) === real && globMatch(lastGlob.pattern, lastGlob.uq, basename(d))))) hit(st.acc, "secret");
     if (write) {
@@ -714,7 +715,7 @@ function secretByGlob(fixed: string, g: { pattern: string; uq: string } | null, 
     const abs = resolve(dir, expandTilde(fixed, st.at.home));
     const real = realLoose(abs, st.at.b);
     if (!g) { if (isSecretAncestor(real, st.at)) hit(st.acc, "secret"); continue; }
-    if (isSecretPlace(abs) || isSecretPlace(real)) hit(st.acc, "secret");
+    if (isSecretPlace(abs, real, st.at)) hit(st.acc, "secret");
     if (real === "/" && globMatch(g.pattern, g.uq, "proc")) hit(st.acc, "secret");
     if (st.at.secrets.some((d) => dirname(d) === real && globMatch(g.pattern, g.uq, basename(d)))) hit(st.acc, "secret");
   }
@@ -757,34 +758,25 @@ const SAN_SUBS = ["approve", "deny", "answer", "project", "device"];
 // claude の副コマンドのうち、MCP・設定・プラグイン・本体・サインインを変える物（#43。self）。語は位置引数だけで見る
 const CLAUDE_MCP_SUBS = ["add", "add-json", "add-from-claude-desktop", "remove", "reset-project-choices"];
 const CLAUDE_TOP_SUBS = ["install", "update", "setup-token", "login", "logout"];
-// 副コマンドを探す起点の語。位置の語の中の最初の物から見る（claude --model x mcp add y。#50）
+// 起点の語。どれかの語（オプションの値も）がこれなら、mcp の読むだけの形を除いて self（claude -p mcp add x も。#50）
 const CLAUDE_STARTS = ["mcp", "plugin", "plugins", "config", "auth", ...CLAUDE_TOP_SUBS];
-// 本文を取るオプション（値の中の語・展開は副コマンドとして見ない）
+// 本文を取るオプション（直後の 1 語の展開は見ない）
 const CLAUDE_BODY_OPTS = ["-p", "--print", "--append-system-prompt", "--system-prompt"];
 
-// claude の後ろの語 ws が自分を変えるか。展開の語が副コマンドを探す範囲（最初の位置の語と起点より後ろ）に在れば読めないので self
+// claude の後ろの語 ws が自分を変えうるか。値を飛ばして読まず、厳しい側に倒す
 function claudeChangesSelf(ws: Word[]): boolean {
-  const pos: Word[] = [];
+  // 展開（lit でない語・グロブ）は、本文のオプションの直後の 1 語と --opt=値 を除いて self（claude --model x `echo mcp` add y）
   for (let i = 0; i < ws.length; i++) {
-    const t = ws[i]!.text;
-    if (CLAUDE_BODY_OPTS.includes(t)) { i++; continue; }
-    if (!t.startsWith("-") || t === "-") pos.push(ws[i]!);
+    const w = ws[i]!;
+    if (CLAUDE_BODY_OPTS.includes(w.text)) { i++; continue; }
+    if (/^--[^=]+=/.test(w.text)) continue;
+    if (!w.lit || isGlob(w.uq)) return true;
   }
-  const expanded = (w: Word): boolean => !w.lit || isGlob(w.uq);
-  const s = pos.findIndex((w) => CLAUDE_STARTS.includes(w.text));
-  if ((pos[0] && expanded(pos[0])) || (s >= 0 && pos.slice(s + 1).some(expanded))) return true;
-  if (s < 0) return false;
-  const a = pos[s]!.text;
-  const tail = pos.slice(s + 1).map((w) => w.text);   // 起点の後ろは位置を問わず探す（claude mcp --scope user add x）
-  if (a === "mcp") return tail.some((t) => CLAUDE_MCP_SUBS.includes(t));
-  if (a === "config") return tail[0] === "set";
-  if (a === "auth") return tail.includes("login") || tail.includes("logout");
-  if (a === "plugin" || a === "plugins") {
-    const m = tail.indexOf("marketplace");
-    if (m >= 0 && tail.slice(m + 1).some((t) => ["add", "remove", "update"].includes(t))) return true;
-    return tail.slice(0, m >= 0 ? m : tail.length).some((t) => ["install", "uninstall", "enable", "disable", "update"].includes(t));
-  }
-  return true;   // install・update・setup-token・login・logout
+  const texts = ws.map((w) => w.text);
+  const starts = texts.filter((t) => CLAUDE_STARTS.includes(t));
+  if (starts.length === 0) return false;
+  if (starts.some((t) => t !== "mcp")) return true;
+  return texts.slice(texts.indexOf("mcp") + 1).some((t) => CLAUDE_MCP_SUBS.includes(t));   // claude mcp list・get は読むだけ
 }
 // パッケージを走らせる命令（npx @anthropic-ai/claude-code・pnpm dlx・npm exec）
 const CLAUDE_RUNNERS = ["npx", "bunx", "pnpx", "pnpm", "yarn", "npm", "bun"];
