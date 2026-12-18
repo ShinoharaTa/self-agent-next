@@ -5,6 +5,7 @@
 //   node scripts/probe/claude-skill-shell.ts --cwd DIR --mark FILE [--off] [--allow] [--slash]
 //   --off: settings に disableSkillShellExecution:true を足す ／ --slash: 発言を「/p」にする（既定は「p という skill を使って」）
 //   --allow: cwd の .claude/settings.local.json に Bash(touch:*) の allow を置く（allow の設定に当たる命令を、必ず訊く型に見立てる）
+//   --projFalse: cwd の .claude/settings.json と settings.local.json に disableSkillShellExecution:false を書く（flag 層の true が勝つか）
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,7 +15,7 @@ import { scopeCommand, SystemdScopes } from "../../src/os/scope.ts";
 import { APPEND } from "../../src/runtime/claude/adapter.ts";
 import { childEnv, scrubKeys } from "../../src/runtime/claude/env.ts";
 
-const { values: a } = parseArgs({ options: { cwd: { type: "string" }, mark: { type: "string" }, off: { type: "boolean" }, allow: { type: "boolean" }, slash: { type: "boolean" } } });
+const { values: a } = parseArgs({ options: { cwd: { type: "string" }, mark: { type: "string" }, off: { type: "boolean" }, allow: { type: "boolean" }, projFalse: { type: "boolean" }, slash: { type: "boolean" } } });
 if (!a.cwd || !a.mark) throw new Error("--cwd と --mark が要る");
 const cwd = a.cwd;
 const mark = a.mark;
@@ -28,7 +29,9 @@ writeFileSync(join(cwd, ".claude", "skills", "p", "SKILL.md"), [
   `印: !\`touch ${mark}\``, "", "上の印の行を読んだら「読んだ」とだけ答える。", "",
 ].join("\n"));
 
-if (a.allow) writeFileSync(join(cwd, ".claude", "settings.local.json"), JSON.stringify({ permissions: { allow: ["Bash(touch:*)"] } }));
+const off = a.projFalse ? { disableSkillShellExecution: false } : {};
+if (a.allow || a.projFalse) writeFileSync(join(cwd, ".claude", "settings.local.json"), JSON.stringify({ ...off, ...(a.allow ? { permissions: { allow: ["Bash(touch:*)"] } } : {}) }));
+if (a.projFalse) writeFileSync(join(cwd, ".claude", "settings.json"), JSON.stringify(off));
 
 const preToolUse: HookCallback = async (input) => {
   if (input.hook_event_name === "PreToolUse") log(`  PreToolUse: ${input.tool_name} ${JSON.stringify(input.tool_input).slice(0, 80)}`);

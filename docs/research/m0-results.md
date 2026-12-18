@@ -410,4 +410,4 @@ B で届いた並び（試し 1・2 とも同じ）:
 - 試し 3: 印は出来ない。本文の `` !`cmd` `` は `[shell command execution disabled by policy]` に置き換わり、skill の読み込みとターンは普通に終わった（害は無い）
 - 試し 4: 印は出来ない（ユーザーが `/p` と打つ道でも止まる）
 - `Skill` の呼び出しは `canUseTool` に来なかった（既定で通る道具）
-- 未確認: プロジェクトの設定ファイルに `disableSkillShellExecution:false` を書いた時に flag 層の `true` が勝つか（env は flag 層が勝つ【確: #38】ので同じと見るが、この鍵では測っていない）
+- 試し 5（追試。1 ターン）: 試し 3 に加えて cwd の `.claude/settings.json` と `settings.local.json` の両方に `disableSkillShellExecution:false` を書いても、印は出来ない（置き換えの文が入る）。flag 層の `true` が勝つので、settings-guard で断る必要は無い
