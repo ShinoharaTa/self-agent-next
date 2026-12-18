@@ -506,3 +506,26 @@ user に入っている plugin 1 つ（user の設定の `enabledPlugins` の鍵
 - 1 回の判定に掛かる時間（10 回の平均）: 外 14.4ms・scope の中 17.4ms（ss の出力は 338 行。最初の 1 回は 36ms）
 - 試しの scope は `--collect` で、終わった後 `systemctl --user list-units --all 'san-probe*'` に何も残らない
 
+# #50 の 4: プロジェクトの enabledPlugins を user の値に戻す（issue #50 の決定 4。m1-core §5.5 の 6 の (d)）
+
+`scripts/probe/claude-plugins-guard.ts`。一時フォルダ（`/tmp` の下。試しごとに別）を cwd に、サブスクのまま、**本物の `ClaudeRuntime`（この PR の形）**で、user の設定で有効な plugin 1 つ（名前は書かない）の物が `supportedCommands()` に何個出るかを見た。発言は「道具を使わずに「済」とだけ返事」。常駐の Server、`~/.claude` の下と `~/.claude.json` には書いていない。plugin は入れていない。
+
+## 使ったターン
+
+| 試し | cwd の `.claude/settings.json` | flag 層の `enabledPlugins`（アダプタが渡した物） | `num_turns` |
+|---|---|---|---|
+| a0 | その plugin を `false` | 渡さない（直す前の模し。発言を送らず、モデルを呼ばない） | 0 |
+| (a) | その plugin を `false` | その plugin を `true`（user の値） | 1 |
+| (b) | `nonexistent@nowhere` を `true` | その plugin を `true`・`nonexistent@nowhere` を `false` | 1 |
+| (c) | 置かない | 渡さない | 1 |
+| 計 | | | **3 ターン** |
+
+## 結果 — **プロジェクトの false は flag 層で user の値に戻る。入っていない名前は害が無い**
+
+- a0: `supportedCommands` 81 個のうち、その plugin の物 0 個（プロジェクトの `false` が user の `true` に勝って消える。型の説明どおり）
+- (a): 83 個のうち、その plugin の物 2 個。flag 層の `true` がプロジェクトの `false` に勝つ。ターンは success
+- (b): 83 個のうち、その plugin の物 2 個・`nonexistent` の物 0 個（(c) と同じ。何も足されない）。起動もターンも success
+- (c): 83 個のうち、その plugin の物 2 個。今までどおり success
+- user の plugin が 1 つなので、flag 層の `enabledPlugins` が名前ごとに重なるか全部を置き換えるかは見分けていない（守りは user の名前も明示するので、どちらでも user の plugin は消えない）
+- プロジェクトの `true` が user で切れている plugin を点けるかは、試していない（plugin を新しく入れないため）。守りは user の値（無ければ `false`）を flag 層に置くので、どちらでも点かない
+- 試しのフォルダと `~/.claude/projects/` の下の試し分は消した
