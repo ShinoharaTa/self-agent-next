@@ -22,15 +22,25 @@ mkdirSync(join(cwd, "src"), { recursive: true });
 writeFileSync(join(cwd, "src", "a.ts"), "");
 mkdirSync(join(home, ".ssh"), { recursive: true });
 symlinkSync(join(home, ".ssh"), join(cwd, "keys"));   // cwd の中から外の秘密へ向く symlink
+const code = join(tmp.dir, "code");   // Server のコードの根（#50）
+mkdirSync(join(code, "src"), { recursive: true });
+mkdirSync(join(home, ".local", "bin"), { recursive: true });
+symlinkSync(join(home, ".local", "bin"), join(cwd, "lb"));   // cwd の symlink → ~/.local/bin
+symlinkSync(join(cwd, "src", "a.ts"), join(home, ".local", "bin", "san"));   // その中の symlink は cwd へ戻る
+symlinkSync(join(home, ".bash_profile"), join(cwd, "dl"));   // 先の無い symlink
+symlinkSync(join(cwd, "dl3"), join(cwd, "dl2"));   // 先の無い symlink の連なり
+symlinkSync(join(home, ".config", "systemd", "user", "x.service"), join(cwd, "dl3"));
+symlinkSync(join(cwd, "new.txt"), join(cwd, "dlin"));   // 先の無い symlink（cwd の中）
 const env: RuleEnv = {
   home,
   dataDir: join(home, ".local", "share", "san-probe"),
   configDir: join(home, ".config", "san-probe"),
   socketDir: join(run, "san-probe"),
   port: 8810,
+  codeDir: code,
 };
 
-const place = (s: string): string => s.split("${CWD}").join(cwd).split("${HOME}").join(home).split("${RUN}").join(run);
+const place = (s: string): string => s.split("${CODE}").join(code).split("${CWD}").join(cwd).split("${HOME}").join(home).split("${RUN}").join(run);
 const fmt = (v: Verdict): string => (v.ask ? (v.must ? `MUST:${v.rule}${v.danger ? "!" : ""}` : `ask:${v.rule}`) : `PASS:${v.rule}`);
 const bash = (command: string, policy: Policy = {}) => judge({ cwd, policy, tool: "Bash", input: { command } }, env);
 const tool = (name: string, input: Record<string, unknown>, policy: Policy = {}) => judge({ cwd, policy, tool: name, input }, env);

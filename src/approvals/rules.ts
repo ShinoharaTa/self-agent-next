@@ -2,7 +2,7 @@
 // 順: (1) 必ず訊く型 → 訊く (2) 許可の組（policy）→ 通す (3) 通す型 → 通す (4) ほか → 訊く。
 // Bash は文字列の一致で見ず、§5.2 の手順（切る → 包みを剥がす → 大域オプションを飛ばす → 読めない形は opaque）で読む。
 // 迷ったら訊く側に倒す: 読めない・知らない形は opaque（必ず訊く）にする。
-import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { Policy } from "../ports.ts";
 
@@ -17,6 +17,7 @@ export type RuleEnv = {
   configDir: string;   // Server の設定の置き場（config.json の在るフォルダ）
   socketDir: string;   // ソケットの置き場
   port: number;        // 自分の待ち受け（127.0.0.1:<port>）
+  codeDir?: string;    // 動いている Server のコードの根（書けば次の起動で走る。危険の印だけに使う）
 };
 
 // ask=false は通す。must は (1) に当たった（policy でも外せない）。rule は当たった型の名前（approvals.rule）。
@@ -44,6 +45,7 @@ const MAX_WORDS = 2000;            // 1 判定の語の数
 const MAX_PATH_DEPTH = 64;         // パスの階層
 const MAX_INPUT_DEPTH = 32;        // 道具の入力の入れ子
 const MAX_FS = 1000;               // 1 判定の realpath の回数
+const MAX_LINKS = 40;              // 先の無い symlink を辿る回数
 
 // 開き括弧 src[open] に対応する閉じ括弧の位置。クォート・\・バッククォートを跨ぐ。見つからなければ opaque。
 function matchClose(src: string, open: number, o: string, c: string): number {
@@ -455,7 +457,8 @@ function positional(ts: string[], vals: string[] = []): string[] {
 type Budget = { fs: number; memo: Map<string, string> };
 
 // 在る所までを realpath で解き、無い残りをそのまま付ける。.. は解いた後の親に上がる。fs の回数は budget で数える。
-function realLoose(p: string, b: Budget): string {
+// 先の無い symlink は readlink で辿る（回数は MAX_LINKS まで。#50）。
+function realLoose(p: string, b: Budget, hops = 0): string {
   const parts = resolve(p).split("/");
   if (parts.length > MAX_PATH_DEPTH) opaque("パスが深い");
   let cur = "/";
@@ -474,11 +477,26 @@ function realLoose(p: string, b: Budget): string {
     } catch {
       real = next;
       gone = true;
+      const link = danglingLink(next, b);
+      if (link !== null) {
+        if (hops >= MAX_LINKS) opaque("symlink が多い");
+        real = realLoose(resolve(cur, link), b, hops + 1);
+      }
     }
     b.memo.set(next, real);
     cur = real;
   }
   return cur;
+}
+
+// p が symlink なら指す先（readlink のまま）。でなければ null
+function danglingLink(p: string, b: Budget): string | null {
+  if ((b.fs += 2) > MAX_FS) opaque("fs の上限");
+  try {
+    return lstatSync(p).isSymbolicLink() ? readlinkSync(p) : null;
+  } catch {
+    return null;
+  }
 }
 
 function under(p: string, dir: string): boolean {
@@ -499,6 +517,7 @@ type Where = {
   secrets: string[];        // 秘密の置き場（この下は secret。祖先を再帰で読むのも secret）
   claudeDir: string; selfDirs: string[]; port: number;
   sockDirs: string[];       // ソケットの置き場（書いたままと実体）
+  codeDirs: string[];       // Server のコードの根（実体）
 };
 
 function whereOf(cwd: string, env: RuleEnv, b: Budget): Where {
@@ -512,6 +531,7 @@ function whereOf(cwd: string, env: RuleEnv, b: Budget): Where {
     claudeDir,
     selfDirs: [data, config, realLoose(env.socketDir, b)],
     sockDirs: [...new Set([resolve(env.socketDir), realLoose(env.socketDir, b)])],
+    codeDirs: env.codeDir ? [realLoose(env.codeDir, b)] : [],
     port: env.port,
   };
 }
@@ -595,35 +615,79 @@ function isOutside(real: string, at: Where): boolean {
 // 書くと後で勝手に実行される置き場（#50 の決定 3。危険の印）。~/ はホームから、/ で終わる物はその下の全部、* で終わる物は名前の前置
 const AUTORUN = [
   // シェルの起動
-  "~/.bashrc", "~/.bash_profile", "~/.bash_login", "~/.bash_logout", "~/.profile", "~/.zshrc", "~/.zshenv", "~/.zprofile", "~/.zlogin",
+  "~/.bashrc", "~/.bash_profile", "~/.bash_login", "~/.bash_logout", "~/.bash_aliases", "~/.profile", "~/.zshrc", "~/.zshenv", "~/.zprofile", "~/.zlogin",
   "~/.config/fish/", "~/.inputrc", "~/.pam_environment", "~/.xprofile", "~/.xinitrc", "~/.config/environment.d/",
   // 自動の実行
   "~/.config/systemd/", "~/.config/autostart/", "~/.local/share/systemd/", "/etc/", "/usr/local/bin/", "/usr/local/sbin/", "~/.local/bin/", "~/bin/",
-  "/var/spool/cron/", "~/.config/cron*",
+  "/var/spool/cron/", "~/.config/cron*", "~/.cargo/env", "~/.cargo/bin/",
   // 道具の設定で命令が走る物
-  "~/.gitconfig", "~/.config/git/", "~/.ssh/config", "~/.ssh/authorized_keys", "~/.ssh/rc", "~/.npmrc", "~/.config/npm/", "~/.nvm/",
+  "~/.gitconfig", "~/.config/git/", "~/.ssh/config", "~/.ssh/authorized_keys", "~/.ssh/authorized_keys2", "~/.ssh/rc", "~/.npmrc", "~/.config/npm/", "~/.nvm/",
   "~/.claude/settings.json", "~/.claude/settings.local.json", "~/.claude/skills/", "~/.claude/agents/", "~/.claude/commands/", "~/.claude/hooks/",
-  "~/.claude/plugins/", "~/.claude/CLAUDE.md", "~/.claude.json", "~/.config/self-agent-next/", "~/.local/share/self-agent-next/",
+  "~/.claude/plugins/", "~/.claude/rm-guard/", "~/.claude/CLAUDE.md", "~/.claude.json", "~/.local/share/claude/versions/", "~/.codex/", "~/.config/self-agent-next/", "~/.local/share/self-agent-next/",
   "~/.vimrc", "~/.config/nvim/", "~/.tmux.conf", "~/.config/tmux/",
 ];
 
-// 書き込みの先（abs・real）が AUTORUN に当たるか。表の場所も実体に解いて比べる。
-// g は最後の階層がグロブのときの型（abs・real はその親）。当たりうる名前が在れば当てる
-function isAutorun(abs: string, real: string, g: { pattern: string; uq: string } | null, at: Where): boolean {
+// 書き込みの先（abs・real）が AUTORUN か、Server の置き場（データ・設定・ソケット・コードの根）に当たるか。表の場所も実体に解いて比べる。
+// 先は、書いたまま・実体・親だけ実体に解いた道（最後の symlink を辿らない）の 3 つで見る。
+// g は最後の階層がグロブのときの型（abs・real はその親）。当たりうる名前が在れば当てる。anc は置き場の祖先・置き場そのもの（mv・rm）も当てる
+function isAutorun(abs: string, real: string, g: { pattern: string; uq: string } | null, at: Where, anc = false): boolean {
+  const ps = [abs, real, g ? abs : halfReal(abs, at)];
+  const places: { place: string; kind: string }[] = [];
   for (const e of AUTORUN) {
-    const raw = e.startsWith("~/") ? join(at.home, e.slice(2)) : e;
-    const kind = raw.endsWith("/") ? "dir" : raw.endsWith("*") ? "prefix" : "file";
-    const base = raw.replace(/[/*]$/, "");
-    for (const place of [base, realLoose(base, at.b)]) {
-      for (const p of [abs, real]) {
-        if (kind === "dir" && under(p, place)) return true;
-        if (kind === "file" && !g && p === place) return true;
-        if (kind === "prefix" && under(p, dirname(place))) {
-          const first = relative(dirname(place), p).split("/")[0]!;   // ~/.config の直下の名前（~/.config/crontab/x なら crontab）
-          if (first.startsWith(basename(place))) return true;
-        }
-        if (g && dirname(place) === p && globMatch(g.pattern, g.uq, basename(place) + (kind === "prefix" ? "x" : ""))) return true;
+    const { base, kind } = autorunPlace(e, at.home);
+    for (const place of new Set([base, realLoose(base, at.b)])) places.push({ place, kind });
+  }
+  for (const d of [...at.selfDirs, ...at.codeDirs]) places.push({ place: d, kind: "dir" });
+  for (const { place, kind } of places) {
+    for (const p of ps) {
+      if (kind === "dir" && under(p, place)) return true;
+      if (kind === "file" && !g && p === place) return true;
+      if (kind === "prefix" && under(p, dirname(place))) {
+        const first = relative(dirname(place), p).split("/")[0]!;   // ~/.config の直下の名前（~/.config/crontab/x なら crontab）
+        if (first.startsWith(basename(place))) return true;
       }
+      if (anc && under(place, p)) return true;
+      if (g && dirname(place) === p && globMatch(g.pattern, g.uq, basename(place) + (kind === "prefix" ? "x" : ""))) return true;
+    }
+  }
+  return false;
+}
+
+// 親だけ実体に解いた道（最後の symlink は辿らない）
+function halfReal(abs: string, at: Where): string {
+  return join(realLoose(dirname(abs), at.b), basename(abs));
+}
+
+// AUTORUN の 1 項目を、ホームを開いた道と種類（dir・prefix・file）にする
+function autorunPlace(e: string, home: string): { base: string; kind: "dir" | "prefix" | "file" } {
+  const raw = e.startsWith("~/") ? join(home, e.slice(2)) : e;
+  return { base: raw.replace(/[/*]$/, ""), kind: raw.endsWith("/") ? "dir" : raw.endsWith("*") ? "prefix" : "file" };
+}
+
+// グロブの名前の型が、name で始まる名前に当たりうるか（~/.config/cron* の比べ）
+function globPrefix(pattern: string, uq: string, name: string): boolean {
+  for (let j = 1; j <= pattern.length; j++) {
+    if (globMatch(pattern.slice(0, j), uq.slice(0, j), name)) return true;
+  }
+  return false;
+}
+
+// 途中の階層がグロブの書き込みの先（tee ~/.loca?/bin/x）が、表の置き場に当たりうるか。階層ごとにグロブで比べる
+function autorunByGlob(text: string, uq: string, st: State): boolean {
+  const home = st.at.home;
+  const tilde = text === "~" || text.startsWith("~/");
+  const absText = tilde ? home + text.slice(1) : text;
+  const lit = (x: string): string => x.replace(/[^/]/g, "\0");   // 階層の区切りを残してクォートの中の字にする
+  const absUq = tilde ? lit(home) + uq.slice(1) : uq;
+  const places = [...AUTORUN.map((e) => autorunPlace(e, home)), ...[...st.at.selfDirs, ...st.at.codeDirs].map((d) => ({ base: d, kind: "dir" as const }))];
+  for (const dir of isAbsolute(absText) ? [""] : st.dirs) {
+    const pre = isAbsolute(absText) ? "" : `${dir.replace(/\/$/, "")}/`;
+    const pat = (pre + absText).split("/");
+    const pu = (lit(pre) + absUq).split("/");
+    for (const { base, kind } of places) {
+      const ep = base.split("/");
+      if (pat.length < ep.length || (kind === "file" && pat.length !== ep.length)) continue;
+      if (ep.every((name, k) => globMatch(pat[k]!, pu[k]!, name) || (kind === "prefix" && k === ep.length - 1 && globPrefix(pat[k]!, pu[k]!, name)))) return true;
     }
   }
   return false;
@@ -702,8 +766,8 @@ type PathInfo = { abs: string; real: string; glob: boolean };
 
 // 語の先（パス）の検査。write=true は書き込みの先（outside・guard も見る）。グロブは「当たりうる最も広い範囲」で見る。
 // 相対の語は、基準になりうる場所（st.dirs）の全部で見て、全部の先を返す。
-// mark=true は書き込みの先として危険の印を見る（cp・mv・ln・install の元などは false）。
-function checkPath(text: string, uq: string, st: State, write: boolean, mark = write): PathInfo[] {
+// mark=true は書き込みの先として危険の印を見る（cp・ln・install の元などは false）。anc は置き場の祖先・置き場そのものも当てる（mv・rm）
+function checkPath(text: string, uq: string, st: State, write: boolean, mark = write, anc = false): PathInfo[] {
   if (text === "") return [];
   if (uq.startsWith("~") && !text.startsWith("~/") && text !== "~") opaque("~ユーザー");
   let p = expandTilde(text, st.at.home);
@@ -716,7 +780,10 @@ function checkPath(text: string, uq: string, st: State, write: boolean, mark = w
     while (parts.length > 1 && parts[parts.length - 1] === "") { parts.pop(); uqParts.pop(); }
     if (parts.length > MAX_PATH_DEPTH) opaque("パスが深い");
     const first = uqParts.findIndex((x) => isGlob(x));
-    if (write && first < parts.length - 1) opaque("書き込みの先の途中の階層にグロブ");
+    if (write && first < parts.length - 1) {
+      if (mark && autorunByGlob(text, uq, st)) st.acc.danger = true;
+      opaque("書き込みの先の途中の階層にグロブ");
+    }
     if (first === parts.length - 1) lastGlob = { pattern: parts[first]!, uq: uqParts[first]! };
     for (let k = first; k < parts.length; k++) {
       const names = k === parts.length - 1 ? SENSITIVE_NAMES : SENSITIVE_NAMES.filter((n) => n.startsWith("."));   // 途中の階層はフォルダの名前だけ
@@ -740,10 +807,11 @@ function checkPath(text: string, uq: string, st: State, write: boolean, mark = w
     if (lastGlob && ((real === "/" && globMatch(lastGlob.pattern, lastGlob.uq, "proc"))
       || st.at.secrets.some((d) => dirname(d) === real && globMatch(lastGlob.pattern, lastGlob.uq, basename(d))))) hit(st.acc, "secret");
     if (write) {
+      if (!glob && isOutside(halfReal(abs, st.at), st.at)) hit(st.acc, "outside");   // 先が symlink でも、その symlink が外に在れば置き換わる（sed -i・cp --remove-destination）
       if (isScopeWrite(abs, real) || (lastGlob && globMatch(lastGlob.pattern, lastGlob.uq, "cgroup.procs"))) hit(st.acc, "self");
       if (isOutside(real, st.at)) hit(st.acc, "outside");
       if (isGuard(abs, real, st.at)) hit(st.acc, "guard");
-      if (mark && isAutorun(abs, real, lastGlob, st.at)) st.acc.danger = true;
+      if (mark && isAutorun(abs, real, lastGlob, st.at, anc)) st.acc.danger = true;
     }
     out.push({ abs, real, glob });
   }
@@ -796,18 +864,56 @@ function checkWord(w: Word, st: State): void {
 }
 
 // 書き込み系のうち、危険の印（AUTORUN）を見る先。rm・chmod・tee は語の全部、cp・mv・ln・install は行き先だけ、dd は of= だけ
-const AUTORUN_ALL = ["rm", "chmod", "tee"];
+// 書き込み系のうち、語の全部に危険の印を見る物。cp・mv・ln・install は行き先だけ（readDest）、dd は of= だけ
+const AUTORUN_ALL = ["rm", "chmod", "tee", "touch", "mkdir", "truncate", "chown", "chgrp", "unlink", "shred"];
 const DEST_CMDS = ["cp", "mv", "ln", "install"];
-// 書き込み系の語のうち、危険の印を見る物（rm・chmod・tee は全部、cp・mv・ln・install は行き先だけ。dd の of= は呼ぶ側で見る）
-function autorunWords(name: string, args: Word[]): Set<Word> {
-  if (AUTORUN_ALL.includes(name) || (name === "install" && args.some((w) => w.text === "-d" || longIs(w.text, "directory")))) return new Set(args);
-  if (!DEST_CMDS.includes(name)) return new Set();
-  const t = args.findIndex((w) => w.text === "-t" || w.text === "--target-directory");
-  if (t >= 0) return new Set(args.slice(t + 1, t + 2));
-  const eq = args.filter((w) => /^--tar[a-z-]*=/.test(w.text));   // --target-directory=（略も）
-  if (eq.length) return new Set(eq);
-  const pos = args.filter((w) => !w.text.startsWith("-"));
-  return new Set(pos.length >= 2 ? [pos.at(-1)!] : []);   // ln x の 1 語は cwd に作る
+// cp・mv・ln・install の値を取る短いオプションと長いオプション（行き先の -t は別に読む）
+const DEST_SHORT_VALS: Record<string, string> = { cp: "St", mv: "St", ln: "St", install: "StmogZ" };
+const DEST_LONG_VALS = ["suffix", "target-directory", "mode", "owner", "group", "strip-program", "no-preserve", "context"];
+
+type DestArg = { text: string; uq: string; w: Word };
+// cp・mv・ln・install の語を読む。行き先（-t の値。くっつけた -t/x・--t=x・--target x も）と位置の語（値を取るオプションの値を除く）。
+// dirs は install -d（位置の語が全部、作るフォルダ）
+function readDest(name: string, args: Word[]): { targets: DestArg[]; pos: Word[]; dirs: boolean } {
+  const targets: DestArg[] = [];
+  const pos: Word[] = [];
+  let dirs = false;
+  const shortVals = DEST_SHORT_VALS[name]!;
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i]!;
+    const t = w.text;
+    if (t === "--") { pos.push(...args.slice(i + 1)); break; }
+    if (!t.startsWith("-") || t === "-") { pos.push(w); continue; }
+    if (t.startsWith("--")) {
+      const eq = t.indexOf("=");
+      const nm = t.slice(2, eq < 0 ? undefined : eq);
+      if (name === "install" && nm.length >= 3 && "directory".startsWith(nm)) dirs = true;
+      const full = DEST_LONG_VALS.find((f) => nm.length > 0 && f.startsWith(nm));
+      const isTarget = nm.length > 0 && "target-directory".startsWith(nm) && !DEST_LONG_VALS.some((f) => f !== "target-directory" && f.startsWith(nm));
+      if (eq >= 0) {
+        if (isTarget) targets.push({ text: t.slice(eq + 1), uq: w.uq.slice(eq + 1), w });
+        continue;
+      }
+      if (full === undefined) continue;   // 値を取らない長いオプション
+      const v = args[++i];
+      if (v && isTarget) targets.push({ text: v.text, uq: v.uq, w: v });
+      continue;
+    }
+    for (let k = 1; k < t.length; k++) {   // 短いオプションの束（-at /etc・-t/etc・-vt /etc）
+      const c = t[k]!;
+      if (name === "install" && c === "d") dirs = true;
+      if (!shortVals.includes(c)) continue;
+      const rest = t.slice(k + 1);
+      if (rest !== "") {
+        if (c === "t") targets.push({ text: rest, uq: w.uq.slice(k + 1), w });
+      } else {
+        const v = args[++i];
+        if (v && c === "t") targets.push({ text: v.text, uq: v.uq, w: v });
+      }
+      break;
+    }
+  }
+  return { targets, pos, dirs };
 }
 const WRITE_CMDS = ["rm", "mv", "cp", "tee", "ln", "chmod", "chown", "chgrp", "mkdir", "touch", "dd", "truncate", "install", "rmdir", "unlink", "shred"];
 // xargs の先に来てよい物（標準入力から来る語で命令が変わらない）
@@ -1341,12 +1447,23 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   if (ck >= 0 && claudeChangesSelf(ws.slice(ck + 1))) hit(acc, "self");
   if (WRITE_CMDS.includes(name)) {
     notPass = true;
-    const marked = autorunWords(name, args);
-    for (const w of args) {
-      const eq = w.text.indexOf("=");
-      if (!w.text.startsWith("-")) checkPath(w.text, w.uq, st, true, marked.has(w));
-      if (eq >= 0) checkPath(w.text.slice(eq + 1), w.uq.slice(eq + 1), st, true,   // --target-directory=・dd の of=
-        (marked.has(w) && w.text.startsWith("-")) || (name === "dd" && w.text.startsWith("of=")));
+    const anc = name === "mv" || name === "rm";   // 置き場の祖先・置き場そのものを動かす・消す
+    if (DEST_CMDS.includes(name)) {
+      const d = readDest(name, args);
+      const last = d.targets.length === 0 && d.pos.length >= 2 ? d.pos.at(-1) : undefined;   // ln x の 1 語は cwd に作る
+      for (const w of d.pos) checkPath(w.text, w.uq, st, true, d.dirs || w === last || name === "mv", anc);
+      for (const x of d.targets) checkPath(x.text, x.uq, st, true, true, anc);
+      for (const w of args) {   // --opt=値 の値（前と同じに場所として見る。印は付けない）
+        const eq = w.text.indexOf("=");
+        if (eq >= 0 && !d.targets.some((x) => x.w === w)) checkPath(w.text.slice(eq + 1), w.uq.slice(eq + 1), st, true, false);
+      }
+    } else {
+      const all = AUTORUN_ALL.includes(name);
+      for (const w of args) {
+        const eq = w.text.indexOf("=");
+        if (!w.text.startsWith("-")) checkPath(w.text, w.uq, st, true, all, anc);
+        if (eq >= 0) checkPath(w.text.slice(eq + 1), w.uq.slice(eq + 1), st, true, name === "dd" && w.text.startsWith("of="));   // dd の of=
+      }
     }
   }
   // --host（値が 127.0.0.1・localhost 以外）
@@ -1602,7 +1719,7 @@ function judgeInner(req: JudgeInput, env: RuleEnv): Verdict {
     if (EDIT_TOOLS.includes(tool)) {
       const t = fileTarget(input.file_path ?? input.notebook_path, st);
       if (!t) opaque("先が無い");
-      if (isOutside(t.real, at)) hit(acc, "outside");
+      if (isOutside(t.real, at) || isOutside(halfReal(t.abs, at), at)) hit(acc, "outside");
       if (isGuard(t.abs, t.real, at)) hit(acc, "guard");
       if (isSecret(t.abs, t.real, at)) hit(acc, "secret");
       if (isSelfPath(t.real, at) || isScopeWrite(t.abs, t.real)) hit(acc, "self");
