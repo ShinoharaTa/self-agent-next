@@ -6,6 +6,7 @@ type Status = {
   quotas: { runtime: string; account: string; window: string; status: string; resets_at: number | null }[];
   signin: { runtime: string; signed_in: boolean; expires_at: number | null }[];
   counts: { inbox: number; running: number; queued: number; quota_wait: number };
+  peer_check?: "ok" | "broken" | "skipped";
 };
 
 export async function status(c: Cmd, args: string[]): Promise<void> {
@@ -24,6 +25,7 @@ export async function status(c: Cmd, args: string[]): Promise<void> {
     for (const g of s.signin) {
       out.push(`サインイン ${clip(g.runtime, 8)} ${g.signed_in ? "ok" : paint(c, "red", "切れ")}${g.expires_at ? ` ${new Date(g.expires_at).toLocaleDateString("ja-JP")}まで` : ""}`);
     }
+    if (s.peer_check === "broken") out.push(paint(c, "red", "要求元の見分けが働いていない（ソケット経由の承認は全部断る）"));
     return out;
   });
 }

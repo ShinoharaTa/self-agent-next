@@ -1,5 +1,5 @@
 // CLI `san` の入口（docs/design/m1-core.md §8 の副コマンド）。同じ機械の Unix ソケットで API だけを使う。
-// 終了コード: 0 成功・1 失敗（Server が居ない・API の誤り）・2 使い方・3 印の在る所からの拒否。
+// 終了コード: 0 成功・1 失敗（Server が居ない・API の誤り）・2 使い方・3 印の在る所・基盤の子・確かめられない要求元からの拒否。
 // 印（§5.5 の 5）: 環境に SAN_TURN の鍵が在れば（空文字でも）、承認系・設定系は Server に届く前に 3 で断る。
 // ほかの命令は X-San-Turn を付けて送る（Server の側でも断る）。
 // 名前は承認の self 型（src/approvals/rules.ts）が当てている（san・san.ts・bin/san・cli/san.ts）。変えるなら rules.ts も合わせる。
@@ -124,7 +124,7 @@ export async function run(argv: string[], o: RunOptions = {}): Promise<number> {
     if (e instanceof ApiError) {
       const hint = e.code === "confirm_required" ? "（危険の印: --danger を付けて承認する）" : "";
       fail(io, json, e.code, `${e.message}${hint}`);
-      return e.code === "marked_origin" ? EXIT.marked : EXIT.fail;
+      return e.code === "marked_origin" || e.code === "origin_unknown" ? EXIT.marked : EXIT.fail;
     }
     if (e instanceof Unreachable) {
       fail(io, json, "unreachable", e.message);

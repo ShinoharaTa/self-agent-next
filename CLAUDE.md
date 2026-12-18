@@ -52,4 +52,5 @@ node src/cli/san.ts status   # CLI（動いている Server にソケットで�
 - 非対話シェルは nvm の PATH が無い。`source ~/.nvm/nvm.sh` を忘れると `node` / `npm` が見つからない。
 - `pgrep -f` / `pkill -f` を待ちや停止に使わない。自分のシェルに一致して、待ちが終わらない・自分を殺す。
   待つなら PID（`kill -0 <pid>`）か出力ファイルで判定し、上限時間を付ける。止めるなら `ss -ltnp` で PID を確かめて `kill <pid>`。
+- 要求元の見分け（`src/os/peer.ts`）は Node の内部の口 `_handle.fd` に頼る。Node を上げたら `san status --json` の `peer_check` が `ok` かを見る（`broken` だとソケット経由の承認が全部断られる）。
 - dev サーバは `127.0.0.1` にバインドし、常駐させない。起動前に `ss -ltnp` で衝突を確かめ、確認が済んだら止める。

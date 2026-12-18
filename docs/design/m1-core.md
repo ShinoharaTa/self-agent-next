@@ -90,7 +90,7 @@ export type TurnSpec = {
   prompt: string;                  // 頭の 1 行（§3.3）を付け終えた文
   env: Record<string, string>;     // Server が足す印（SAN_TURN）
   unit: string;                    // 入れ物の名前（§8）
-  forceAsk: (tool: string, input: Record<string, unknown>) => boolean;  // true の物は、基盤の側の設定で通る物でも必ず permission_request にする（§5.5）
+  judge: (tool: string, input: Record<string, unknown>) => "ask" | "pass";  // san の判定。ask の物は、基盤の側の設定で通る物でも必ず permission_request にする（§5.5 の 8）
 };
 export type Event =
   | { type: "started"; conversationId: string }
@@ -122,7 +122,7 @@ export interface Scopes {                       // 実装は os/scope.ts（#18�
 export type Policy = { edit_in_cwd?: boolean; bash_allow?: string[]; tools_allow?: string[] };
 export type Ask = { turnId: string; sessionId: string; cwd: string; policy: Policy; requestId: string; kind: "permission" | "question"; tool: string; input: Record<string, unknown>; title?: string };
 export interface Gate {                         // 実装は approvals/gate.ts（#20）。core のテストでは「全部 deny」の偽
-  mustAsk(cwd: string, tool: string, input: Record<string, unknown>): boolean;   // §5.1 の (1)。core が TurnSpec.forceAsk に束ねて渡す
+  judge(cwd: string, policy: Policy, tool: string, input: Record<string, unknown>): "ask" | "pass";   // §5.1 の判定（ask と同じ）。core が TurnSpec.judge に束ねて渡す（§5.5 の 8）
   ask(req: Ask): { pending: boolean; answer: Promise<Answer> };                  // pending=false は行を作らずに通した。answer は必ず 1 回だけ解決する
   endTurn(turnId: string): void;                                                 // 残った pending を cancelled にし、answer を deny で解決する
 }
@@ -188,7 +188,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 |---|---|---|---|
 | A1 | GET `/api/health` | 0 | → `{ok}` |
 | A2 | GET `/api/me` | 1 | → `{level:1\|2, device?:{id,label}}` |
-| A3 | GET `/api/status` | 1 | → `{server:{id,name,version,boot_at}, quotas:[{runtime,account,window,status,resets_at,seen_at}], signin:[{runtime,signed_in,expires_at,checked_at}], counts:{inbox,running,queued,quota_wait}}`（最初の画面の上の 1 行）。signin は `notify/signin` がメモリに持つ最後の `probe` の結果（起動の 30 秒後に 1 回、以後 24 時間ごと。まだ無ければ `[]`） |
+| A3 | GET `/api/status` | 1 | → `{server:{id,name,version,boot_at}, quotas:[{runtime,account,window,status,resets_at,seen_at}], signin:[{runtime,signed_in,expires_at,checked_at}], counts:{inbox,running,queued,quota_wait}, peer_check}`（最初の画面の上の 1 行）。`peer_check` は要求元の見分け（§5.5 の 5）の起動時の自己診断 `ok` / `broken` / `skipped`（Linux 以外）。signin は `notify/signin` がメモリに持つ最後の `probe` の結果（起動の 30 秒後に 1 回、以後 24 時間ごと。まだ無ければ `[]`） |
 | A4 | GET `/api/inbox` | 1 | → `{waiting:[Notice], info:[Notice]}`。waiting = approval・question・failed・interrupted、info = done・signin_expiry。各組は「`due_at` の在る物を近い順 → 無い物を古い順」（時間切れ済みの承認は `due_at` が NULL なので、生きている承認より前に来ない）。Notice = `{id,kind,session:{id,title,project,runtime,server},approval?,body,due_at,created_at}`。留め具の「ほかに N」は、開いているセッションの分を除いてクライアントが数える |
 | A5 | POST `/api/notices/:id/ack` | 1 | → 204（片付ける。pending の承認の行は 409） |
 | A6 | GET `/api/projects` | 1 | → `[Project]` = `{id,name,path,runtime,policy}` |
@@ -237,7 +237,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | 必ず訊く `listen` | `0.0.0.0`・`[::]`・値が `127.0.0.1` `localhost` でない `--host` | — |
 | 必ず訊く `outside` | Edit・Write・NotebookEdit の先（realpath）が cwd と `/tmp` の外。Bash の書き込み系（`rm` `mv` `cp` `tee` `ln` `chmod` `chown` `mkdir` `touch` `dd` `truncate` `install`・`>` `>>`・git の `--output`）で、語の先が cwd と `/tmp` の外 | — |
 | 必ず訊く `guard` | cwd の中でも、`.git/`・`.claude/`・`.husky/`・`.githooks/` の下と `.mcp.json` への Edit・Write・NotebookEdit と Bash の書き込み系（フックと設定は、次の命令で任意実行になる） | — |
-| 必ず訊く `secret` | Read・Grep・Glob の先と Bash の語の先（realpath）が、`~/.ssh`・`~/.gnupg`・`~/.aws`・`~/.netrc`・`~/.npmrc`・`~/.git-credentials`・`~/.docker/config.json`・`~/.kube/`・`~/.config/gh`・`~/.codex`・`~/.claude/.credentials*`・`~/.claude.json`（`~/.claude.json.*` の控えと `~/.claude/backups` も。#43）・`~/.bash_history` `~/.zsh_history` `~/.python_history` `~/.node_repl_history` `~/.psql_history`・`/proc` の下の全部（グロブは当たりうる最も広い範囲で見る）・Server のデータと設定の置き場の下、または名前が `.env` `.env.*` `.envrc` `*.pem` `*.key` `id_*` のファイル（場所を問わない）。再帰で読む物（`grep -r`・`rg`・`find`・`du -a`・`ls -R`・`tree`・Grep・Glob・途中の階層のグロブ）は、先が上の置き場の祖先（`~`・`~/.config`・`/` など）でも当たる | — |
+| 必ず訊く `secret` | Read・Grep・Glob の先と Bash の語の先（realpath）が、`~/.ssh`・`~/.gnupg`・`~/.aws`・`~/.netrc`・`~/.npmrc`・`~/.git-credentials`・`~/.docker/config.json`・`~/.kube/`・`~/.config/gh`・`~/.codex`・`~/.claude/.credentials*`・`~/.claude.json`（`~/.claude.json.*` の控えと `~/.claude/backups` も。#43）・`~/.bash_history` `~/.zsh_history` `~/.python_history` `~/.node_repl_history` `~/.psql_history`・`/proc` の下の全部（グロブは当たりうる最も広い範囲で見る）・Server のデータと設定の置き場の下、または名前が `.env` `.env.*` `.envrc` `*.pem` `*.key` `id_*` `.credentials` `.credentials.json` `.credentials.json.*` のファイル（場所を問わない。`.claude/.credentials.json` も。#50）。途中の階層がグロブで最後の名前がこれら（`cat */.env`）、最後の階層がグロブでその親が上の置き場か、直下に `.credentials*` が在る `.claude`（`cat .claude/*`）も当たる。再帰で読む物（`grep -r`・`rg`・`find`・`du -a`・`ls -R`・`tree`・Grep・Glob・途中の階層のグロブ）は、先が上の置き場の祖先（`~`・`~/.config`・`/` など）か、直下に `.credentials*` が在る（見られないときも）`.claude` のフォルダでも当たる。限界: cwd を再帰で読む `grep -r x .`・`rg x` は cwd の `.env`・`.credentials.json` を読める（柵ではなく鳴子） | — |
 | 必ず訊く `exec` | 読むだけに見えて任意実行になる口: `git -c …`・`git --exec-path=…`・`find` の `-exec` `-execdir` `-ok` `-okdir` `-fprint` `-fprintf` `-fls`・`rg --pre` | — |
 | 必ず訊く `self` | 語の先（realpath）が Server のデータ・設定・ソケットの置き場の下（コードの置き場は含めない。自分自身の開発は普通の作業）・`san` の `approve` `deny` `answer` `project` `device`・`claude` 自身の MCP・設定・プラグイン・本体・サインインを変える副コマンド（§5.7。#43）・自分の待ち受け（`127.0.0.1:<port>`・`localhost:<port>`・ソケットのパス）を含む命令（`curl` など） | — |
 | 必ず訊く `destroy` | `rm` の再帰（`-r` `-R` `--recursive`。`-rf` などの束ねた形も）・`git reset --hard`・`git clean -f`・`find … -delete`・SQL の `DROP` `TRUNCATE` | 全部 |
@@ -256,10 +256,15 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 - 許可の組に実行系（`npm run`・`node`・`make` など）を入れるのは、その作業フォルダを信頼する事と同じ（#26 で承認カードと許可の組の画面に出す）
 ### 5.5 必ず訊く型を外せなくする守り（S5）
 1. 表はコードの定数。設定ファイル・DB・API から読まない。判定は必ず訊く型が先なので、`policy` に何が入っていても（DB に直に書かれても）通らない。保存の 422（§5.4）は 2 枚目
-2. **基盤の側の設定で先に通ってしまう道を塞ぐ**: Claude Code の allow の規則に当たる呼び出しは `canUseTool` に来ない【推: 型の `allowedTools` の説明】。この機械の user の設定には、必ず訊く型に当たる allow が 1 件在る【確: 2026-12-15 に見た】。`TurnSpec.forceAsk`（= `Gate.mustAsk`）が true の呼び出しを、アダプタが必ず permission_request にする
+2. **基盤の側の設定で先に通ってしまう道を塞ぐ**: Claude Code の allow の規則に当たる呼び出しは `canUseTool` に来ない【推: 型の `allowedTools` の説明】。この機械の user の設定には、必ず訊く型に当たる allow が 1 件在る【確: 2026-12-15 に見た】。`TurnSpec.forceAsk`（= `Gate.mustAsk`）が true の呼び出しを、アダプタが必ず permission_request にする（#50 の決定で、訊く物すべてに広げた。8）
 3. **#18 の最初の作業は実物の確認**（アダプタを書く前。2〜3 ターン）: 一時リポジトリの `.claude/settings.local.json` に `Bash(git commit:*)` を許した上で `git commit --allow-empty` を頼み、(i) SDK の `hooks.PreToolUse` の呼び戻しが `disableAllHooks:true` の下でも走るか (ii) そこで返した `permissionDecision:"ask"` が allow の設定に勝って `canUseTool` が呼ばれるか、を見る
 4. 結果ごとのアダプタの形（**どれでも `Runtime`・`TurnSpec`・`Event` は変わらない**。変わるのは `runtime/claude/` の中だけ）: (a) 両方通る → PreToolUse で ask に倒し、`canUseTool` で受ける ／ (b) 呼び戻しは走るが ask が勝たない → PreToolUse の呼び戻しの中で permission_request を出して答えを待ち、allow / deny を返す（matcher の `timeout` を承認の時間切れより長くする）／ (c) 呼び戻しが走らない → `disableAllHooks` をやめ、`settingSources` から user を外して要る物（CLAUDE.md・MCP）を渡し直す（arch §9 の案 b。D9 から外れるので設計に戻して決める）。`settings.permissions.ask` に接頭辞を渡す形は、§5.2 の読み方を表せないので使わない
 5. 自分で自分を承認しない: 子の環境に `SAN_TURN=<turn_id>` を置く。CLI は `SAN_TURN` が在ると `approve` `deny` `answer` `project add|set` `device *` を終了コード 3 で断る。命令の側も `self` の型で必ず訊く
+   - **Server が要求元を見る**（#50。`os/peer.ts`）: 印（`X-San-Turn`。子の環境の `SAN_TURN` を CLI が写す自己申告）は `env -u SAN_TURN`・自前の HTTP・`node -e` で外れる。ソケット経由の承認系・設定系（`marked` の API と A18）では、相手の pid の `/proc/<pid>/cgroup` に `san-` で始まり `.scope` で終わる単位が在れば 403 `marked_origin`、確かめられなければ 403 `origin_unknown`（要求元を確かめられなかった）。印の検査も残す（どちらかで断る）。CLI はどちらも終了コード 3。A18 は gate が断り、audit の `approval.refuse_marked` に `reason`（`header` / `peer` / `unknown`）を残す。対象でない API（読む・発言・止める）は調べない
+   - 相手の pid の取り方: Node に SO_PEERCRED の口が無いので、受けた繋がりの inode（`_handle.fd` を `fstat`）を `ss -H -x -p`（絶対パス・引数固定・2 秒）で引く。ss は名前（プロセス名・ソケットのパス）を逃がさずに出すので、改行で行を作られ得る前提で読む: 相手の inode は自分の側の行だけから取り（2 通り以上なら unknown）、相手の pid は `/proc/<pid>/fd/<fd>` が `socket:[相手の inode]` を指す物だけ使う。確かめた pid のどれかが scope の中なら turn。1 回 13〜17ms【確: m0-results.md「#50 要求元の見分け」】
+   - 同時に来た要求の ss は 1 本にまとめる（走っている間に来た要求は次の 1 本を一緒に待つ。結果は使い回さない）。`_handle.fd` は Node の内部の口なので、起動時に自分のソケットに繋いで 1 回試し、unknown なら stderr に 1 行残して A3 の `peer_check` を `broken` にする（待ち受けは止めない）
+   - Linux だけ。ほかの OS では調べず印だけで断り、起動時に 1 行残す（Mac は M7 で決める）。TCP は対象の API に端末の Cookie が要る（子は持たない）ので調べない
+   - **限界**: cgroup も柵ではない。子は Server と同じ uid なので、`systemd-run --user --scope` で別の scope に出られる（`systemd-run` は `opaque` で必ず訊く）。`systemctl --user`・`busctl`・`dbus-send`・`gdbus` で systemd に新しい scope を作らせる・自分を移すこともでき（今の判定は既定で訊くが、必ず訊く型ではない）、`/sys/fs/cgroup/…/cgroup.procs` への書き込みでも出られる（シェルの書き込みは `outside` で必ず訊く。`python3 -c` などの中は既定で訊くだけ）。同じ uid なので台帳（SQLite）を直に開いて書くこともできる。それでも、環境の値を 1 つ外すだけで抜けた印の自己申告よりずっと強い
 6. **設定ファイルの env を子に届かせない**（#38。`runtime/claude/settings-guard.ts`）: `settingSources` を絞らない（D9）ので、user・project・local の `settings.json` の `env` は子の claude と Bash に入る【確: m0-results.md「#38」】。flag 層（SDK の `settings`）の `env` はそれらに勝つ【確】ので、ターンを起こす前に次を読んで戻す: `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json`（user）・`<cwd>/.claude/settings.json`・`<cwd>/.claude/settings.local.json`・cwd（`realpath` で実体に直す）から上に辿って最初に `.git` が在るフォルダの `.claude/settings.local.json`。`.git` がファイル（worktree）なら、`gitdir:` と `commondir` から本体の根を解き、本体の根の `.claude/settings.local.json` も読む（worktree の中でも本体の根の物が子に入る【確】）。同じ物は 1 回。ファイルが無いのは正常
    - 読むのは通常のファイル（symlink は実体）で 1MiB 以下の物だけ。`O_NONBLOCK` で開いて `fstat` で確かめる（FIFO で固まらない）。そうでない物・`.git` のファイルを解けない物は、user 側でも断る
    - (a) どれかの `env` に在る名前は全部、`settings.env` で「アダプタが子に渡す環境の値（無ければ `""`）」に戻す。例外: user の設定の env の名前で `claude.env_allow` に在る物は戻さない（user の値が届く）。プロジェクト側に同じ名前が在れば、user の値を `settings.env` に明示して入れる（プロジェクトが上書きできない）
@@ -270,8 +275,14 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
    - 表はコードの定数。`disableAllHooks:true` は残す
    - 限界: 読んでから子が起きるまでの間の差し替えと、ターンの途中の書き換えは、次のターンの読みで初めて効く。その間の守りは、常に戻す (b) の表と、`.claude/` への書き込みを必ず訊く承認の型（§5.3）だけ
 7. **skill の `` !`cmd` `` を止める**（#50）: skill・slash command の本文の `` !`cmd` `` は、読み込まれた時に `PreToolUse` の呼び戻しも `canUseTool` も通らずに走る。allow の設定に当たる命令なら訊かれずに走るので、必ず訊く型も素通りになる【確: m0-results.md「#50」】。アダプタは flag 層の `settings` に `disableSkillShellExecution:true` を必ず入れる（命令は走らず、本文には置き換えの文が入る【確】）。設定・`TurnSpec` から外す口を作らない（`claude.disable_hooks` でも外れない）。6 の `settings.env` と同じ flag 層の `settings` に一緒に入る
+8. **san の判定で全部決める**（#50 の決定 2。オーナーの決定 2026-12-18）: 作業セッションでは、Claude 側の allow（user の `~/.claude/settings.json`・プロジェクトの `.claude/settings*.json` の `permissions.allow`・skill の `allowed-tools`）は効かず、san の判定（通す型・許可の組）だけが効く。skill を `/p` で使うと `allowed-tools` の命令が `canUseTool` に来ずに走った【確: m0-results.md「#50」の PR #55】ので、2 の倒し方を必ず訊く型から「判定が訊く物すべて」に広げた
+   - 口: `TurnSpec.judge(tool, input)` が `"ask" | "pass"` を返す（`forceAsk` を一般化）。core が `Gate.judge(cwd, policy, tool, input)` に束ねる。`Gate.judge` は `Gate.ask` と同じ判定（`effectivePolicy` + `rules.judge`）
+   - アダプタ: `PreToolUse` に来た呼び出しは、道具の種類を問わず（Bash・Edit・Write・Read・Grep・Glob・WebFetch・MCP・Skill・Task/Agent・未知の道具）全部判定に掛ける。ask → `permissionDecision:"ask"`（allow に勝ち、`canUseTool` に来て承認カード）。判定が投げたら ask。pass → 何も返さない（allow を返さない。Claude 側の deny を上書きしないため【確: deny は効く】）。pass の物が `canUseTool` に来たら、`PreToolUse` の結果（tool_use_id で覚える）で allow し、permission_request を出さない（判定し直さない）。質問（AskUserQuestion）は常に question にする
+   - Skill の呼び出し自体は既定で訊く（読む道具でなく、`tools_allow` にも入れられない）。skill を Skill ツールで使うと、Skill のカードと、その後の命令のカードの 2 枚になる
+   - 影響: user の設定の `permissions.allow` は作業セッションでは効かない。よく使う命令はプロジェクトの許可の組（§5.4 の `bash_allow`・`tools_allow`）に入れる。Claude 側の deny は効く
+   - 残る素通り: `PreToolUse` を通らずに走る道（skill の `` !`cmd` `` は 7 で止めた。ほかは実測では見つかっていない）。下請けのエージェント（Task/Agent）の中の呼び出しも `PreToolUse` に来る【推: SDK の型の `agent_id`（下請けの中から呼ばれた時に在る）】。判定から実行までの間の差し替え（symlink など）
 ### 5.6 窓口の流れと時間切れ
-- `permission_request` → core が `Gate.ask`（Claude Code が自分の規則で通した物は来ない。来た物と `forceAsk` で倒した物だけを見る）。通す → その場で allow（行は作らない。lines に道具の行だけ残る）。訊く → approvals の行 + notices の行（鳴る）+ `BusEvent`
+- `permission_request` → core が `Gate.ask`（Claude Code が自分の規則で通した物は来ない。来た物と PreToolUse で ask に倒した物を見る。§5.5 の 8 で、san の判定が訊く物は全部来る）。通す → その場で allow（行は作らない。lines に道具の行だけ残る）。訊く → approvals の行 + notices の行（鳴る）+ `BusEvent`
 - 時間切れは **Server のタイマー**: `expires_at = 作った時刻 + approval_timeout_min`（既定 15。設定で 1〜20。20 分までは待てる【確: m0】）。切れたら `expired`・via=timer・基盤に deny（「時間切れで拒否」）・audit。notices の行は残り、鳴らし直さない。起動時にも切れた行を掃く。答えと同時のときは §2 の先勝ち
 - 質問は同じ行（kind=question）。答えは `answers` で返し、lines に「オーナーの答え」として残す。時間切れは deny
 - 答え・拒否・時間切れ・取り消しは全部 audit に残す（`via`・`device_id`）

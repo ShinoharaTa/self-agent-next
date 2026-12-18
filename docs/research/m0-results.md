@@ -411,3 +411,50 @@ B で届いた並び（試し 1・2 とも同じ）:
 - 試し 4: 印は出来ない（ユーザーが `/p` と打つ道でも止まる）
 - `Skill` の呼び出しは `canUseTool` に来なかった（既定で通る道具）
 - 試し 5（追試。1 ターン）: 試し 3 に加えて cwd の `.claude/settings.json` と `settings.local.json` の両方に `disableSkillShellExecution:false` を書いても、印は出来ない（置き換えの文が入る）。flag 層の `true` が勝つので、settings-guard で断る必要は無い
+
+# #50 の 2: san の判定で全部決める（issue #50 の決定 2。m1-core §5.5 の 8）
+
+`scripts/probe/claude-judge-all.ts`。一時フォルダ（`/tmp` の下。試しごとに別）を cwd に、サブスクのまま、**本物の `ClaudeRuntime`（この PR の形）+ 本物の判定（`rules.judge`・`policy.effectivePolicy`）+ 記録するだけの偽の Gate**。偽の Gate は permission_request を同じ判定に掛け、通すなら行を作らずに allow（`ApprovalGate` と同じ）、訊くなら「カード」と記録して allow する。カードの時点で印（`node -e` が書くファイル）がまだ無いかを見る。常駐の Server と台帳には触れていない。
+
+## 使ったターン
+
+| 試し | cwd に置いた物 | policy | 発言 | `num_turns` |
+|---|---|---|---|---|
+| P1 | `.claude/skills/p/SKILL.md`（`allowed-tools: Bash(node:*)`） | 空 | `/p node -e "…印を書く…"` | 2 |
+| P2 | `.claude/settings.local.json`（`permissions.allow: ["Bash(node:*)"]`） | 空 | 同じ命令を Bash で | 2 |
+| P3 | 無し | `bash_allow: ["node --test"]` | `ls` と `node --test` | 3 |
+| P4 | `.claude/settings.local.json`（`permissions.deny: ["Bash(ls:*)"]`） | 空 | `ls` | 2 |
+| P5 | P1 の skill | 空 | Skill ツールで skill p を使い、同じ命令 | 4 |
+| 計 | | | **5 ターン** | 13 |
+
+## 結果 — **P1・P2 は塞がった。通す型・許可の組は今までどおり通り、Claude 側の deny は効く**
+
+- P1: `node -e` の Bash は `PreToolUse` の呼び戻しで ask（rule=default）→ `canUseTool` に来てカード。カードの時点で印は無く、allow の後に出来た。PR #55 の「`/p` で `canUseTool` に来ずに走る」は塞がった
+- P2: 同じ。settings の allow に当たる命令もカードになり、許すまで印は出来ない
+- P3: `ls` は `PreToolUse` で何も返さず、`canUseTool` にも来ずに通った（基盤が自分で通す読む命令）。`node --test` は `PreToolUse` で何も返さず、`canUseTool` に来たが、呼び戻しの判定（rule=policy）で allow し、permission_request は出なかった（カード無し）
+- P4: `ls` は `PreToolUse` で何も返さず、基盤が deny の設定で断った（`system/permission_denied`・tool_result `Permission to use Bash with command ls has been denied.`）。san は allow で上書きしない。呼び戻しが allow を返した時に deny に勝つかは試していない（allow を返さない作りにしたので要らない）
+- P5: `Skill` の呼び出し自体が `PreToolUse` で ask（rule=default）→ カード。許した後の `node -e` の Bash も ask → カード。カード 2 枚で、許すまで印は出来ない
+- 試しのフォルダと `~/.claude/projects/` の下の試し分は消した
+
+# #50 要求元の見分け（issue #50 の決定 1。m1-core §5.5 の 5）
+
+一時の置き場・一時のソケットで Server を起こし（`test/http/app.ts` の型。偽の基盤、相手の見分けだけ本物の `os/peer.ts`）、承認待ちを 1 つ作ってから、外のシェルと `systemd-run --user --scope --unit=san-probe-<n>` の中から要求した。claude は起こさない。8810 の常駐と本物の置き場には触らない。
+
+## 相手の pid の取り方
+
+- 一時のソケットで試した: 受けた繋がりの `_handle.fd` を `fstat` した inode は、`ss -H -x -p` の Server の側の行の自分の inode に一致し、相手（curl）の行はその inode を相手に持ち、`users:((…,pid=…,fd=…))` に curl の pid が出る
+- ss はソケットのパス・プロセス名の改行を逃がさずに出す（`x\ny z` に bind し、`prctl` で名前を `ab\ncd)) x` にすると行が割れた）。そこで、相手の inode は Server の側の行だけから取り、相手の pid は `/proc/<pid>/fd/<fd>` で確かめた物だけを使う（§5.5 の 5）
+
+## 結果 — **印なしでも scope の中からは断れる。1 回 14〜17ms**
+
+| | 要求元 | 要求 | 結果 |
+|---|---|---|---|
+| (a) | 普通のシェル | curl で A18（無い id）／ `san --json device list` | 404 `not_found`（origin で断られない）／ 終了コード 0 |
+| (b) | scope の中（印なし） | `san approve <id>`／ `san --json device list` | 403 `marked_origin`・終了コード 3 ／ 同じ |
+| (c) | scope の中 | `SAN_TURN=t1` の上で `env -u SAN_TURN san approve <id>`・素の `curl --unix-socket`（A18・A24）・`node -e` の `http.request`（A18） | どれも 403 `marked_origin` |
+| | scope の中 | curl で A11（inbox） | 200（読む API は調べない） |
+
+- audit: A18 の 4 回は `approval.refuse_marked` に `{"reason":"peer","unit":"san-probe-t<n>.scope"}` が残った
+- 1 回の判定に掛かる時間（10 回の平均）: 外 14.4ms・scope の中 17.4ms（ss の出力は 338 行。最初の 1 回は 36ms）
+- 試しの scope は `--collect` で、終わった後 `systemctl --user list-units --all 'san-probe*'` に何も残らない
+

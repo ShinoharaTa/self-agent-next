@@ -1,12 +1,14 @@
 // 待ち受け（docs/design/m1-core.md §4.1・§7）。TCP は 127.0.0.1 だけ、もう 1 本は Unix ソケット（0600）。
 // TCP: Host の検査 → 段（Tailscale のヘッダ・端末の Cookie）→ 書き込みは Origin と Content-Type。ソケット: 繋げた時点で段 2・via='cli'。
-// どちらも印のヘッダ（X-San-Turn）が在れば、承認系・設定系を断る（§5.5 の 5）。全応答に X-Server-Now。
+// どちらも印のヘッダ（X-San-Turn）が在れば、承認系・設定系を断る（§5.5 の 5）。ソケットでは、相手の cgroup が基盤の子の scope か、
+// 確かめられない時も断る（src/os/peer.ts。Linux だけ）。全応答に X-Server-Now。
 // 誤りの本文は {error:{code,message}} で、内部のパス・スタックは出さない（stderr にだけ残す）。
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { connect, type AddressInfo } from "node:net";
+import { connect, type AddressInfo, type Socket } from "node:net";
 import { dirname } from "node:path";
 import { CoreError } from "../core/store.ts";
+import { defaultPeerCheck, type PeerCheck, type PeerOrigin } from "../os/peer.ts";
 import { allowedOrigins, COOKIE, Devices, hostOk, originOk, ownerOk, OWNER_HEADER, Pairing, parseCookies, TURN_HEADER, type Device } from "./auth.ts";
 import { buildRoutes, hubViews, type AppDeps, type Level, type Reply, type Route } from "./routes.ts";
 import { EventHub } from "./sse.ts";
@@ -18,6 +20,7 @@ export type HttpOptions = {
   port: number;                // 0 なら空きを OS に任せる（テスト）
   socketPath: string;
   pingMs?: number;             // SSE の ping（既定 25 秒）
+  peer?: PeerCheck | null;     // ソケットの相手の見分け。既定は OS で決める（Linux は本物、ほかは null = 印だけ）。テストは偽を入れる
 };
 
 export type Http = {
@@ -113,6 +116,29 @@ function listen(server: Server, arg: { port: number; host: string } | { path: st
   });
 }
 
+export type PeerState = "ok" | "broken" | "skipped";
+const SELF_CHECK_MS = 3000;
+
+// 起動時の自己診断: 自分のソケットに繋ぎ、受けた繋がりの相手を調べる。unknown・時間切れ・投げた → broken。
+async function selfCheck(server: Server, path: string, peer: PeerCheck): Promise<PeerState> {
+  let onConn: ((s: Socket) => void) | undefined;
+  const got = new Promise<Socket>((resolve) => server.once("connection", (onConn = resolve)));
+  const c = connect(path);
+  c.on("error", () => {});
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const s = await Promise.race([got, new Promise<null>((r) => (timer = setTimeout(() => r(null), SELF_CHECK_MS)))]);
+    if (!s) return "broken";
+    return (await peer(s)).kind === "unknown" ? "broken" : "ok";
+  } catch {
+    return "broken";
+  } finally {
+    clearTimeout(timer);
+    if (onConn) server.off("connection", onConn);
+    c.destroy();
+  }
+}
+
 function closeServer(server: Server): Promise<void> {
   return new Promise((resolve) => {
     if (!server.listening) return resolve();
@@ -127,8 +153,10 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
   const pairing = new Pairing(ctx.clock);
   const hub = new EventHub({ ctx, bus: deps.bus, bootId: deps.bootId, views: hubViews(ctx, deps.core), ...(o.pingMs ? { pingMs: o.pingMs } : {}) });
   let port = o.port;
-  const routes = buildRoutes({ ...deps, devices, pairing, hub, port: () => port });
+  let peerState: PeerState = "skipped";
+  const routes = buildRoutes({ ...deps, devices, pairing, hub, port: () => port, peerCheck: () => peerState });
   let origins = allowedOrigins(deps.config.public_origin, port);
+  const peer = o.peer === undefined ? defaultPeerCheck() : o.peer;
 
   async function handle(kind: Kind, req: IncomingMessage, res: ServerResponse): Promise<void> {
     const headers = { "X-Server-Now": String(ctx.clock.now()) };
@@ -196,10 +224,17 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
     // 印（§5.5 の 5）。鍵が在れば空文字でも印あり
     const turnHeader = req.headers[TURN_HEADER];
     const turn = turnHeader === undefined ? undefined : Array.isArray(turnHeader) ? turnHeader.join(",") : turnHeader;
-    if (route.marked && turn !== undefined) return fail(403, "marked_origin", "基盤の子（SAN_TURN の在る所）からは使えない");
+    // 要求元（#50）: ソケットの承認系・設定系だけ調べる（ほかの API は遅くしない）。A18 は gate が断る（audit に残す）
+    let origin: PeerOrigin | undefined;
+    if (route.marked && kind === "socket" && peer) origin = await peer(req.socket);
+    if (route.marked === true) {
+      if (turn !== undefined) return fail(403, "marked_origin", "基盤の子（SAN_TURN の在る所）からは使えない");
+      if (origin?.kind === "turn") return fail(403, "marked_origin", "基盤の子（作業セッションの scope の中）からは使えない");
+      if (origin?.kind === "unknown") return fail(403, "origin_unknown", "要求元を確かめられなかった（基盤の子でないと分からないので断った）");
+    }
 
     const body = method === "POST" || method === "PATCH" || method === "DELETE" ? await readBody(req) : {};
-    return route.handle({ raw: req, res, via: kind === "tcp" ? "web" : "cli", level, device, turn, query: url.searchParams, body, headers }, params);
+    return route.handle({ raw: req, res, via: kind === "tcp" ? "web" : "cli", level, device, turn, origin, query: url.searchParams, body, headers }, params);
   }
 
   const make = (kind: Kind): Server => createServer({ requestTimeout: 60_000 }, (req, res) => void handle(kind, req, res));
@@ -215,6 +250,10 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
     await clearStaleSocket(o.socketPath);
     await listen(unix, { path: o.socketPath });
     chmodSync(o.socketPath, 0o600);
+    if (peer) {
+      peerState = await selfCheck(unix, o.socketPath, peer);
+      if (peerState === "broken") console.error("http: 要求元の見分けが働いていない。ソケット経由の承認は全部断る。スマホからは承認できる");
+    }
   } catch (e) {
     hub.close();
     await closeServer(tcp);

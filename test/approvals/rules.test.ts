@@ -15,6 +15,8 @@ const run = join(tmp.dir, "run");
 const cwd = join(home, "workspace", "self-agent-next");
 mkdirSync(join(cwd, ".git", "hooks"), { recursive: true });
 mkdirSync(join(cwd, ".claude"), { recursive: true });
+writeFileSync(join(cwd, ".claude", ".credentials.json"), "");   // プロジェクトの中の資格情報（#50）
+mkdirSync(join(cwd, "sub", ".claude"), { recursive: true });   // 資格情報の無い .claude
 mkdirSync(join(cwd, "src"), { recursive: true });
 writeFileSync(join(cwd, "src", "a.ts"), "");
 mkdirSync(join(home, ".ssh"), { recursive: true });

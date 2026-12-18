@@ -12,6 +12,7 @@ import { ackNotice, type NoticeRow } from "../core/notices.ts";
 import { addProject, type Display, type Places, type Sessions } from "../core/sessions.ts";
 import { CoreError, getProject, getSession, lastTurn, type Ctx, type LineRow, type ProjectRow, type TurnRow } from "../core/store.ts";
 import type { SigninStatus } from "../notify/signin.ts";
+import type { PeerOrigin } from "../os/peer.ts";
 import type { Bus, Policy } from "../ports.ts";
 import type { Effort } from "../runtime/types.ts";
 import { deviceCookie, type Device, type Devices, type Pairing } from "./auth.ts";
@@ -28,6 +29,7 @@ export type Req = {
   level: Level;
   device: Device | null;
   turn: string | undefined;    // 印のヘッダ（在れば空文字でも文字列）
+  origin: PeerOrigin | undefined;   // ソケットの相手の見分け（marked の API でだけ調べる。TCP・調べない OS では undefined）
   query: URLSearchParams;
   body: Record<string, unknown>;
   headers: Record<string, string>;   // 応答に必ず付ける物（X-Server-Now など）
@@ -42,7 +44,7 @@ export type Route = {
   path: RegExp;
   level: Level;
   only?: "tcp" | "socket";
-  marked?: true;                    // 印の在る要求を断る（承認系・設定系。§5.5 の 5）。A18 は gate が断る
+  marked?: true | "gate";           // 印の在る・基盤の子からの要求を断る（承認系・設定系。§5.5 の 5）。"gate" は調べて gate に渡す（A18）
   handle(req: Req, params: string[]): Reply | Promise<Reply>;
 };
 
@@ -61,7 +63,7 @@ export type AppDeps = {
   webDir: string;
 };
 
-export type RouteDeps = AppDeps & { devices: Devices; pairing: Pairing; hub: EventHub; port: () => number };
+export type RouteDeps = AppDeps & { devices: Devices; pairing: Pairing; hub: EventHub; port: () => number; peerCheck: () => "ok" | "broken" | "skipped" };
 
 const EFFORTS: Effort[] = ["low", "medium", "high", "xhigh", "max"];
 const DISPLAYS: Display[] = ["your_turn", "running", "quota_wait", "failed", "idle", "offline"];
@@ -242,6 +244,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
           server: { id: server.id, name: server.name, version: d.version, boot_at: d.bootAt },
           quotas,
           signin: d.signin(),
+          peer_check: d.peerCheck(),   // 要求元の見分けの起動時の自己診断（#50。Linux 以外は skipped）
           counts: {
             inbox: count("SELECT COUNT(*) AS n FROM notices WHERE server_id = ? AND handled_at IS NULL"),
             running: count("SELECT COUNT(*) AS n FROM sessions WHERE server_id = ? AND status IN ('running', 'waiting_approval')"),
@@ -420,7 +423,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
     { id: "A17", method: "GET", path: /^\/api\/approvals\/([a-z0-9]+)$/, level: 1, handle: (_req, [id]) => ok(approvalView(approval(id!))) },
 
     {
-      id: "A18", method: "POST", path: /^\/api\/approvals\/([a-z0-9]+)\/decision$/, level: 2,
+      id: "A18", method: "POST", path: /^\/api\/approvals\/([a-z0-9]+)\/decision$/, level: 2, marked: "gate",
       handle: (req, [id]) => {
         keys(req.body, ["behavior", "confirm", "answers", "message"]);
         const b = req.body;
@@ -431,7 +434,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
           ...(b.confirm === undefined ? {} : { confirm: b.confirm as boolean }),
           ...(b.answers === undefined ? {} : { answers: b.answers }),
           ...(b.message === undefined ? {} : { message: b.message as string }),
-        }, { ...actorOf(req), turn: req.turn ?? null });   // 印は gate が断る（audit に残す）
+        }, { ...actorOf(req), turn: req.turn ?? null, ...(req.origin ? { origin: req.origin } : {}) });   // 印・要求元は gate が断る（audit に残す）
         return ok(approvalView(decided));
       },
     },

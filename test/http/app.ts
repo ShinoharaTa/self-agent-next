@@ -95,7 +95,7 @@ export async function startApp(script: FakeScript, opts: AppOptions = {}): Promi
   let running: Running;
   try {
     running = await boot({
-      env, clock, port: 0, webDir,
+      env, clock, port: 0, webDir, peer: async () => ({ kind: "outside" }),   // 既定は外から（実行する機械の cgroup に依らない）。boot で差し替える
       parts: { scopes: () => scopes, runtimes: () => [asClaude(fake)], ...opts.parts },
       ...opts.boot,
     });
