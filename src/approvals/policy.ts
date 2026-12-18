@@ -19,6 +19,7 @@ const TAILS: string[][] = [
   ["-delete"], ["-exec", "x", ";"], ["--pre", "x", "y"], ["-c", "a=b", "status"], ["--exec-path=x", "status"],
   ["approve", "x"], ["deny", "x"], ["answer", "x"], ["project", "x"], ["device", "x"],
   ["mcp", "add", "x"], ["add", "x"], ["config", "set", "x"], ["plugin", "install", "x"], ["install", "x"], ["login"],   // claude（#43）
+  ["call", "x"], ["emit", "x"], ["set-property", "x"], ["start", "x"], ["send-keys", "x"],   // scope の外へ出る形（#50）
 ];
 
 function mustOf(command: string, env: RuleEnv): boolean {
