@@ -134,7 +134,8 @@ const rt = new ClaudeRuntime({ scopes: new SystemdScopes(), limits: { memoryMax:
 const spec: TurnSpec = {
   turnId: `t-${mode}`, sessionId: "s-probe-50", cwd, model: null, effort: null, conversationId: null, prompt,
   env: { SAN_TURN: `t-${mode}` }, unit: `san-probe-50-${mode}.scope`,
-  forceAsk: (tool, input) => mustAsk(cwd, tool, input, ruleEnv),
+  // 測った当時の口（forceAsk = 必ず訊く型だけ ask）と同じ振る舞いを、今の口（judge）で再現する
+  judge: (tool, input) => (mustAsk(cwd, tool, input, ruleEnv) ? "ask" : "pass"),
 };
 for await (const e of rt.run(spec)) {
   if (e.type === "permission_request") {
