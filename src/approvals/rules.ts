@@ -498,6 +498,7 @@ type Where = {
   cwd: string; tmp: string; home: string; b: Budget;
   secrets: string[];        // 秘密の置き場（この下は secret。祖先を再帰で読むのも secret）
   claudeDir: string; selfDirs: string[]; port: number;
+  sockDirs: string[];       // ソケットの置き場（書いたままと実体）
 };
 
 function whereOf(cwd: string, env: RuleEnv, b: Budget): Where {
@@ -510,6 +511,7 @@ function whereOf(cwd: string, env: RuleEnv, b: Budget): Where {
     secrets: [...HOME_SECRETS.map(h), data, config, join(claudeDir, ".credentials.json")],
     claudeDir,
     selfDirs: [data, config, realLoose(env.socketDir, b)],
+    sockDirs: [...new Set([resolve(env.socketDir), realLoose(env.socketDir, b)])],
     port: env.port,
   };
 }
@@ -738,6 +740,11 @@ function touchesSelf(ts: string[], port: number): boolean {
   return ts.some((t) => t === p || t === `-p${p}`) && ts.some((t) => LOCAL_HOST.test(t));
 }
 
+// 語の中に、自分のソケットの置き場か、systemd・D-Bus のソケット（/run/user/<uid>/bus・/run/user/<uid>/systemd/）を含むか（UNIX-CONNECT:<パス> の形も。#50）
+function touchesBus(t: string, at: Where): boolean {
+  return /\/run\/user\/\d+\/(bus|systemd)(\/|$|[^A-Za-z0-9_.-])/.test(t) || at.sockDirs.some((d) => t.includes(d));
+}
+
 // 語の全部に当てる検査: パスの先（secret・self）、自分の待ち受け、0.0.0.0、SQL の消去。
 function checkWord(w: Word, st: State): void {
   if (hasBrace(w.uq)) opaque("ブレース展開");
@@ -758,32 +765,39 @@ const SYSTEMCTL_BAD = ["stop", "restart", "disable", "kill", "mask", "edit", "ki
 const SAN_SUBS = ["approve", "deny", "answer", "project", "device"];
 // 作業セッションの scope（san-*.scope）の外へ出られる命令（#50。self）。要求元の見分け（§5.5 の 5）を外せるので、必ず訊く
 const SCOPE_ALWAYS = ["systemd-run", "dbus-send", "qdbus", "dbus-launch", "dbus-run-session", "machinectl", "run0", "pkexec", "at", "batch",
-  "nsenter", "unshare", "cgexec", "cgcreate", "cgclassify", "ssh"];
+  "nsenter", "unshare", "cgexec", "cgcreate", "cgclassify", "ssh", "socat", "ncat", "lxc", "incus"];
 // 副コマンドで決まる物は、読むだけの副コマンドの表に無ければ当てる（無い副コマンド・値を取るオプションの読み違いも、当てる側に倒す）
-const SCOPE_READ: Record<string, { subs: string[]; vals: string[]; none: boolean }> = {
+// vals は値を取るオプション、flags は値を取らないオプション。副コマンドの前にどちらでもないオプション（= の無い物）が在れば当てる
+const SCOPE_READ: Record<string, { subs: string[]; vals: string[]; flags: string[]; none: boolean }> = {
   systemctl: {
     subs: ["status", "show", "cat", "list-units", "list-unit-files", "list-sockets", "list-timers", "list-jobs", "list-dependencies", "list-paths",
       "list-automounts", "list-machines", "is-active", "is-enabled", "is-failed", "is-system-running", "show-environment", "get-default", "help"],
     vals: ["-t", "--type", "-p", "--property", "-P", "-M", "--machine", "-H", "--host", "-n", "--lines", "-o", "--output", "--state", "--root"],
+    flags: ["--user", "--system", "--global", "--no-pager", "--no-legend", "-a", "--all", "-l", "--full", "-q", "--quiet", "--failed", "--plain", "--value",
+      "--no-ask-password", "-r", "--recursive", "--reverse", "--after", "--before", "--show-types", "-h", "--help", "--version"],
     none: true,   // systemctl だけは list-units
   },
   loginctl: {
     subs: ["list-sessions", "list-users", "list-seats", "show-session", "show-user", "show-seat", "session-status", "user-status", "seat-status", "help"],
     vals: ["-p", "--property", "-P", "-M", "--machine", "-H", "--host", "-n", "--lines", "-o", "--output"],
+    flags: ["--no-pager", "--no-legend", "-a", "--all", "-l", "--full", "-q", "--quiet", "--value", "--no-ask-password", "-h", "--help", "--version"],
     none: true,
   },
   busctl: {
     subs: ["list", "status", "tree", "introspect", "get-property", "monitor", "capture", "wait", "help"],
     vals: ["-M", "--machine", "-H", "--host", "--address", "--match", "--timeout"],
+    flags: ["--user", "--system", "--no-pager", "--no-legend", "-l", "--full", "-q", "--quiet", "--verbose", "--show-machine", "--unique", "--acquired",
+      "--activatable", "-h", "--help", "--version"],
     none: true,
   },
-  gdbus: { subs: ["introspect", "monitor", "wait", "help"], vals: [], none: false },
+  gdbus: { subs: ["introspect", "monitor", "wait", "help"], vals: [], flags: [], none: false },
   // tmux は Server の側（scope の外）で命令を走らせる。読むだけの物も #(…) の書式で走るので別に見る
   tmux: {
     subs: ["ls", "list-sessions", "list-windows", "lsw", "list-panes", "lsp", "list-clients", "lsc", "list-buffers", "lsb", "list-keys", "lsk",
       "list-commands", "lscm", "has-session", "has", "capture-pane", "capturep", "display-message", "display", "show-options", "show",
       "show-window-options", "showw", "show-environment", "showenv", "show-buffer", "showb", "show-messages", "showmsgs", "info", "server-info"],
     vals: ["-L", "-S", "-f", "-T"],
+    flags: ["-2", "-u", "-v"],
     none: false,   // tmux だけは new-session
   },
 };
@@ -795,7 +809,16 @@ function escapesScope(name: string, texts: string[]): boolean {
   if (name === "screen") return texts.some((t) => shortHas(t, "XQ"));   // 在るセッションへ命令を送る
   const r = SCOPE_READ[name];
   if (!r) return false;
-  const sub = positional(texts, r.vals)[0];
+  let sub: string | undefined;
+  for (let i = 0; i < texts.length; i++) {
+    const t = texts[i]!;
+    if (t === "--") { sub = texts[i + 1]; break; }
+    if (!t.startsWith("-") || t === "-") { sub = t; break; }
+    if (r.vals.includes(t)) { i++; continue; }
+    if (t.startsWith("--") ? t.includes("=") || r.flags.includes(t)
+      : r.vals.includes(t.slice(0, 2)) || [...t.slice(1)].every((c) => r.flags.includes(`-${c}`))) continue;   // -Mx・束ねた -aq
+    return true;   // 知らないオプション（値を取るかが分からず、副コマンドを読み違える）
+  }
   if (sub === undefined) return !r.none;
   if (!r.subs.includes(sub)) return true;
   if (name === "tmux") {
@@ -1070,6 +1093,7 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   if (st.cdSeen && ws.some((w) => w.pwd)) opaque("cd の後の $PWD");
   for (const w of ws) if (w.lit) checkWord(w, st);
   if (touchesSelf(ws.map((w) => w.text), st.at.port)) hit(acc, "self");
+  if ([...ws, ...seg.redirs.map((r) => r.target)].some((w) => touchesBus(w.text, st.at))) hit(acc, "self");
 
   let redirOk = true;
   for (const r of seg.redirs) {
@@ -1100,6 +1124,7 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     if (!w0.lit) opaque("命令の位置が変数や展開");
     if (!w0.quoted && w0.text === "!") { ws = ws.slice(1); continue; }
     if (!w0.quoted && RESERVED.includes(w0.text)) opaque(`予約語 ${w0.text}`);
+    if (w0.text !== "[" && isGlob(w0.uq)) opaque("命令の位置がグロブ");   // /usr/bin/s?h・/bin/r?
     const name = nameOf(w0);
     const spec = WRAPPERS[name];
     if (!spec) break;
