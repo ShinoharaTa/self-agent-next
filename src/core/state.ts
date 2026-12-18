@@ -33,7 +33,7 @@ export type NewTurn = {
   retryOf?: string | null; attempt?: number;
 };
 type TurnSet = {
-  owner_boot?: string; unit?: string; error_kind?: string; error_raw?: string; usage?: string; retry_due_at?: number | null;
+  owner_boot?: string; unit?: string; error_kind?: string; error_raw?: string; usage?: string; digest?: string; retry_due_at?: number | null;
 };
 export type TurnChange =
   | { to: "queued"; turn: NewTurn }   // （無し）→ queued。発言の行（user）も足す

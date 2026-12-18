@@ -16,7 +16,7 @@ export type SessionRow = {
 export type TurnRow = {
   id: string; session_id: string; status: TurnStatus; origin: "owner" | "retry"; via: string; prompt: string;
   retry_of: string | null; attempt: number; retry_due_at: number | null; owner_boot: string | null; unit: string | null;
-  error_kind: string | null; error_raw: string | null; usage: string | null; created_at: number; started_at: number | null; ended_at: number | null;
+  error_kind: string | null; error_raw: string | null; usage: string | null; digest: string | null; created_at: number; started_at: number | null; ended_at: number | null;
 };
 export type LineRow = { seq: number; session_id: string; turn_id: string | null; kind: LineKind; body: string; created_at: number };
 

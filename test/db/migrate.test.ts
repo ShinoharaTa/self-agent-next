@@ -263,3 +263,18 @@ test("002-discord: 版 1 の台帳を上げると、旗は 0（止めた側）�
   assert.throws(() => db.prepare("UPDATE servers SET discord_enabled = 2").run(), /CHECK constraint failed/);
   db.close();
 });
+
+test("003-digest: 版 2 の台帳を上げると、ターンに digest の列が足される", () => {
+  const d = tmp();
+  const dir = join(d.dir, "upto2");
+  mkdirSync(dir, { recursive: true });
+  for (const m of listMigrations().filter((x) => x.version <= 2)) copyFileSync(m.file, join(dir, basename(m.file)));
+  const v2 = openLedger(d.ledger, { dir });
+  assert.equal(currentVersion(v2), 2);
+  assert.ok(!v2.prepare("SELECT name FROM pragma_table_info('turns')").all().some((r) => r.name === "digest"));
+  v2.close();
+  const db = openLedger(d.ledger);
+  assert.ok(currentVersion(db) >= 3);
+  assert.ok(db.prepare("SELECT name FROM pragma_table_info('turns')").all().some((r) => r.name === "digest"));
+  db.close();
+});
