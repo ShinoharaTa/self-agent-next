@@ -117,6 +117,12 @@ a { color: var(--pri); }
 .desc-head { font-weight: 700; }
 .ctx { margin: 0 0 4px; }
 .decided-row { flex: 1 1 100%; min-height: 44px; display: flex; align-items: center; justify-content: center; margin: 0; border: 1px dashed var(--line); border-radius: 8px; color: var(--muted); font-weight: 700; }
+.card.folded { padding: 4px 12px; }
+.folded-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; min-height: 44px; margin: 0; }
+.folded-tool { flex: none; }
+.folded-gist { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; color: var(--muted); }
+.folded-gist.answer { flex: 1 1 12em; white-space: normal; font-family: inherit; color: var(--fg); padding: 8px 0; }
+.folded-result { flex: none; color: var(--muted); font-weight: 700; }
 .pre { white-space: pre-wrap; }
 small { font-size: 16px; }
 .small { font-size: 16px; margin: -4px 0 0; }

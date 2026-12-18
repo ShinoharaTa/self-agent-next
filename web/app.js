@@ -709,6 +709,18 @@ function approvalCard(a0, { link, onDecided } = {}) {
 }
 
 // 質問の欄。given（決まった後: 問いの文 → 答え）が在れば、選んだ答えを残して入力を止める。
+// 決まったカードを畳んだ 1 行: 道具名（質問は「質問」）・要点・結果。質問の要点は選んだ答え（切らずに折り返す）。
+function decidedRow(a) {
+  const isQ = a.kind === "question";
+  const given = sentAnswers.get(a.id);
+  const gist = isQ ? (given ? Object.values(given).flat().join(", ") : "") : commandText(a).split("\n")[0];
+  return h("article", { class: "card approval decided folded", "data-approval": a.id },
+    h("p", { class: "folded-row" },
+      h("strong", { class: "folded-tool", text: isQ ? "質問" : vis(a.tool) }),
+      h("span", { class: `folded-gist${isQ ? " answer" : ""}`, text: vis(gist) }),
+      h("span", { class: "folded-result", text: `${statusText(a)}${a.decided_at ? `（${hhmm(a.decided_at)}）` : ""}` })));
+}
+
 function questionForm(a, given) {
   const qs = Array.isArray(a.questions) ? a.questions : [];
   const parts = qs.map((q, qi) => {
@@ -847,10 +859,13 @@ function viewSession(id) {
     e.preventDefault();
     if (!text.value.trim() || sending || busy()) return;
     sending = true;
+    follow = false;   // 前の決定の後の追いかけを、次の発言に持ち越さない
     syncSend();
+    let sent = false;
     try {
       await api("POST", `/api/sessions/${id}/messages`, { text: text.value });
       text.value = "";
+      sent = true;
       // 決まったカードは、次の発言を送れた時に外す
       if (S.cur?.id === id) S.cur.approvals = S.cur.approvals.filter((a) => approvalOf(a).status === "pending");
     } catch (err) {
@@ -858,6 +873,7 @@ function viewSession(id) {
     } finally {
       sending = false;
       render();
+      if (sent && S.cur?.id === id) toBottom();
     }
   });
   older.addEventListener("click", async () => {
@@ -1046,10 +1062,13 @@ function viewSession(id) {
       // 承認が変わった時だけ描き直す（押しかけの 2 段目を消さない）。描き直したら決定のボタンを少しの間止める
       const shown = c.approvals.map(approvalOf);
       if (shown.length !== cardsShown.length || shown.some((a, i) => a !== cardsShown[i]) || cardsLevel !== level()) {
-        const stick = nearBottom(NEAR_PX);
+        // 待ちのカードが既に画面に在れば寄せない（見ているカードを上へ押し出さない）
+        const stick = nearBottom(NEAR_PX) && ![...cards.querySelectorAll("article.approval:not(.decided)")].some(onScreen);
         cardsShown = shown;
         cardsLevel = level();
-        fill(cards, ...shown.map((a) => approvalCard(a, { onDecided })));
+        // 待ちが 0 件なら、決まったカードは 1 行に畳む（状態の行と入力欄を画面に戻す）。待ちが在る間は高さを変えない
+        const fold = !shown.some((a) => a.status === "pending");
+        fill(cards, ...shown.map((a) => (fold ? decidedRow(a) : approvalCard(a, { onDecided }))));
         armGuard();
         const fresh = opened ? shown.filter((a) => a.status === "pending" && !seen.has(a.id)) : [];
         for (const a of shown) if (a.status === "pending") seen.add(a.id);
