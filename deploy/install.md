@@ -14,6 +14,8 @@
 
 ### 今の self-agent と並べて動かす
 
+> 今の self-agent は 2026-12-18 に止めた（フックを外し、unit を止めて自動起動を無効に）。下は並べて動かしていた時の決まり
+
 今の self-agent は別の unit 名（`self-agent.service`）・別のポート・別のデータ置き場で動いている。こちらは unit 名 `self-agent-next.service`・ポート 8810・置き場 `~/.local/share/self-agent-next` と `~/.config/self-agent-next` で、名前もポートも重ならない。
 起こす前に `ss -ltnp | grep 8810` が空である事を確かめる（塞がっていれば Server は終了コード 1 で上がらない）。今の self-agent の unit には触らない。
 

@@ -10,4 +10,4 @@
 
 ## CLI（`san`）
 
-Server と同じ機械で、Unix ソケット越しに API を使う。入れ方は `deploy/install.md` の 2（Server の常駐・端末の登録も同じ文書）。
+Server と同じ機械で、Unix ソケット越しに API を使う。入れ方は `deploy/install.md` の 2（Server の常駐も同じ文書。端末の登録は仮の Web を開く時だけで、スマホには不要）。
