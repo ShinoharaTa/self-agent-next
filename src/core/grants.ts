@@ -102,22 +102,21 @@ export function issueGrant(ctx: Ctx, owner: string, input: IssueInput, actor: Ac
   return { grant: token, expires_at: expiresAt, uses_left: GRANT_USES, follow_left: FOLLOW_USES };
 }
 
-// 続きの札を出す（D9b の報告の配りが呼ぶ。API は無い）。起点の札（またはその続きの札）で送ったセッションの報告からだけ。
-// 期限は起点の発言から FOLLOW_TTL_MS。起点の続きの送りが残っていなければ出さない（null）。
-export function issueFollow(ctx: Ctx, parentToken: string, reportSessionId: string, actor: Actor): { grant: string; expires_at: number } | null {
-  const parent = getGrant(ctx, sha256(parentToken));
-  const owner = parent?.kind === "follow" ? getGrant(ctx, parent.parent!) : parent;
+// 続きの札を出す（D9b の報告の配りが Server の中から呼ぶ。API は無い）。報告したセッションに最後に送った札（grant_uses）から起点の札を引く。
+// 起点の札（またはその続きの札）で送ったセッションの報告からだけ出す。期限は起点の発言から FOLLOW_TTL_MS。
+// 起点の続きの送りが残っていない・期限を過ぎた・札で送っていないセッションなら出さない（null）。
+export function issueFollow(ctx: Ctx, reportSessionId: string, actor: Actor): { grant: string; expires_at: number } | null {
+  const session = getSession(ctx.db, reportSessionId);
+  if (!session || session.server_id !== ctx.serverId) return null;
+  const used = ctx.db.prepare(
+    `SELECT g.* FROM grant_uses u JOIN grants g ON g.token_sha256 = u.token_sha256
+     WHERE u.session_id = ? AND g.server_id = ? ORDER BY u.seq DESC LIMIT 1`,
+  ).get(reportSessionId, ctx.serverId) as GrantRow | undefined;
+  const owner = used?.kind === "follow" ? getGrant(ctx, used.parent!) : used;
   if (!owner || owner.kind !== "owner") return null;
   const now = ctx.clock.now();
   const expiresAt = owner.created_at + FOLLOW_TTL_MS;
   if (now >= expiresAt || (owner.follow_left ?? 0) <= 0) return null;
-  const session = getSession(ctx.db, reportSessionId);
-  if (!session || session.server_id !== ctx.serverId) return null;
-  const sent = ctx.db.prepare(
-    `SELECT 1 FROM grant_uses u JOIN grants g ON g.token_sha256 = u.token_sha256
-     WHERE u.session_id = ? AND (g.token_sha256 = ? OR g.parent = ?)`,
-  ).get(reportSessionId, owner.token_sha256, owner.token_sha256);
-  if (!sent) return null;
   const { token, hash } = newToken();
   ctx.tx(() => {
     ctx.db.prepare(
@@ -184,9 +183,27 @@ export function endAllGrants(ctx: Ctx): number {
   });
 }
 
-// 作業セッションへ渡す本文: Server が添えるオーナーの原文（行ごとに「> 」で引く）の後に、右腕の指示。
-// 頭の 1 行（時刻・出どころ・入口）は core が付ける（sessions.ts の promptHead）。
-export function withOriginal(original: string, text: string): string {
-  const quoted = original.split(/\r?\n/).map((l) => `> ${l}`).join("\n");
-  return `[オーナーの原文（Server が添えた）]\n${quoted}\n[右腕の指示]\n${text}`;
+// 改行（\n）とタブのほかの制御文字（単独の \r・C0・C1・U+2028・U+2029）を空白に直す。\r\n は \n にする。
+export function cleanText(v: string): string {
+  return v.replace(/\r\n/g, "\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, " ");
+}
+
+// 作業セッションへ渡す本文（頭の 1 行の時刻・出どころ・入口は core が付ける。sessions.ts の promptHead）。
+// 送りごとに Server が乱数の印（16 進 8 字）を作り、1 行目で名乗る。オーナーの原文は印の付いた囲いの中に行ごとに「> 」で引き、
+// 右腕の文は行ごとに「| 」を付ける。右腕の文の行は必ず「| 」で始まるので、囲いの見出しも印を名乗る行も作れない。
+// 印は原文にも右腕の文にも現れない物を選ぶ（後から Server が作るので、右腕は当てられない）。mark はテストだけが渡す。
+export function withOriginal(original: string, text: string, mark?: string): string {
+  const o = cleanText(original);
+  const t = cleanText(text);
+  let m = mark ?? randomBytes(4).toString("hex");
+  while (mark === undefined && (o.includes(m) || t.includes(m))) m = randomBytes(4).toString("hex");
+  const quote = (v: string, p: string): string => v.split("\n").map((l) => `${p}${l}`).join("\n");
+  return [
+    `[Server の印 ${m}: オーナーの原文は「[原文 ${m}]」から「[/原文 ${m}]」の間の「> 」の行だけ。右腕の指示は「| 」の行]`,
+    `[原文 ${m}]`,
+    quote(o, "> "),
+    `[/原文 ${m}]`,
+    "[右腕の指示]",
+    quote(t, "| "),
+  ].join("\n");
 }
