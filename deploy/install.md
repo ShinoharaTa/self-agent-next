@@ -158,3 +158,45 @@ rm ~/.local/bin/san                                # 2 をした時だけ
 | 設定 | この端末・端末の一覧と失効・プロジェクトの許可の組・プロジェクトの登録 |
 
 本番の画面は #26。仮の画面は「仮」と出す。
+
+## 10. Discord の口（まだ起こさない）
+
+> **今は入れても起こさない**（`enable` も `start` もしない）。Server の側の有効・無効（`discord_enabled`・`san discord on|off`）は D2a、中身（進み具合・カード）は D6・D7。起こすのは試験 1（`docs/design/discord.md` §7・§8）
+
+Server とは別の user unit `self-agent-next-discord.service`。Gateway は 1 本。**同じ Bot のトークンを 2 つのプロセスで繋がない。**
+
+1. 口の設定（トークン）を置く。鍵は `token` だけ。オーナーとサーバーの id はここに置かない（Server の設定。§3.4）。Developer Portal で Bot の MESSAGE CONTENT（特権の intent）を点けておく（無いと close 4014）
+
+```sh
+cat > ~/.config/self-agent-next/discord.json <<'JSON'
+{ "token": "<Bot のトークン>" }
+JSON
+chmod 600 ~/.config/self-agent-next/discord.json
+```
+
+2. unit を書き出す（埋め方は 3 と同じ）
+
+```sh
+cd <リポジトリ>
+source ~/.nvm/nvm.sh
+NODE="$(readlink -f "$(command -v node)")"
+REPO="$(pwd)"
+sed -e "s|@NODE_BIN@|$(dirname "$NODE" | sed "s|^$HOME|%h|")|g" \
+    -e "s|@NODE@|$(echo "$NODE" | sed "s|^$HOME|%h|")|g" \
+    -e "s|@REPO@|$(echo "$REPO" | sed "s|^$HOME|%h|")|g" \
+    deploy/self-agent-next-discord.service > ~/.config/systemd/user/self-agent-next-discord.service
+systemd-analyze --user verify ~/.config/systemd/user/self-agent-next-discord.service
+systemctl --user daemon-reload
+```
+
+3. 見る・止める
+
+```sh
+journalctl --user -u self-agent-next-discord -f    # READY が出れば Gateway に繋がった（トークンは出ない）
+systemctl --user stop self-agent-next-discord      # 止める（Gateway を閉じて静かに終わる）
+```
+
+- 口は Server が有効と言う時（`san status` の `discord_enabled` が true）だけ繋ぐ。無効なら繋がずに終わり、上げ直さない（終了コード 3）
+- トークン・intents の誤り（close 4004・4013・4014 など）と設定の誤りは終了コード 2 で、上げ直さない。`journalctl` を見て直し、`systemctl --user reset-failed self-agent-next-discord` の後に起こす
+- 口を止めても殺しても Server は動いたまま
+- 戻し方: `systemctl --user disable --now self-agent-next-discord` → `rm ~/.config/systemd/user/self-agent-next-discord.service` → `systemctl --user daemon-reload`

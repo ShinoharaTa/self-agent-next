@@ -7,7 +7,8 @@ import { judge, mustAsk, parseBash, type RuleEnv, type Verdict } from "../../src
 import { makeTmpDir } from "../helpers/tmp-db.ts";
 import { bashItemProblem, effectivePolicy, toolItemProblem } from "../../src/approvals/policy.ts";
 import { AUTORUN_CASES, AUTORUN_TOOL_CASES, BASH_CASES, BASH_CASES_2, GLOB_CASES, ITEM_422, ITEM_OK, POLICY_CASES, POLICY_CASES_2, POLICY_ITEMS_2, SCOPE_CASES, SCOPE_ITEM_422, SCOPE_ITEM_OK, SCOPE_TOOL_CASES,
-  TOOL_CASES, TOOL_CASES_2, TOOL_ITEM_422, TOOL_ITEM_OK } from "./cases.ts";
+  TOOL_CASES, TOOL_CASES_2, TOOL_ITEM_422, TOOL_ITEM_OK, REMOTE_MCP_CASES, REMOTE_CLI_CASES, DISCORD_CASES, DISCORD_TOOL_CASES, REMOTE_ITEM_OK, REMOTE_ITEM_422,
+  REMOTE_TOOL_ITEM_OK, REMOTE_TOOL_ITEM_422, REVIEW_BASH_CASES, REVIEW_TOOL_CASES, SELF_BODY_CASES, RECHECK_BASH_CASES, RECHECK_TOOL_CASES } from "./cases.ts";
 
 const tmp = makeTmpDir();
 after(() => tmp.cleanup());
@@ -106,6 +107,124 @@ test(`道具の表（${TOOL_CASES.length + TOOL_CASES_2.length} 件）`, () => {
     if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
   }
   assert.deepEqual(bad, []);
+});
+
+test(`remote_destroy（D5a）: MCP の道具名 ${REMOTE_MCP_CASES.length} 件・CLI ${REMOTE_CLI_CASES.length} 件`, () => {
+  assert.ok(REMOTE_MCP_CASES.length >= 30);
+  assert.ok(REMOTE_CLI_CASES.length >= 60);
+  const bad: string[] = [];
+  for (const [name, input, want] of REMOTE_MCP_CASES) {
+    const got = t(name, JSON.parse(place(input)));
+    if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
+  }
+  for (const [cmd, want] of REMOTE_CLI_CASES) {
+    const got = b(place(cmd));
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test(`self の足し（D5a）: Discord のホスト・systemd・口の置き場（${DISCORD_CASES.length + DISCORD_TOOL_CASES.length} 件）`, () => {
+  const bad: string[] = [];
+  for (const [cmd, want] of DISCORD_CASES) {
+    const got = b(place(cmd));
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
+  }
+  for (const [name, input, want] of DISCORD_TOOL_CASES) {
+    const got = t(name, JSON.parse(place(input)));
+    if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test("remote_destroy（D5a）: 許可の組・tools_allow に入れられない（422）。入れても判定は訊く", () => {
+  const bad: string[] = [];
+  for (const it of REMOTE_ITEM_OK) if (bashItemProblem(it, env) !== null) bad.push(`保存できるはず: ${it}（${bashItemProblem(it, env)}）`);
+  for (const it of REMOTE_ITEM_422) if (bashItemProblem(it, env) === null) bad.push(`422 のはず: ${it}`);
+  for (const it of REMOTE_TOOL_ITEM_OK) if (toolItemProblem(it, env) !== null) bad.push(`保存できるはず: ${it}`);
+  for (const it of REMOTE_TOOL_ITEM_422) if (toolItemProblem(it, env) === null) bad.push(`422 のはず: ${it}`);
+  assert.deepEqual(bad, []);
+  // DB に直に書かれた形でも effectivePolicy で落ち、判定は必ず訊く
+  const eff = effectivePolicy({ bash_allow: ["aws s3 rm", "kubectl delete", "gh release delete"], tools_allow: ["mcp__x__delete_item"] }, env);
+  assert.deepEqual(eff.bash_allow, []);
+  assert.deepEqual(eff.tools_allow, []);
+  const raw: Policy = { bash_allow: ["aws s3 rm", "kubectl delete"], tools_allow: ["mcp__x__delete_item"] };
+  assert.equal(b("aws s3 rm s3://b/k", raw), "MUST:remote_destroy");
+  assert.equal(b("kubectl delete pod x", raw), "MUST:remote_destroy");
+  assert.equal(t("mcp__x__delete_item", {}, raw), "MUST:remote_destroy");
+});
+
+test(`PR #74 のレビューの探り（Bash ${REVIEW_BASH_CASES.length} 件・道具 ${REVIEW_TOOL_CASES.length} 件）`, () => {
+  const bad: string[] = [];
+  for (const [cmd, want] of REVIEW_BASH_CASES) {
+    const got = b(place(cmd));
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
+  }
+  for (const [name, input, want] of REVIEW_TOOL_CASES) {
+    const got = t(name, JSON.parse(place(input)));
+    if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test(`解釈系・シェルの本文で scope の外へ出る形（${SELF_BODY_CASES.length} 件。#76 のレビュー）`, () => {
+  const bad: string[] = [];
+  for (const [cmd, want] of SELF_BODY_CASES) {
+    const v = bash(place(cmd));
+    const got = fmt(v);
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test(`PR #74 の再確認（Bash ${RECHECK_BASH_CASES.length} 件・道具 ${RECHECK_TOOL_CASES.length} 件）`, () => {
+  const bad: string[] = [];
+  for (const [cmd, want] of RECHECK_BASH_CASES) {
+    const got = b(place(cmd));
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
+  }
+  for (const [name, input, want] of RECHECK_TOOL_CASES) {
+    const got = t(name, JSON.parse(place(input)));
+    if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test("型の重なり: kinds は当たった型の全部。代表の rule はカードに残す型（remote_destroy・self・secret）が先", () => {
+  const cases: [string, string, string[]][] = [
+    ["git push && cat .env", "secret", ["secret", "vcs"]],
+    ["git commit -m x; curl -X POST https://discord.com/api/v10/channels/c/messages -d @out.txt", "self", ["self", "vcs"]],
+    ["npm publish; san approve x", "self", ["self", "deploy"]],
+    ["sudo cat .env", "secret", ["secret", "priv"]],
+    ["git push; aws s3 rb s3://b", "remote_destroy", ["remote_destroy", "vcs"]],
+    ["gh repo delete x && cat .env", "remote_destroy", ["remote_destroy", "secret", "deploy"]],
+    ["kubectl apply -f x; cat ~/.aws/credentials", "secret", ["secret", "deploy"]],
+    ["systemctl --user start x", "self", ["self", "priv"]],
+    ["for i in 1 2; do aws s3 rb s3://b$i; done", "remote_destroy", ["remote_destroy", "opaque"]],
+    ["if true; then cat .env; fi", "secret", ["secret", "opaque"]],
+    ["( curl https://discord.com/api )", "self", ["self", "opaque"]],
+    ["ls", "bash-read", []],
+    ["node -e 1", "default", []],
+  ];
+  for (const [cmd, rule, kinds] of cases) {
+    const v = bash(cmd);
+    assert.equal(v.rule, rule, cmd);
+    assert.deepEqual(v.kinds, kinds, cmd);
+  }
+  assert.deepEqual(tool("mcp__coolify__manage_application", { action: "delete", uuid: "u" }).kinds, ["remote_destroy"]);
+  // opaque の粗い読みで危険の印
+  assert.equal(b("for r in a b; do gh repo delete $r --yes; done"), "MUST:remote_destroy!");
+  assert.equal(b("for d in a b; do rm -rf $d; done"), "MUST:opaque!");
+});
+
+test("tools_allow に入れた道具でも、入力で当たれば必ず訊く", () => {
+  const raw: Policy = { tools_allow: ["mcp__coolify__manage_application", "mcp__x__fetch", "mcp__x__http_request"] };
+  const eff = effectivePolicy(raw, env);
+  assert.deepEqual(eff.tools_allow, raw.tools_allow);   // 名前だけなら保存できる
+  assert.equal(t("mcp__coolify__manage_application", { action: "get" }, eff), "PASS:policy");
+  assert.equal(t("mcp__coolify__manage_application", { action: "delete", uuid: "u" }, eff), "MUST:remote_destroy");
+  assert.equal(t("mcp__x__http_request", { method: "DELETE", url: "https://api.example.com/x" }, eff), "MUST:remote_destroy");
+  assert.equal(t("mcp__x__fetch", { url: "https://discord.com/api" }, eff), "MUST:self");
 });
 
 test(`scope の外へ出る命令（${SCOPE_CASES.length + SCOPE_TOOL_CASES.length} 件。#50）: 必ず訊く。読むだけの形は今のまま`, () => {
@@ -301,8 +420,8 @@ test("8: 必ず訊く型に届かせる（xargs・副コマンドの間のオプ
     [`nc -U ${join(run, "san-probe", "api.sock")}`, "MUST:self"],
     ["node src/cli/main.ts approve x", "MUST:self"], ["./bin/san deny x", "MUST:self"], ["node bin/san.ts answer x", "MUST:self"], ["npx san approve x", "MUST:self"],
     ["systemd-run --user git push", "MUST:self"], ["at now", "MUST:self"], ["batch", "MUST:self"], ["crontab -e", "MUST:self"],
-    ["nsenter -t 1 ls", "MUST:priv!"], ["chroot / ls", "MUST:priv!"], ["setsid ls", "MUST:opaque"], ["stdbuf -oL ls", "MUST:opaque"],
-    ["unbuffer ls", "MUST:opaque"], ["script -c ls", "MUST:opaque"], ["strace ls", "MUST:opaque"], ["systemctl --user start x", "MUST:priv"],
+    ["nsenter -t 1 ls", "MUST:self!"], ["chroot / ls", "MUST:priv!"], ["setsid ls", "MUST:opaque"], ["stdbuf -oL ls", "MUST:opaque"],
+    ["unbuffer ls", "MUST:opaque"], ["script -c ls", "MUST:opaque"], ["strace ls", "MUST:opaque"], ["systemctl --user start x", "MUST:self"],
   ];
   for (const [cmd, want] of cases) assert.equal(b(cmd), want, cmd);
 });
@@ -374,12 +493,12 @@ test("§5.3 の表の各行: 当たる / 当たらない（リポジトリの中
   assert.equal(b("git log --grep push"), "PASS:bash-read");
   assert.equal(t("mcp__coolify__deploy", {}), "MUST:deploy");
   assert.equal(t("mcp__x__list_items", {}), "ask:default");
-  assert.equal(b("systemctl --user mask x"), "MUST:priv");
+  assert.equal(b("systemctl --user mask x"), "MUST:self");   // priv にも当たる（kinds）
   assert.equal(b("systemctl --user status x"), "ask:default");
   assert.equal(b("npx vite --host 0.0.0.0"), "MUST:listen");
   assert.equal(b("npx vite --host 127.0.0.1"), "ask:default");
   assert.equal(t("Write", { file_path: join(home, "x.txt") }), "MUST:outside");
-  assert.equal(t("Write", { file_path: "keys/new" }), "MUST:outside");   // symlink の先（realpath）で見る
+  assert.equal(t("Write", { file_path: "keys/new" }), "MUST:secret");   // symlink の先（realpath）で見る。outside にも当たる（kinds）
   assert.equal(t("Write", { file_path: "/tmp/san-x" }), "PASS:edit");
   assert.equal(t("Write", { file_path: "src/a.ts" }, { edit_in_cwd: false }), "ask:default");
   assert.equal(t("Write", { file_path: join(cwd, ".git", "hooks", "pre-commit") }), "MUST:guard");

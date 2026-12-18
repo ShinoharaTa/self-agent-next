@@ -169,7 +169,7 @@ Claude · N100 [APP]  16:46  結論: … ／ あなたがやる事: … ／ 確�
 | 型 | 当たる物 | PIN |
 |---|---|---|
 | 危険の印（今のまま【確: m1 §5.3・#50】） | 強制 push・再帰の削除・`reset --hard`・`git clean -f`・`DROP`・`sudo`・自動で実行される置き場への書き込み | 要る |
-| `self`（今のまま + 足し） | san の設定・台帳・ソケット・`san approve` の類・自分の待ち受けへの `curl`・`claude mcp add` の類。足し（D5a）: Bash の語と WebFetch の URL のホストが Discord のホスト（下）か、その下位（`ptb.` `canary.` `gateway.` を含む）・`systemd-run`・`systemctl --user` の `start` `enable` `link` `set-property`・`busctl` `dbus-send` `gdbus`（unit 名の偽りと scope の外への道） | — |
+| `self`（今のまま + 足し） | san の設定・台帳・ソケット・`san approve` の類・自分の待ち受けへの `curl`・`claude mcp add` の類。足し（D5a）: 外す命令（読むだけの命令・`git` の読む副コマンド・`git` `gh` の本文）を除く命令の語・解釈系とシェルの本文・それらへ `|` で流す前の語・WebFetch の URL・MCP の入力に Discord のホスト（下）か、その下位（`ptb.` `canary.` `gateway.` を含む）が在る（読むだけの命令と `git` `gh` の本文は当てない。m1 §5.3 の `self` の行）・`systemd-run`・`systemctl --user` の `start` `enable` `link` `set-property`・`busctl` `dbus-send` `gdbus`（unit 名の偽りと scope の外への道） | — |
 | **`remote_destroy`（新しい型）** | 下の表 | 危険の印も付く物だけ |
 | `secret`（今のまま。K15） | 今の `secret` の型のまま（m1 §5.3【確】）: Read・Grep・Glob の先と Bash の語の先が `~/.ssh` `~/.gnupg` `~/.aws` `~/.config/gh` `~/.claude/.credentials*` `~/.claude.json`・履歴・`/proc`・Server の置き場の下、または名前が `.env` `.env.*` `.envrc` `*.pem` `*.key` `id_*` `.credentials*`。グロブと再帰の読み方も今のまま | 要らない（危険の印が重なる時だけ） |
 
@@ -184,12 +184,12 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 
 | 見分ける物 | 規則（機械的。コードの定数） | 最適度 |
 |---|---|---|
-| MCP の道具（`mcp__<server>__<tool>`） | 道具の名前を `_`・`-`・大文字の境で語に切り、`delete` `remove` `destroy` `drop` `purge` `terminate` `revoke` `wipe` `erase` `uninstall` `truncate` のどれかが在る → カード。名前だけで決まるので、起動の直後でも判定できる | ◎ |
-| 〃 の注記 | `mcpServerStatus()` の `tools[].annotations.destructive === true`【確: 型】も足す（どちらかで当たる）。注記は相手の自己申告で、無い物が多く、起動の直後は取れない事が在る【確: arch §4.1】ので、これだけには頼らない。`false` でも名前の語が勝つ。取れる時期は【未】 | ○（足し） |
-| クラウド・SaaS の CLI | 命令ごとの表（m1 §5.2 の読み方で、大域オプションを飛ばして副コマンドを見る）: `gh` の `repo delete` `release delete` `secret delete` `run delete` `issue delete` `api -X DELETE`／`aws` の副コマンドが `delete-*` `terminate-*` `remove-*`・`s3 rm` `s3 rb`／`gcloud … delete`／`az … delete`／`kubectl delete`／`docker` の `volume rm` `system prune` `image prune -a`／`terraform` `pulumi` `cdk` の `destroy`／`npm unpublish`／`fly` `vercel` `heroku` `supabase` の `destroy` `remove` `delete`／`curl` `wget` の `-X DELETE` | ◎ |
-| 見分けられない物（表に無い CLI・語の無い道具・`update` で実は消す道具） | **分類器へ**（オートモードは「クラウドの大量削除」「`terraform destroy`」などを既定で止める【公式】）。当たったら表に足す | — |
+| MCP の道具（`mcp__<server>__<tool>`） | 道具の名前を `_`・`-`・大文字の境で語に切り、`delete` `remove` `destroy` `drop` `purge` `terminate` `revoke` `wipe` `erase` `uninstall` `truncate` のどれかが在る（D5a: 語の前方・後方に在る物も。`un` で始まる語は除く。入力の最上位の値がこの語と一致する物・HTTP の方法が `DELETE` の物・命令の値も）→ カード。名前だけで決まるので、起動の直後でも判定できる | ◎ |
+| 〃 の注記 | `mcpServerStatus()` の `tools[].annotations.destructive === true`【確: 型】も足す（どちらかで当たる）。注記は相手の自己申告で、無い物が多く、起動の直後は取れない事が在る【確: arch §4.1】ので、これだけには頼らない。`false` でも名前の語が勝つ。取れる時期は【未】。**D5a では使っていない**: 判定の関数（`judge`）の入力に注記が無い（道具名・入力・cwd・policy だけ）ので、渡す口を足すまで名前の語だけで見る | ○（足し） |
+| クラウド・SaaS の CLI | 命令ごとの表（m1 §5.2 の読み方で、大域オプションを飛ばして副コマンドを見る）: `gh` の `repo delete` `release delete` `secret delete` `run delete` `issue delete` `api -X DELETE`／`aws` の副コマンドが `delete-*` `terminate-*` `remove-*`・`s3 rm` `s3 rb`／`gcloud … delete`／`az … delete`／`kubectl delete`／`docker` の `volume rm` `system prune` `image prune -a`／`terraform` `pulumi` `cdk` の `destroy`／`npm unpublish`／`fly` `vercel` `heroku` `supabase` の `destroy` `remove` `delete`／`curl` `wget` の `-X DELETE`。D5a で厳しい側に足した物: `gh` の `<組> delete` の全部（`variable` `label` `gist` `codespace` `cache` など）・`release delete-asset`・`repo deploy-key|autolink delete`／`helm` の `uninstall` `delete`／`terraform apply -destroy`・`pulumi down`／`docker volume remove`／`pnpm` `yarn` の `unpublish`／`flyctl` `netlify` `wrangler` と `rm`・`apps:destroy` の形／`http` `xh` の `DELETE`。PR #74 のレビューで足した物: `aws` の `deregister-*` `purge-*` `batch-delete-*` `schedule-key-deletion` `s3 sync --delete`／`gcloud storage rm`・`… destroy`／`az … purge`・`delete-*`／`terraform state rm`・`workspace delete`・`tofu`・`terragrunt`／`docker volume prune`・`compose down -v`／`gh secret remove`・`project item-delete`・`pr close --delete-branch`・`api graphql` の削除の mutation／`curl` の送りで URL の道に削除の語／`npx` などの包みの中の命令。読めない（`opaque`）時は生の文字列を粗く見る。細かい規則は m1 §5.3 の `remote_destroy` の行 | ◎ |
+| 見分けられない物（表に無い CLI・語の無い道具・`update` で実は消す道具） | **分類器へ**（オートモードは「クラウドの大量削除」「`terraform destroy`」などを既定で止める【公式】）。当たったら表に足す。表に無い CLI と DB の破壊（`rclone purge`・`gsutil rm`・`redis-cli FLUSHALL`・`psql -c 'DELETE …'` など）はオーナーの決定（2026-12-18）「今のまま分類器に任せる」 | — |
 
-- **決め**: 名前の語 + CLI の表を主に、注記を足しに。今の `deploy` の型のうち MCP の名前の語（`deploy` `merge` `push` `publish` `rollback` `restart` `stop`）は分類器に回し、`delete` `destroy` を `remote_destroy` に移す。`gh repo delete` は危険の印のまま（PIN）
+- **決め**: 名前の語 + CLI の表を主に、注記を足しに。今の `deploy` の型のうち MCP の名前の語（`deploy` `merge` `push` `publish` `rollback` `restart` `stop`）は分類器に回し、`delete` `destroy` を `remote_destroy` に移す（D5a: モードを変えないので `deploy` の部分一致は残す。判定は当たった型の全部 `Verdict.kinds` を返し、代表の型は `remote_destroy` `self` `secret` を先にする。D5b は kinds でカードに残す型を見る。部分一致を外すのは D5b）。`gh repo delete` は危険の印のまま（PIN）
 - **`secret` の今の限界（変わらない）**: 作業フォルダを再帰で読む `grep -r x .`・`rg x` は `.env` を読める（m1 §5.3 に明記の限界）。`python3 -c` などの中の読み出しは型に当たらず、分類器行き。許可の組には今までどおり入れられない（422）
 - **`secret` の出口の伏せ（二重の守り。カードを許した後・限界を抜けた後に効く）**: `secret` の型に当たる読み出しが在ったターンは、(1) 進み具合に「秘密の置き場を読んだ: 型の名前」（パスの最後の名前まで。中身は出さない）(2) 要約・右腕への報告・右腕の返事に、出口の関数（§5）を「厳しい」設定で掛ける (3) `/san full`（全文）は Discord に出さず「CLI で」と返す。Server は秘密のファイルを自分では読まない（G4 のまま。値の一覧を作って消し込む事はしない）
 - **許可の組との関係**: オートモードでは、許可の組に在っても分類器が見る（san は allow を返さない。Claude 側の deny を上書きしないため【確: m1 §5.5 の 8】。`allow` を返すと分類器を飛ばす【確: D1 Q3】）。許可の組が効くのは退き先の時だけなので、カードの［この組を足す］は作らない。カードに残す型は今までどおり許可の組・`tools_allow` に入れられない（422）
@@ -229,7 +229,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 | 流す物 | 開始（頼んだ人・原文）／道具の要約（30 秒ごとに 1 通・15 行まで・「ほか N 件」）／分類器が止めた件／承認待ちの 1 行／秘密の置き場を読んだ 1 行（§3.2）／要約の囲い／終わり・誤り・中断・枠待ち。**道具の出力・ファイルの中身・途中の返事の全文は流さない** |
 | 鳴らさない | 全部 `SUPPRESS_NOTIFICATIONS`・`allowed_mentions` は空。鳴るのは `#右腕` だけ |
 | 数と置き場 | プロジェクトの channel ごとに 1 つ。URL は口の DB。口の DB と口のトークンは Server の置き場の下で、今の `secret` と `self` の両方の型に当たる【推: m1 §5.3】。K15 で、どちらの型でもカードになる。ログに出さない |
-| Discord へ直に送る道 | Bash の語・WebFetch の URL のホストが Discord のホスト（§3.2 の一覧）なら `self` でカード（D5a）。`python3 -c` などの中で置き場を読む・Discord に繋ぐ形は型では見えない → `hard_deny` の (1)(3)（§3.5）が 2 枚目 |
+| Discord へ直に送る道 | 外す命令を除く命令の語・解釈系の本文・WebFetch の URL・MCP の入力に Discord のホスト（§3.2 の一覧）が在れば `self` でカード（D5a）。`python3 -c` などの中で置き場を読む・Discord に繋ぐ形は型では見えない → `hard_deny` の (1)(3)（§3.5）が 2 枚目 |
 | 誰が作るか | Bot が channel・スレッド・webhook を作る（トークンを持つのは口だけ。§6）。権限は **category `san` の上書きだけ**で渡す（channel の管理・webhook の管理・スレッドの作成・書く）。サーバー全体の権限は足さない【未: 上書きだけで足りるか。D6 の最初に】 |
 | ほかの人・Bot | category を非公開に（@everyone に見せない。オーナーと右腕の Bot だけ）。ほかの Bot の役割にも見せない |
 | rate limit | webhook ごと・Bot とは別枠【推】。足すだけで編集しないので、30 秒に 1 通で収まる |
@@ -260,6 +260,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 - **受け付ける相手**: 作者 = オーナーの ID・Bot でない・webhook でない・今のサーバー・category `san` の中。ほかは捨てる。他人の押下は ephemeral の定型文。Server でも照合する（§3.4）
 - **PIN**（K8。危険の印・見えない所の在るカードだけ）: Server の台帳に scrypt のハッシュ。設定は CLI だけ（`san pin set`）。入力は modal、口は値を A18 に渡すだけで持たない。検査は Server（`via=discord` の危険の許可は PIN が合わなければ 403）。カード 1 枚で 3 回・続けて 5 回違えば閉じ、開けるのは CLI。未設定なら Discord から危険は通らない
 - **ID を書かない**: トークンは口の置き場（`~/.config/self-agent-next/discord.json`。0600）。オーナーの ID・サーバーの ID は Server の設定（§3.4）。channel・投稿・webhook は口の DB。リポジトリには `<…>` の見本だけ
+- **同じ uid から読める**: 口のトークンと設定は、同じ uid のプロセスから読める（`/proc/<pid>/environ`・設定ファイル）。守りは判定の `secret`・`self` の型と、要求元の見分け（§3.4）だけ
 
 ## 7. 今の Bot を右腕にする（K6・K13・K14）
 - **旧 self-agent はもう止めた**（2026-12-18。オーナーの指示「古い self agent はいま稼働してないので停めてしまってもいいよ」）。`~/.claude/settings.json` の旧宛てのフック 5 つを外してから、旧の user unit を止め、自動起動を無効にした。控えと戻し方は残してある
@@ -335,7 +336,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 | CLAUDE.md の文で分類器が緩むか | 【未】 |
 | オートモードが使えない時の誤りの形・`askWhenAutoModeCannotCheck` の実物の出方 | 【未】 |
 | 分類器が枠に数えられるか | 【未】 |
-| MCP の注記が取れる時期 | 【未】D5a |
+| MCP の注記が取れる時期 | 【未】（D5a では判定の入力に注記が無く、使っていない） |
 | `hard_deny` の文がプロンプトキャッシュを外すか | D5b |
 | `Transient`・`FragmentPath` を引く遅れ（承認系 1 回に何 ms か） | 【確: D2a】`systemctl --user show` 1 回 10〜15ms。pid と開始時刻で覚えるので、口の 1 プロセスに 1 回 |
 | 秘密らしい文字列の検査の誤検知の量（commit の id・ハッシュ・パスを伏せすぎないか） | D4 で例を集めて決める |
@@ -344,7 +345,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 | category の上書きだけで Bot が channel と webhook を作れるか・今の Bot の役割が今持っている権限 | D6 の最初・試験 1 |
 | webhook の rate limit の枠・text channel のスレッドに webhook が書ける事の実物 | 試験 1 |
 | 一度に来る右腕への発言の順・右腕の 1 日の文脈の量 | D9a・D9b |
-| Node の `WebSocket` の close の番号 | D3 |
+| ~~Node の `WebSocket` の close の番号~~ | 【確: D3】偽の Discord で、相手の close の番号（4004・4014・4000・1000）と理由が `CloseEvent` の `code`・`reason` で取れる。TCP だけ切れた時は 1006。口から送った番号（4900・1000）も相手に届く |
 | 旧の人格の文と設定の値（読んでいない） | D9a |
 
 ## 10. Web の後始末（K9）
