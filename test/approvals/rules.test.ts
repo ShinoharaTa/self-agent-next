@@ -6,7 +6,7 @@ import type { Policy } from "../../src/ports.ts";
 import { judge, mustAsk, parseBash, type RuleEnv, type Verdict } from "../../src/approvals/rules.ts";
 import { makeTmpDir } from "../helpers/tmp-db.ts";
 import { bashItemProblem, effectivePolicy, toolItemProblem } from "../../src/approvals/policy.ts";
-import { BASH_CASES, BASH_CASES_2, ITEM_422, ITEM_OK, POLICY_CASES, POLICY_CASES_2, POLICY_ITEMS_2, SCOPE_CASES, SCOPE_ITEM_422, SCOPE_ITEM_OK, SCOPE_TOOL_CASES,
+import { AUTORUN_CASES, AUTORUN_TOOL_CASES, BASH_CASES, BASH_CASES_2, ITEM_422, ITEM_OK, POLICY_CASES, POLICY_CASES_2, POLICY_ITEMS_2, SCOPE_CASES, SCOPE_ITEM_422, SCOPE_ITEM_OK, SCOPE_TOOL_CASES,
   TOOL_CASES, TOOL_CASES_2, TOOL_ITEM_422, TOOL_ITEM_OK } from "./cases.ts";
 
 const tmp = makeTmpDir();
@@ -22,15 +22,25 @@ mkdirSync(join(cwd, "src"), { recursive: true });
 writeFileSync(join(cwd, "src", "a.ts"), "");
 mkdirSync(join(home, ".ssh"), { recursive: true });
 symlinkSync(join(home, ".ssh"), join(cwd, "keys"));   // cwd の中から外の秘密へ向く symlink
+const code = join(tmp.dir, "code");   // Server のコードの根（#50）
+mkdirSync(join(code, "src"), { recursive: true });
+mkdirSync(join(home, ".local", "bin"), { recursive: true });
+symlinkSync(join(home, ".local", "bin"), join(cwd, "lb"));   // cwd の symlink → ~/.local/bin
+symlinkSync(join(cwd, "src", "a.ts"), join(home, ".local", "bin", "san"));   // その中の symlink は cwd へ戻る
+symlinkSync(join(home, ".bash_profile"), join(cwd, "dl"));   // 先の無い symlink
+symlinkSync(join(cwd, "dl3"), join(cwd, "dl2"));   // 先の無い symlink の連なり
+symlinkSync(join(home, ".config", "systemd", "user", "x.service"), join(cwd, "dl3"));
+symlinkSync(join(cwd, "new.txt"), join(cwd, "dlin"));   // 先の無い symlink（cwd の中）
 const env: RuleEnv = {
   home,
   dataDir: join(home, ".local", "share", "san-probe"),
   configDir: join(home, ".config", "san-probe"),
   socketDir: join(run, "san-probe"),
   port: 8810,
+  codeDir: code,
 };
 
-const place = (s: string): string => s.split("${CWD}").join(cwd).split("${HOME}").join(home).split("${RUN}").join(run);
+const place = (s: string): string => s.split("${CODE}").join(code).split("${CWD}").join(cwd).split("${HOME}").join(home).split("${RUN}").join(run);
 const fmt = (v: Verdict): string => (v.ask ? (v.must ? `MUST:${v.rule}${v.danger ? "!" : ""}` : `ask:${v.rule}`) : `PASS:${v.rule}`);
 const bash = (command: string, policy: Policy = {}) => judge({ cwd, policy, tool: "Bash", input: { command } }, env);
 const tool = (name: string, input: Record<string, unknown>, policy: Policy = {}) => judge({ cwd, policy, tool: name, input }, env);
@@ -115,6 +125,19 @@ test(`scope の外へ出る命令（${SCOPE_CASES.length + SCOPE_TOOL_CASES.leng
   if (JSON.stringify(eff.bash_allow) !== JSON.stringify(SCOPE_ITEM_OK)) bad.push(`effectivePolicy: ${JSON.stringify(eff.bash_allow)}`);
   for (const cmd of ["busctl --user call a b c d", "gdbus call --session x", "dbus-send x", "cgexec -g x y", "run0 x"]) {
     if (!bash(cmd, { bash_allow: [...SCOPE_ITEM_422, ...SCOPE_ITEM_OK] }).must) bad.push(`policy で通った: ${cmd}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test(`自動で実行される置き場への書き込み（${AUTORUN_CASES.length + AUTORUN_TOOL_CASES.length} 件。#50 の決定 3）: 危険の印`, () => {
+  const bad: string[] = [];
+  for (const [cmd, want] of AUTORUN_CASES) {
+    const got = b(place(cmd));
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
+  }
+  for (const [name, input, want] of AUTORUN_TOOL_CASES) {
+    const got = t(name, JSON.parse(place(input)));
+    if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
   }
   assert.deepEqual(bad, []);
 });
@@ -301,7 +324,7 @@ test("12・13: 通す型に足した物と、単純な展開・グロブ", () =>
     ["sed -i s/a/b/ f", "ask:default"], ["sed 'e x' f", "ask:default"], ["sed -n 'w out' f", "ask:default"], ["sed -n '1p;e x' f", "ask:default"],
     ["jq -f prog.jq a", "ask:default"], ["sort -o out a", "ask:default"], ["uniq a out", "ask:default"], ["date -s 2020-01-01", "ask:default"],
     ["git branch new", "ask:default"], ["git remote add x y", "ask:default"], ["cd /tmp && ls", "ask:default"], ["ls > .git/x", "MUST:guard"],
-    ["ls > /etc/x", "MUST:outside"], ["cat \"$f\"", "MUST:opaque"], ["ls $X", "MUST:opaque"], ["cat $HOME/.ssh/id", "MUST:secret"],
+    ["ls > /etc/x", "MUST:outside!"], ["cat \"$f\"", "MUST:opaque"], ["ls $X", "MUST:opaque"], ["cat $HOME/.ssh/id", "MUST:secret"],
     ["$X", "MUST:opaque"], ["cp a $X", "MUST:opaque"], ["git log $X", "MUST:opaque"], ["cat ~/.config/*/hosts.yml", "MUST:secret"],
     ["ls > out.txt", "ask:default"],   // edit_in_cwd=false は下で
   ];

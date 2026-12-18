@@ -6,6 +6,7 @@
 import { closeSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
 import { ApprovalGate, type GateOptions } from "./approvals/gate.ts";
 import { loadConfig, type Config } from "./config.ts";
@@ -28,6 +29,9 @@ import { QuotaState, type QuotaRuntime } from "./quota/state.ts";
 import { Retrier } from "./quota/retry.ts";
 import { ClaudeRuntime } from "./runtime/claude/adapter.ts";
 import type { Runtime } from "./runtime/types.ts";
+
+// 動いている Server のコードの根（承認の判定で、ここへの書き込みに危険の印を付ける。#50）
+const CODE_DIR = fileURLToPath(new URL("../", import.meta.url));
 
 type Env = Record<string, string | undefined>;
 
@@ -210,7 +214,7 @@ export async function boot(o: BootOptions = {}): Promise<Running> {
     const runtimes = make.runtimes({ config, scopes, env, clock });
 
     const quota = make.quota(ctx, Object.fromEntries(runtimes.map((r) => [r.id, { account: config.accounts[r.id] ?? "", quotaResetTime: r.caps.quotaResetTime }])));
-    const ruleEnv = { home, dataDir: paths.dataDir, configDir: dirname(paths.config), socketDir: paths.socketDir, port };
+    const ruleEnv = { home, dataDir: paths.dataDir, configDir: dirname(paths.config), socketDir: paths.socketDir, port, codeDir: CODE_DIR };
     const gate = (stops.gate = make.gate({ ctx, env: ruleEnv, timeoutMin: config.approval_timeout_min }));
     stops.hook = make.webhook({ ctx, bus, url: config.webhook_url });
     const core = (stops.core = make.sessions({ ctx, bootId, runtimes, scopes, gate, quota, timezone: config.timezone }));
