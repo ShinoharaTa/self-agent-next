@@ -2,7 +2,7 @@
 // 順: (1) 必ず訊く型 → 訊く (2) 許可の組（policy）→ 通す (3) 通す型 → 通す (4) ほか → 訊く。
 // Bash は文字列の一致で見ず、§5.2 の手順（切る → 包みを剥がす → 大域オプションを飛ばす → 読めない形は opaque）で読む。
 // 迷ったら訊く側に倒す: 読めない・知らない形は opaque（必ず訊く）にする。
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { Policy } from "../ports.ts";
 
@@ -514,9 +514,12 @@ function whereOf(cwd: string, env: RuleEnv, b: Budget): Where {
   };
 }
 
+// Claude の資格情報の名前（.credentials・.credentials.json とその控え）。cwd の中でも（.claude/.credentials.json。#50）
+const isCredName = (name: string): boolean => name === ".credentials" || name === ".credentials.json" || name.startsWith(".credentials.json.");
+
 function isSecretName(name: string): boolean {
   return name === ".env" || name.startsWith(".env.") || name === ".envrc" || name.endsWith(".pem") || name.endsWith(".key") || name.startsWith("id_")
-    || name === ".netrc" || name === ".npmrc" || name === ".git-credentials" || name.startsWith(".credentials");   // .credentials* は cwd の中でも（.claude/.credentials.json。#50）
+    || name === ".netrc" || name === ".npmrc" || name === ".git-credentials" || isCredName(name);
 }
 
 function isSecret(abs: string, real: string, at: Where): boolean {
@@ -528,9 +531,25 @@ function isSecret(abs: string, real: string, at: Where): boolean {
 }
 
 // 再帰で読む物の先が、秘密の置き場の祖先（か同じ）か。
-// .claude のフォルダは場所を問わず .credentials* を持ちうる（grep -r x .claude。#50）
 function isSecretAncestor(real: string, at: Where): boolean {
-  return at.secrets.some((d) => under(d, real)) || real === "/proc" || under("/proc", real) || basename(real) === ".claude";
+  return at.secrets.some((d) => under(d, real)) || real === "/proc" || under("/proc", real) || hasCreds(real, at);
+}
+
+// .claude のフォルダの直下に資格情報が在るか（grep -r x .claude。#50）。見られないなら在る側に倒す
+function hasCreds(real: string, at: Where): boolean {
+  if (basename(real) !== ".claude") return false;
+  if (++at.b.fs > MAX_FS) opaque("fs の上限");
+  try {
+    return readdirSync(real).some(isCredName);
+  } catch {
+    return true;
+  }
+}
+
+// 秘密を持ちうる置き場の名前（最後の階層がグロブのとき、その親がこれなら secret。cat .claude/*・cat .ssh/*）
+const SECRET_PLACES = [...HOME_SECRETS, ".claude"];
+function isSecretPlace(p: string): boolean {
+  return SECRET_PLACES.some((e) => p === e || p.endsWith(`/${e}`));
 }
 
 function isSelfPath(real: string, at: Where): boolean {
@@ -666,6 +685,8 @@ function checkPath(text: string, uq: string, st: State, write: boolean): PathInf
       }
     }
     p = expandTilde(parts.slice(0, first).join("/") || (text.startsWith("/") ? "/" : "."), st.at.home);
+    // 途中の階層がグロブで、最後の名前が秘密の名前（cat */.credentials.json・head */id_rsa）
+    if (!lastGlob && isSecretName(parts[parts.length - 1]!)) hit(st.acc, "secret");
   }
   const out: PathInfo[] = [];
   for (const dir of isAbsolute(p) ? [st.dirs[0]!] : st.dirs) {
@@ -673,7 +694,8 @@ function checkPath(text: string, uq: string, st: State, write: boolean): PathInf
     const real = realLoose(abs, st.at.b);
     if (isSecret(abs, real, st.at)) hit(st.acc, "secret");
     if (isSelfPath(real, st.at)) hit(st.acc, "self");
-    if (glob && !lastGlob && isSecretAncestor(real, st.at)) hit(st.acc, "secret");   // 途中の階層のグロブは、固定の頭の下を全部読みうる
+    if (glob && !lastGlob && isSecretAncestor(real, st.at)) hit(st.acc, "secret");
+    if (lastGlob && (isSecretPlace(abs) || isSecretPlace(real))) hit(st.acc, "secret");   // 途中の階層のグロブは、固定の頭の下を全部読みうる
     if (lastGlob && ((real === "/" && globMatch(lastGlob.pattern, lastGlob.uq, "proc"))
       || st.at.secrets.some((d) => dirname(d) === real && globMatch(lastGlob.pattern, lastGlob.uq, basename(d))))) hit(st.acc, "secret");
     if (write) {
@@ -689,8 +711,10 @@ function checkPath(text: string, uq: string, st: State, write: boolean): PathInf
 // g は最後の階層だけがグロブのときの型。null なら途中の階層がグロブ（固定の頭の下を全部読みうる）。
 function secretByGlob(fixed: string, g: { pattern: string; uq: string } | null, st: State): void {
   for (const dir of st.dirs) {
-    const real = realLoose(resolve(dir, expandTilde(fixed, st.at.home)), st.at.b);
+    const abs = resolve(dir, expandTilde(fixed, st.at.home));
+    const real = realLoose(abs, st.at.b);
     if (!g) { if (isSecretAncestor(real, st.at)) hit(st.acc, "secret"); continue; }
+    if (isSecretPlace(abs) || isSecretPlace(real)) hit(st.acc, "secret");
     if (real === "/" && globMatch(g.pattern, g.uq, "proc")) hit(st.acc, "secret");
     if (st.at.secrets.some((d) => dirname(d) === real && globMatch(g.pattern, g.uq, basename(d)))) hit(st.acc, "secret");
   }
@@ -733,17 +757,37 @@ const SAN_SUBS = ["approve", "deny", "answer", "project", "device"];
 // claude の副コマンドのうち、MCP・設定・プラグイン・本体・サインインを変える物（#43。self）。語は位置引数だけで見る
 const CLAUDE_MCP_SUBS = ["add", "add-json", "add-from-claude-desktop", "remove", "reset-project-choices"];
 const CLAUDE_TOP_SUBS = ["install", "update", "setup-token", "login", "logout"];
-function claudeChangesSelf(p: string[]): boolean {
-  const [a, b] = p;
-  const tail = p.slice(1);   // mcp・plugin の後ろは位置を問わず探す（claude mcp --scope user add x。#50）
+// 副コマンドを探す起点の語。位置の語の中の最初の物から見る（claude --model x mcp add y。#50）
+const CLAUDE_STARTS = ["mcp", "plugin", "plugins", "config", "auth", ...CLAUDE_TOP_SUBS];
+// 本文を取るオプション（値の中の語・展開は副コマンドとして見ない）
+const CLAUDE_BODY_OPTS = ["-p", "--print", "--append-system-prompt", "--system-prompt"];
+
+// claude の後ろの語 ws が自分を変えるか。展開の語が副コマンドを探す範囲（最初の位置の語と起点より後ろ）に在れば読めないので self
+function claudeChangesSelf(ws: Word[]): boolean {
+  const pos: Word[] = [];
+  for (let i = 0; i < ws.length; i++) {
+    const t = ws[i]!.text;
+    if (CLAUDE_BODY_OPTS.includes(t)) { i++; continue; }
+    if (!t.startsWith("-") || t === "-") pos.push(ws[i]!);
+  }
+  const expanded = (w: Word): boolean => !w.lit || isGlob(w.uq);
+  const s = pos.findIndex((w) => CLAUDE_STARTS.includes(w.text));
+  if ((pos[0] && expanded(pos[0])) || (s >= 0 && pos.slice(s + 1).some(expanded))) return true;
+  if (s < 0) return false;
+  const a = pos[s]!.text;
+  const tail = pos.slice(s + 1).map((w) => w.text);   // 起点の後ろは位置を問わず探す（claude mcp --scope user add x）
   if (a === "mcp") return tail.some((t) => CLAUDE_MCP_SUBS.includes(t));
-  if (a === "config") return b === "set";
+  if (a === "config") return tail[0] === "set";
+  if (a === "auth") return tail.includes("login") || tail.includes("logout");
   if (a === "plugin" || a === "plugins") {
     const m = tail.indexOf("marketplace");
-    return tail.includes("install") || tail.includes("enable") || (m >= 0 && tail.slice(m + 1).includes("add"));
+    if (m >= 0 && tail.slice(m + 1).some((t) => ["add", "remove", "update"].includes(t))) return true;
+    return tail.slice(0, m >= 0 ? m : tail.length).some((t) => ["install", "uninstall", "enable", "disable", "update"].includes(t));
   }
-  return a !== undefined && CLAUDE_TOP_SUBS.includes(a);
+  return true;   // install・update・setup-token・login・logout
 }
+// パッケージを走らせる命令（npx @anthropic-ai/claude-code・pnpm dlx・npm exec）
+const CLAUDE_RUNNERS = ["npx", "bunx", "pnpx", "pnpm", "yarn", "npm", "bun"];
 const isClaudeCmd = (t: string): boolean => basename(t) === "claude" || /^@anthropic-ai\/claude-code(@[^/]*)?$/.test(t);
 
 // ---- 通す型: 命令ごとの「通す引数の表」（§5.3）。表に無い引数が 1 つでも在れば通さない（訊く）----
@@ -1164,13 +1208,9 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     if (k > 0 && isSan && ws.slice(k + 1).some((x) => SAN_SUBS.includes(x.text))) hit(acc, "self");
   });
   // claude 自身の MCP・設定・プラグインなどを変える形（claude mcp add・npx @anthropic-ai/claude-code mcp add・bunx 越しも）
-  ws.forEach((w, k) => {
-    if (!isClaudeCmd(w.text)) return;
-    const later = ws.slice(k + 1);
-    // 後ろの語が展開（$(…)・バッククォート・変数・グロブ）なら副コマンドが読めない（claude mcp "$(echo add)" x・claude mcp ad* x。#50）
-    if (later.some((x) => !x.lit || x.text.includes("$(") || x.text.includes("`") || isGlob(x.uq))) hit(acc, "self");
-    else if (claudeChangesSelf(positional(later.map((x) => x.text)))) hit(acc, "self");
-  });
+  // claude は命令の位置（頭か、npx・bunx などの包みの後ろの最初の claude）のときだけ見る（grep claude *.ts は当てない。#50）
+  const ck = isClaudeCmd(ws[0]!.text) ? 0 : CLAUDE_RUNNERS.includes(name) ? ws.findIndex((w) => isClaudeCmd(w.text)) : -1;
+  if (ck >= 0 && claudeChangesSelf(ws.slice(ck + 1))) hit(acc, "self");
   if (WRITE_CMDS.includes(name)) {
     notPass = true;
     for (const w of args) {
