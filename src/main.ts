@@ -21,6 +21,7 @@ import { systemClock } from "./lib/clock.ts";
 import { newId } from "./lib/id.ts";
 import { startSigninWatch, type SigninDeps, type SigninWatch } from "./notify/signin.ts";
 import { startWebhook, type Webhook, type WebhookDeps } from "./notify/webhook.ts";
+import { SystemdDoors, type Doors } from "./os/doors.ts";
 import type { PeerCheck } from "./os/peer.ts";
 import { SystemdScopes } from "./os/scope.ts";
 import { resolvePaths, type Paths } from "./paths.ts";
@@ -39,6 +40,7 @@ type Env = Record<string, string | undefined>;
 export type Parts = {
   openDb(path: string): DatabaseSync;
   scopes(): Scopes;
+  doors(): Doors;
   runtimes(o: { config: Config; scopes: Scopes; env: Env; clock: Clock }): Runtime[];
   quota(ctx: Ctx, runtimes: Record<string, QuotaRuntime>): QuotaState;
   gate(o: GateOptions): ApprovalGate;
@@ -59,6 +61,7 @@ export function withNodePath(env: Env, execPath: string = process.execPath): Env
 export const realParts: Parts = {
   openDb: (path) => openLedger(path),
   scopes: () => new SystemdScopes(),
+  doors: () => new SystemdDoors(),
   runtimes: ({ config, scopes, env }) => [
     new ClaudeRuntime({
       scopes,
@@ -215,7 +218,7 @@ export async function boot(o: BootOptions = {}): Promise<Running> {
 
     const quota = make.quota(ctx, Object.fromEntries(runtimes.map((r) => [r.id, { account: config.accounts[r.id] ?? "", quotaResetTime: r.caps.quotaResetTime }])));
     const ruleEnv = { home, dataDir: paths.dataDir, configDir: dirname(paths.config), socketDir: paths.socketDir, port, codeDir: CODE_DIR };
-    const gate = (stops.gate = make.gate({ ctx, env: ruleEnv, timeoutMin: config.approval_timeout_min }));
+    const gate = (stops.gate = make.gate({ ctx, env: ruleEnv, timeoutMin: config.approval_timeout_min, discordOwner: config.discord.owner_user_id }));
     stops.hook = make.webhook({ ctx, bus, url: config.webhook_url });
     const core = (stops.core = make.sessions({ ctx, bootId, runtimes, scopes, gate, quota, timezone: config.timezone }));
     await core.start();
@@ -228,6 +231,7 @@ export async function boot(o: BootOptions = {}): Promise<Running> {
     const http = (stops.http = await make.http({
       ctx, bus, core, gate, config, bootId, bootAt, version: version(), signin: () => watch.status(),
       places: { home, dataDir: paths.dataDir, configDir: dirname(paths.config) }, ruleEnv, webDir: o.webDir ?? WEB_DIR,
+      doors: make.doors(),
     }, { port, socketPath: paths.socket, ...(o.pingMs ? { pingMs: o.pingMs } : {}), ...(o.peer !== undefined ? { peer: o.peer } : {}) }));
     check();
     return { http, ctx, bus, core, gate, bootId, paths, config, close };

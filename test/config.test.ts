@@ -22,7 +22,18 @@ test("server_name だけで、ほかは §8 の既定で埋まる", () => {
     webhook_url: "",
     claude: { disable_hooks: true, model: null, effort: null, env_allow: [] },
     scope: { memory_max: "2G", tasks_max: 256 },
+    discord: { owner_user_id: "", guild_id: "" },
   });
+});
+
+test("discord（D2a）: id は空か数字だけ。知らない鍵・数字でない値は、値を出さずに断る", () => {
+  // 明らかな偽の id
+  assert.deepEqual(parseConfig({ server_name: "n", discord: { owner_user_id: "1111" } }).discord, { owner_user_id: "1111", guild_id: "" });
+  assert.throws(() => parseConfig({ server_name: "n", discord: { owner_user_id: "abc-secret" } }), (e: Error) => /discord\.owner_user_id が不正です/.test(e.message) && !e.message.includes("abc-secret"));
+  assert.throws(() => parseConfig({ server_name: "n", discord: { guild_id: 1 } }), /discord\.guild_id が不正です/);
+  assert.throws(() => parseConfig({ server_name: "n", discord: { owner_user_id: "1".repeat(21) } }), /discord\.owner_user_id/);
+  assert.throws(() => parseConfig({ server_name: "n", discord: { token: "x" } }), /discord\.token が不正です: 知らない鍵/);
+  assert.throws(() => parseConfig({ server_name: "n", discord: [] }), /discord が不正です/);
 });
 
 test("書いた値が入り、入れ子の省いた鍵は既定", () => {

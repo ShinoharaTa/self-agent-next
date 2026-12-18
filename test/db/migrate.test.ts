@@ -15,6 +15,12 @@ const TABLES = [
   "quotas", "schema_migrations", "servers", "sessions", "turns",
 ];
 
+// 今のコードの最新の版と、テストで足す移行の名前（版が増えても直さずに済むように）
+const LATEST = listMigrations().at(-1)!.version;
+const V = String(LATEST).padStart(2, "0");
+const NEXT = String(LATEST + 1).padStart(3, "0");
+const EXTRA = `${NEXT}-test.sql`;
+
 const dirs: TmpDir[] = [];
 after(() => dirs.forEach((d) => d.cleanup()));
 
@@ -64,12 +70,13 @@ function insertTurn(db: DatabaseSync, sessionId: string, status: string): void {
   );
 }
 
-test("新しい DB を開くと 11 表が在り、schema_migrations が 1 行。開き直しても変わらない", () => {
+test("新しい DB を開くと 11 表が在り、schema_migrations が移行の数だけ。開き直しても変わらない", () => {
   const d = tmp();
   const db = openLedger(d.ledger);
   assert.deepEqual(tables(db), TABLES);
-  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM schema_migrations").get() as { n: number }).n, 1);
-  assert.deepEqual({ ...db.prepare("SELECT version, name FROM schema_migrations").get() }, { version: 1, name: "m1" });
+  assert.deepEqual(db.prepare("SELECT version, name FROM schema_migrations ORDER BY version").all().map((r) => ({ ...r })),
+    listMigrations().map((m) => ({ version: m.version, name: m.name })));
+  assert.deepEqual({ ...db.prepare("SELECT version, name FROM schema_migrations ORDER BY version").get() }, { version: 1, name: "m1" });
   assert.equal(db.prepare("PRAGMA journal_mode").get()!.journal_mode, "wal");
   assert.equal(db.prepare("PRAGMA foreign_keys").get()!.foreign_keys, 1);
   assert.equal(db.prepare("PRAGMA busy_timeout").get()!.timeout, 5000);
@@ -79,7 +86,7 @@ test("新しい DB を開くと 11 表が在り、schema_migrations が 1 行。
 
   const again = openLedger(d.ledger);
   assert.deepEqual(tables(again), TABLES);
-  assert.equal((again.prepare("SELECT COUNT(*) AS n FROM schema_migrations").get() as { n: number }).n, 1);
+  assert.equal((again.prepare("SELECT COUNT(*) AS n FROM schema_migrations").get() as { n: number }).n, listMigrations().length);
   assert.deepEqual(again.prepare("SELECT sql FROM sqlite_master ORDER BY name").all(), schema);
   again.close();
   assert.deepEqual(backups(d), []);
@@ -92,31 +99,31 @@ test("移行を 1 つ足して開くと控えが 1 つ増え、中身は移行�
   const sv = seedServer(db);
   db.close();
 
-  const dir = migrationsWith(d, { "002-test.sql": "CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;" });
-  // 1 つ目の DB を 2 に上げる
+  const dir = migrationsWith(d, { [EXTRA]: "CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;" });
+  // 1 つ目の DB を 1 つ上げる
   const db2 = openLedger(d.ledger, { dir, now: () => t });
-  assert.equal(currentVersion(db2), 2);
+  assert.equal(currentVersion(db2), LATEST + 1);
   db2.close();
-  assert.deepEqual(backups(d), ["ledger.sqlite.v01.20261215T010203Z.bak"]);
+  assert.deepEqual(backups(d), [`ledger.sqlite.v${V}.20261215T010203Z.bak`]);
 
-  const bak = new DatabaseSync(join(d.dir, "ledger.sqlite.v01.20261215T010203Z.bak"), { readOnly: true });
-  assert.equal(currentVersion(bak), 1);
+  const bak = new DatabaseSync(join(d.dir, `ledger.sqlite.v${V}.20261215T010203Z.bak`), { readOnly: true });
+  assert.equal(currentVersion(bak), LATEST);
   assert.ok(!tables(bak).includes("extra"));
   assert.deepEqual(bak.prepare("SELECT id FROM servers").all().map((r) => r.id), [sv]);
   bak.close();
 
   // 同じ版の控えが既に在る（同じ秒）: 上書きせず -2 が増える
   const e = tmp();
-  const name = "ledger.sqlite.v01.20261215T010203Z.bak";
+  const name = `ledger.sqlite.v${V}.20261215T010203Z.bak`;
   openLedger(e.ledger).close();
   writeFileSync(join(e.dir, name), "earlier");
   const db3 = openLedger(e.ledger, { dir, now: () => t });
-  assert.equal(currentVersion(db3), 2);
+  assert.equal(currentVersion(db3), LATEST + 1);
   db3.close();
-  assert.deepEqual(backups(e), ["ledger.sqlite.v01.20261215T010203Z-2.bak", name]);
+  assert.deepEqual(backups(e), [`ledger.sqlite.v${V}.20261215T010203Z-2.bak`, name]);
   assert.equal(readFileSync(join(e.dir, name), "utf8"), "earlier");
-  const bak2 = new DatabaseSync(join(e.dir, "ledger.sqlite.v01.20261215T010203Z-2.bak"), { readOnly: true });
-  assert.equal(currentVersion(bak2), 1);
+  const bak2 = new DatabaseSync(join(e.dir, `ledger.sqlite.v${V}.20261215T010203Z-2.bak`), { readOnly: true });
+  assert.equal(currentVersion(bak2), LATEST);
   bak2.close();
 });
 
@@ -127,13 +134,13 @@ test("失敗する移行は例外になり、版・行・表が元のまま（G5
   db.close();
 
   const dir = migrationsWith(d, {
-    "002-broken.sql": "CREATE TABLE half (id INTEGER PRIMARY KEY) STRICT;\nDELETE FROM servers;\nINSERT INTO no_such_table VALUES (1);",
+    [`${NEXT}-broken.sql`]: "CREATE TABLE half (id INTEGER PRIMARY KEY) STRICT;\nDELETE FROM servers;\nINSERT INTO no_such_table VALUES (1);",
   });
-  assert.throws(() => openLedger(d.ledger, { dir }), /移行 002-broken に失敗した（版 1 のまま）/);
+  assert.throws(() => openLedger(d.ledger, { dir }), new RegExp(`移行 ${NEXT}-broken に失敗した（版 ${LATEST} のまま）`));
   assert.equal(backups(d).length, 1, "控えは残る");
 
-  const back = openLedger(d.ledger); // 元の版のコード（001 だけ）で上がる
-  assert.equal(currentVersion(back), 1);
+  const back = openLedger(d.ledger); // 元の版のコードで上がる
+  assert.equal(currentVersion(back), LATEST);
   assert.deepEqual(tables(back), TABLES);
   assert.deepEqual(back.prepare("SELECT id FROM servers").all().map((r) => r.id), [sv]);
   back.close();
@@ -174,9 +181,9 @@ function mode(p: string): number {
 test("DB の版がコードより新しければ、何もせずに例外（版の数だけを出す）", () => {
   const d = tmp();
   const db = openLedger(d.ledger);
-  db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (5, 'future', 1)").run();
+  db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, 'future', 1)").run(LATEST + 5);
   db.close();
-  assert.throws(() => openLedger(d.ledger), (e: Error) => e.message === "台帳の版 5 がコードの版 1 より新しい");
+  assert.throws(() => openLedger(d.ledger), (e: Error) => e.message === `台帳の版 ${LATEST + 5} がコードの版 ${LATEST} より新しい`);
   assert.deepEqual(backups(d), []);
 });
 
@@ -184,7 +191,7 @@ test("置き場は 0700、台帳・-wal・-shm・控えは 0600", () => {
   const d = tmp();
   const ledger = join(d.dir, "data", "ledger.sqlite");
   openLedger(ledger).close();
-  const dir = migrationsWith(d, { "002-test.sql": "CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;" });
+  const dir = migrationsWith(d, { [EXTRA]: "CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;" });
   const db = openLedger(ledger, { dir });
   assert.equal(mode(join(d.dir, "data")), 0o700);
   for (const f of readdirSync(join(d.dir, "data"))) assert.equal(mode(join(d.dir, "data", f)), 0o600, f);
@@ -200,8 +207,8 @@ test("書き込みのロックが取れなければ、控えを作らずに例�
   holder.exec("BEGIN IMMEDIATE");
   const db = new DatabaseSync(d.ledger);
   db.exec("PRAGMA busy_timeout = 0");
-  const dir = migrationsWith(d, { "002-test.sql": "CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;" });
-  assert.throws(() => migrate(db, d.ledger, { dir }), /002-test の前に書き込みのロックを取れない/);
+  const dir = migrationsWith(d, { [EXTRA]: "CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;" });
+  assert.throws(() => migrate(db, d.ledger, { dir }), new RegExp(`${NEXT}-test の前に書き込みのロックを取れない`));
   assert.deepEqual(backups(d), []);
   holder.exec("ROLLBACK");
   holder.close();
@@ -214,7 +221,7 @@ test("控えには、開いたままの接続が書いて WAL にだけ在る行
   writer.exec("PRAGMA wal_autocheckpoint = 0");
   const sv = seedServer(writer); // 閉じないので本体に写されず WAL に残る
   assert.ok(statSync(d.ledger + "-wal").size > 0);
-  const dir = migrationsWith(d, { "002-test.sql": "CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;" });
+  const dir = migrationsWith(d, { [EXTRA]: "CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;" });
   openLedger(d.ledger, { dir }).close();
   const [name] = backups(d);
   const bak = new DatabaseSync(join(d.dir, name!), { readOnly: true });
@@ -238,4 +245,21 @@ test("busy_timeout は WAL に切り替える前に効く（他のプロセス�
   assert.equal(db.prepare("PRAGMA journal_mode").get()!.journal_mode, "wal");
   db.close();
   await once(child, "exit");
+});
+
+test("002-discord: 版 1 の台帳を上げると、旗は 0（止めた側）・カードの列は空。旗は 0 か 1 だけ", () => {
+  const d = tmp();
+  const dir = join(d.dir, "only1");
+  mkdirSync(dir, { recursive: true });
+  copyFileSync(listMigrations()[0]!.file, join(dir, basename(listMigrations()[0]!.file)));
+  const v1 = openLedger(d.ledger, { dir });
+  const sv = seedServer(v1);
+  v1.close();
+  const db = openLedger(d.ledger);
+  assert.ok(currentVersion(db) >= 2);
+  assert.deepEqual({ ...db.prepare("SELECT discord_enabled FROM servers WHERE id = ?").get(sv) }, { discord_enabled: 0 });
+  const cols = db.prepare("SELECT name FROM pragma_table_info('approvals')").all().map((r) => r.name);
+  assert.ok(cols.includes("card_message_id") && cols.includes("card_content_sha256"));
+  assert.throws(() => db.prepare("UPDATE servers SET discord_enabled = 2").run(), /CHECK constraint failed/);
+  db.close();
 });

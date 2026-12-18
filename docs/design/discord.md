@@ -205,8 +205,8 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 ### 3.4 押した人の検査を Server でも
 | 事 | 決め |
 |---|---|
-| 承認の API（A18。`via=discord` の時） | 本文に `actor_user_id`・`message_id`・`input_sha256` が**必須**。Server が、(1) `actor_user_id` = 設定の `discord.owner_user_id` (2) `message_id` = その承認に登録済みのカードの投稿 (3) `input_sha256` = 台帳の `input` の SHA-256、を照合。1 つでも違えば 403 `discord_mismatch` + audit（id はハッシュの頭だけ残す） |
-| カードの登録 | 口がカードを出した直後に `POST /api/approvals/:id/card {message_id, content_sha256}`。`via=discord` だけ・先勝ち・1 承認に 1 つ（分けた通は最後の通） |
+| 承認の API（A18。`via=discord` の時） | 本文に `actor_user_id`・`message_id`・`input_sha256` が**必須**。Server が、(1) `actor_user_id` = 設定の `discord.owner_user_id` (2) `message_id` = その承認に登録済みのカードの投稿 (3) `input_sha256` = 台帳の `input` の SHA-256、を照合。1 つでも違えば（欠けても）403 `discord_mismatch` + audit（id はハッシュの頭だけ残す）。`input_sha256` は Server が A17 の承認の view に出す値（台帳の `input` の生の文字列の SHA-256）を、口がカードに持たせて返すだけ（口は自分で正規化しない。m1 §5.5 の 5） |
+| カードの登録 | 口がカードを出した直後に `POST /api/approvals/:id/card {message_id, content_sha256}`。`via=discord` だけ・先勝ち・1 承認に 1 つ（分けた通は最後の通）。`content_sha256` は口の側の検査用（§3.3 の 4。Server は照合に使わない） |
 | 質問の答え・提案の［送る］・PIN | 同じ 3 項目を必須にする |
 | 口と右腕の見分け（`os/peer.ts`） | 今は `san-*.scope` の有無だけ【確】。足す: 相手の cgroup の最後の単位が `self-agent-next-discord.service` / `self-agent-next-hand.service` に**完全一致**し、その unit が `Transient=no` で `FragmentPath` が入れた unit ファイルの時だけ `via=discord` / `via=hand`（pid と開始時刻で覚える）。一致しない所からの `via` の申告は 403。`unknown` は承認系・設定系・右腕の道具の全部で 403 |
 | オーナーの user id の置き場 | **Server の設定**（`config.json` の `discord.owner_user_id`・`discord.guild_id`）。API から書けない（今の決まり【確】）。口は起動時に Server から読む（`via=discord` だけの読む口）。設定の置き場は `secret` と `self` の型 = カード。口のトークンの置き場には id を置かない（正は 1 か所） |
@@ -255,7 +255,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 | 4 | **カードの偽物** | Bot が作った webhook は部品を出せる。URL が漏れると、本物の承認の id を載せた偽のカードを出せ、オーナーが押せば通る | §3.3 の 4 と §3.4（登録したカードの投稿だけ受ける・押した人と `input` のハッシュを Server でも照合）。カードは `#右腕` にしか出ない、とオーナーが知っている事。URL と Bot のトークンは `secret` の置き場 | Bot のトークンが漏れると `#右腕` のカードの文を書き換えられる（ハッシュで押下は断れる） |
 | 5 | **Discord に残る量** | 右腕との会話は全文が残る（要約されない）。進み具合・要約・カードの命令も残る | 出口の関数（§5）。出力と途中の返事は流さない。全文は ephemeral（秘密を読んだターンは CLI だけ） | 右腕との会話に書いた秘密はそのまま残る。言い換えた秘密は検査を抜ける |
 
-- **止め手**（D2a）: CLI `san discord off`: (1) 台帳の旗 `discord_enabled=0` → Server が `via=discord`・`via=hand` を全部 403 `discord_off` (2) 口と右腕の unit を止めて無効に（配線は D3 と D9a）(3) `--stop-turns` で動いているターンも止める。戻すのは `san discord on`。スマホからは SSH で打つ
+- **止め手**（D2a）: CLI `san discord off`: (1) 台帳の旗 `discord_enabled=0` → Server が `via=discord`・`via=hand` を全部 403 `discord_off` (2) 口と右腕の unit を止めて無効に（配線は D3 と D9a）(3) `--stop-turns` で動いているターンも止める。戻すのは `san discord on`。スマホからは SSH で打つ。**見分けが壊れた時**（`san status` の `peer_check` が broken・要求元が分からない）: Server は旗に依らず `via=discord`・`via=hand` を断り、ソケットの要求は health・status・`san discord off` のほかを断る。CLI も使えなければ `systemctl --user stop self-agent-next-discord.service`（口を止める）か Server を止める（`deploy/install.md` §4）
 - **子が Discord 経由で自分を承認する道**: オーナーの発言・押下は Bot のトークンでも webhook でも作れない（Discord が利用者の ID を付ける。Bot・webhook の投稿は捨てる）。子（`san-*.scope`）からの承認系は今のまま 403。Discord のホストへの命令は `self` の型でカード（§3.2）。口と右腕は別 unit（トークンが Server と子の環境に載らない）
 - **受け付ける相手**: 作者 = オーナーの ID・Bot でない・webhook でない・今のサーバー・category `san` の中。ほかは捨てる。他人の押下は ephemeral の定型文。Server でも照合する（§3.4）
 - **PIN**（K8。危険の印・見えない所の在るカードだけ）: Server の台帳に scrypt のハッシュ。設定は CLI だけ（`san pin set`）。入力は modal、口は値を A18 に渡すだけで持たない。検査は Server（`via=discord` の危険の許可は PIN が合わなければ 403）。カード 1 枚で 3 回・続けて 5 回違えば閉じ、開けるのは CLI。未設定なら Discord から危険は通らない
@@ -338,7 +338,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 | 分類器が枠に数えられるか | 【未】 |
 | MCP の注記が取れる時期 | 【未】（D5a では判定の入力に注記が無く、使っていない） |
 | `hard_deny` の文がプロンプトキャッシュを外すか | D5b |
-| `Transient`・`FragmentPath` を引く遅れ（承認系 1 回に何 ms か） | D2a で測る |
+| `Transient`・`FragmentPath` を引く遅れ（承認系 1 回に何 ms か） | 【確: D2a】`systemctl --user show` 1 回 10〜15ms。pid と開始時刻で覚えるので、口の 1 プロセスに 1 回 |
 | 秘密らしい文字列の検査の誤検知の量（commit の id・ハッシュ・パスを伏せすぎないか） | D4 で例を集めて決める |
 | `.env` を読むたびのカードの数（多ければ後で絞る） | D5b の後 |
 | 札の期限（続きの送りの分） | D9b の前に決める |

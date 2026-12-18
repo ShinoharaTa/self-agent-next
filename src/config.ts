@@ -16,6 +16,8 @@ export type Config = {
   webhook_url: string; // 空なら送らない。ログに出さない
   claude: { disable_hooks: boolean; model: string | null; effort: string | null; env_allow: string[] }; // env_allow: user の設定の env で子に渡す名前
   scope: { memory_max: string; tasks_max: number };
+  // Discord（docs/design/discord.md §3.4）。オーナーとサーバーの id。空なら未設定（via=discord の承認は全部 403）。API から書けない
+  discord: { owner_user_id: string; guild_id: string };
 };
 
 const DEFAULTS: Omit<Config, "server_name"> = {
@@ -28,6 +30,7 @@ const DEFAULTS: Omit<Config, "server_name"> = {
   webhook_url: "",
   claude: { disable_hooks: true, model: null, effort: null, env_allow: [] },
   scope: { memory_max: "2G", tasks_max: 256 },
+  discord: { owner_user_id: "", guild_id: "" },
 };
 
 type Obj = Record<string, unknown>;
@@ -125,6 +128,16 @@ export function parseConfig(raw: unknown): Config {
   const memory_max = str(scopeRaw, "memory_max", "scope.", DEFAULTS.scope.memory_max);
   if (!/^(?:[1-9]\d*[KMG]|infinity)$/.test(memory_max)) fail("scope.memory_max", "systemd の書式（数字 + K/M/G か infinity）でない");
 
+  const discordRaw = sub(raw, "discord");
+  refuseUnknown(discordRaw, Object.keys(DEFAULTS.discord), "discord.");
+  // Discord の id（snowflake）は数字だけ。値はエラーの文に出さない
+  const snowflake = (key: "owner_user_id" | "guild_id"): string => {
+    const v = str(discordRaw, key, "discord.", DEFAULTS.discord[key]);
+    if (v !== "" && !/^[0-9]{1,20}$/.test(v)) fail(`discord.${key}`, "空か数字だけ（20 桁まで）でない");
+    return v;
+  };
+  const discord = { owner_user_id: snowflake("owner_user_id"), guild_id: snowflake("guild_id") };
+
   return {
     server_name,
     port: int(raw, "port", "", DEFAULTS.port, 1, 65535),
@@ -144,6 +157,7 @@ export function parseConfig(raw: unknown): Config {
       memory_max,
       tasks_max: int(scopeRaw, "tasks_max", "scope.", DEFAULTS.scope.tasks_max, 1, 1_000_000),
     },
+    discord,
   };
 }
 

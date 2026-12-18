@@ -10,7 +10,7 @@ M3 のために `server_id` を projects・sessions・approvals・quotas・notic
 ```
 記法: 型の無い列は TEXT ／ int = INTEGER ／ ! = NOT NULL ／ PK = PRIMARY KEY ／ →x = REFERENCES x(id) ／ in(…) = CHECK(列 IN (…))
 schema_migrations(version int PK, name !, applied_at int !)
-servers(id PK, name !, created_at int !)                          -- M1 は自分の 1 行。初回の起動で作る
+servers(id PK, name !, created_at int !, discord_enabled int ! DEFAULT 0 in(0,1))   -- M1 は自分の 1 行。初回の起動で作る。discord_enabled は止め手の旗（D2a の 002-discord）
 projects(id PK, server_id ! →servers, name !, path !, runtime ! DEFAULT 'claude', policy ! DEFAULT '{}', created_at int !,
   UNIQUE(server_id,name), UNIQUE(server_id,path))                 -- path は realpath 済みの絶対パス。policy は §5.4
 sessions(id PK, server_id ! →servers, project_id ! →projects, runtime !, conversation_id, title !, model, effort, prompt_hash, status_at int !, created_at int !,
@@ -18,14 +18,14 @@ sessions(id PK, server_id ! →servers, project_id ! →projects, runtime !, con
   -- UNIQUE INDEX(server_id,runtime,conversation_id) WHERE conversation_id IS NOT NULL（arch §5.2-1）／INDEX(server_id,status)
 turns(id PK, session_id ! →sessions, status ! in('queued','running','waiting_approval','quota_wait','done','failed','stopped','interrupted','retried'),
   origin ! in('owner','retry'), via !, prompt !, retry_of →turns, attempt int ! DEFAULT 0, retry_due_at int,
-  owner_boot, unit, error_kind, error_raw, usage, created_at int !, started_at int, ended_at int)   -- via: 'web'|'cli'（M4 で 'discord'）
+  owner_boot, unit, error_kind, error_raw, usage, created_at int !, started_at int, ended_at int)   -- via（発言の入口）: 'web'|'cli'|'discord'|'hand'（§4.1 の入口）
   -- INDEX(session_id,created_at)／INDEX(status)／UNIQUE INDEX(session_id) WHERE status IN ('queued','running','waiting_approval')
 lines(seq int PK AUTOINCREMENT, session_id ! →sessions, turn_id →turns, kind ! in('user','assistant','tool','system'), body !, created_at int !)
   -- INDEX(session_id,seq)。追記だけ。user = 発言（ターンを作った時）／assistant = text／tool = tool の Event／system = 停止・中断・枠待ち・承認の結果・MCP の設定の知らせ（§5.7）。body は {text}、tool だけ {call_id,name,summary,ok}
 approvals(id PK, server_id ! →servers, session_id ! →sessions, turn_id ! →turns, request_id !, kind ! in('permission','question'),
   tool !, input !, summary !, rule !, danger int ! DEFAULT 0, status ! DEFAULT 'pending' in('pending','allowed','denied','expired','cancelled'),
-  answer, expires_at int !, decided_at int, via, device_id →devices, created_at int !)
-  -- INDEX(status,expires_at)／INDEX(session_id)。rule = 当たった型の名前（§5.3）。via（決めた入口）: 'web'|'cli'|'timer'|'system'
+  answer, expires_at int !, decided_at int, via, device_id →devices, created_at int !, card_message_id, card_content_sha256)
+  -- INDEX(status,expires_at)／INDEX(session_id)。rule = 当たった型の名前（§5.3）。via（決めた入口）: 'web'|'cli'|'discord'|'timer'|'system'。card_* は A26（D2a の 002-discord）
 quotas(server_id ! →servers, runtime !, account !, window ! DEFAULT '', status ! in('allowed','warning','rejected'), resets_at int, seen_at int !, raw,
   PRIMARY KEY(server_id,runtime,account,window))                  -- account = 設定に書いた名前（メールは持たない）。window = 'five_hour' など（無い基盤は ''）
 notices(id PK, server_id ! →servers, kind ! in('approval','question','failed','interrupted','done','signin_expiry'),
@@ -186,28 +186,39 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | 段 1（読む・頼む・止める） | `Tailscale-User-Login` が設定の `owner_login` と一致（無い・違う・設定が空 → 403） | 繋げた時点で満たす |
 | 段 2（承認・許可の組・端末） | 段 1 + 端末の Cookie（無い・失効 → 403 `device_required`） | 繋げた時点で満たす（印の在る所からは CLI が断る。§5.5） |
 | ほか | `Host` が `public_origin` か `127.0.0.1:8810` 以外 → 403。書き込みは `Origin` 一致と `Content-Type: application/json` を必須 | 静的ファイルは出さない。`via='cli'` で記録 |
-### 4.2 一覧（25 本）
+
+**入口（D2a。`docs/design/discord.md` §2・§3.4・§6）**: ソケットは全部の要求で相手を見分け（§5.5 の 5）、入口 `via` を決める。TCP は `web`、ソケットは `cli` / `discord`（`self-agent-next-discord.service`）/ `hand`（`self-agent-next-hand.service`）。順に断る:
+1. 口の名前が前方一致だけ・一時の unit・確かめられない（suspect）→ 全部の API で 403 `origin_suspect`
+2. 申告のヘッダ `X-San-Via` が在り、決めた `via` と違う → 403 `via_mismatch`
+3. `via` が `discord` か `hand` で、旗 `servers.discord_enabled` が 0 → 全部の API で 403 `discord_off`（入れた時は 0。`san discord on` で開ける）
+4. §4.2 の段の欄が「口 discord」の API（A26・A27）は `via=discord` だけ（ほかは 403 `discord_only`）
+5. `via=hand`: §4.2 の段の欄が「右腕 ○」の API だけ通す。「右腕 △」（札が要る。D2b）は 403 `grant_required`、ほかは 403 `hand_forbidden`
+6. `via=discord`: 印で断る API（A7・A8・A21〜A24・A28）は 403 `discord_forbidden`。A18 は 3 項目の照合（§5.5 の 5）
+7. 要求元が分からない（unknown）: suspect の次に見る。A1・A3・A28 の止める側（`enabled:false`）のほかは全部 403 `origin_unknown`（A18 は gate が断り audit に残す）。A3 は秘密でない最小の物（`{peer_check, discord:{enabled}}`）だけ返す。A28 の開ける側（`enabled:true`）は受けない
+8. 起動時の自己診断（`peer_check`）が `broken` の間は、旗が on でも `via=discord`・`via=hand` を 403 `peer_broken`。要求元が分からない `discord off` は、既に off なら何もしない（audit も unit の停止も無し）。書く時は audit の detail に `origin:"unknown"`。退き先: 見分けが壊れて CLI も使えない時は `san discord off`（unknown からも通る）か、`systemctl --user stop self-agent-next-discord.service`（口を止める）か、Server を止める
+### 4.2 一覧（28 本）
 > A2・A21〜A25（端末と仮の Web）は、D12（試験 2 でオーナーが Discord で 1 周を確かめた後）に消す。`docs/design/discord.md` §10
+段の欄の「右腕 ○」= `via=hand` に通す、「右腕 △」= 札が要る（D2b まで 403）、どちらも無い = `via=hand` に 403。「口 discord」= `via=discord` だけ。
 | 番号 | メソッド・パス | 段 | 要求 → 応答 |
 |---|---|---|---|
 | A1 | GET `/api/health` | 0 | → `{ok}` |
 | A2 | GET `/api/me` | 1 | → `{level:1\|2, device?:{id,label}}` |
-| A3 | GET `/api/status` | 1 | → `{server:{id,name,version,boot_at}, quotas:[{runtime,account,window,status,resets_at,seen_at}], signin:[{runtime,signed_in,expires_at,checked_at}], counts:{inbox,running,queued,quota_wait}, peer_check}`（最初の画面の上の 1 行）。`peer_check` は要求元の見分け（§5.5 の 5）の起動時の自己診断 `ok` / `broken` / `skipped`（Linux 以外）。signin は `notify/signin` がメモリに持つ最後の `probe` の結果（起動の 30 秒後に 1 回、以後 24 時間ごと。まだ無ければ `[]`） |
-| A4 | GET `/api/inbox` | 1 | → `{waiting:[Notice], info:[Notice]}`。waiting = approval・question・failed・interrupted、info = done・signin_expiry。各組は「`due_at` の在る物を近い順 → 無い物を古い順」（時間切れ済みの承認は `due_at` が NULL なので、生きている承認より前に来ない）。Notice = `{id,kind,session:{id,title,project,runtime,server},approval?,body,due_at,created_at}`。留め具の「ほかに N」は、開いているセッションの分を除いてクライアントが数える |
+| A3 | GET `/api/status` | 1 | → `{server:{id,name,version,boot_at}, quotas:[{runtime,account,window,status,resets_at,seen_at}], signin:[{runtime,signed_in,expires_at,checked_at}], counts:{inbox,running,queued,quota_wait}, peer_check, discord:{enabled,owner_set}}`（最初の画面の上の 1 行）。`peer_check` は要求元の見分け（§5.5 の 5）の起動時の自己診断 `ok` / `broken` / `skipped`（Linux 以外）。signin は `notify/signin` がメモリに持つ最後の `probe` の結果（起動の 30 秒後に 1 回、以後 24 時間ごと。まだ無ければ `[]`）。`discord` は止め手の旗と、設定の `discord.owner_user_id` が在るか（値は出さない） |
+| A4 | GET `/api/inbox` | 1 右腕 ○ | → `{waiting:[Notice], info:[Notice]}`。waiting = approval・question・failed・interrupted、info = done・signin_expiry。各組は「`due_at` の在る物を近い順 → 無い物を古い順」（時間切れ済みの承認は `due_at` が NULL なので、生きている承認より前に来ない）。Notice = `{id,kind,session:{id,title,project,runtime,server},approval?,body,due_at,created_at}`。留め具の「ほかに N」は、開いているセッションの分を除いてクライアントが数える |
 | A5 | POST `/api/notices/:id/ack` | 1 | → 204（片付ける。pending の承認の行は 409） |
-| A6 | GET `/api/projects` | 1 | → `[Project]` = `{id,name,path,runtime,policy}` |
+| A6 | GET `/api/projects` | 1 右腕 ○ | → `[Project]` = `{id,name,path,runtime,policy}` |
 | A7 | POST `/api/projects` | 2 | `{name,path,policy?}` → Project。422: 絶対パスでない・無い・`~/.claude` の下・Server の置き場の下・`/`・`$HOME` そのもの・`policy` が §5.4 に反する |
 | A8 | PATCH `/api/projects/:id` | 2 | `{name?,policy?}` → Project。422: `policy` が §5.4 に反する |
-| A9 | GET `/api/sessions?project=&display=` | 1 | → `[Session]` = `{id,title,project,runtime,server,status,display,detail,status_at,last_line,pending_approvals,retry_due_at?,caps}`。あなたの番が先頭 |
-| A10 | POST `/api/sessions` | 1 | `{project_id,title?,model?,effort?,text?}` → `{session,turn?}`。モデルと effort は後から変えられない |
-| A11 | GET `/api/sessions/:id` | 1 | → `{session, approvals:[pending], turn?:{id,status,attempt,retry_due_at,error_kind,usage}}` |
-| A12 | GET `/api/sessions/:id/lines?after=&before=&limit=` | 1 | → `{lines:[{seq,turn_id,kind,body,created_at}], more}`（既定 100・上限 500） |
-| A13 | POST `/api/sessions/:id/messages` | 1 | `{text}` → `{turn}`。409 `turn_active`。quota_wait のときは受けて、待ちを取り消す |
-| A14 | POST `/api/sessions/:id/stop` | 1 | → `{session}`。queued・running・waiting_approval・quota_wait に効く。ほかは 409 |
-| A15 | POST `/api/sessions/:id/continue` | 1 | → `{turn}`。interrupted・failed・stopped 以外は 409 `not_resumable` |
+| A9 | GET `/api/sessions?project=&display=` | 1 右腕 ○ | → `[Session]` = `{id,title,project,runtime,server,status,display,detail,status_at,last_line,pending_approvals,retry_due_at?,caps}`。あなたの番が先頭 |
+| A10 | POST `/api/sessions` | 1 右腕 △ | `{project_id,title?,model?,effort?,text?}` → `{session,turn?}`。モデルと effort は後から変えられない |
+| A11 | GET `/api/sessions/:id` | 1 右腕 ○ | → `{session, approvals:[pending], turn?:{id,status,attempt,retry_due_at,error_kind,usage}}` |
+| A12 | GET `/api/sessions/:id/lines?after=&before=&limit=` | 1 右腕 ○ | → `{lines:[{seq,turn_id,kind,body,created_at}], more}`（既定 100・上限 500） |
+| A13 | POST `/api/sessions/:id/messages` | 1 右腕 △ | `{text}` → `{turn}`。409 `turn_active`。quota_wait のときは受けて、待ちを取り消す |
+| A14 | POST `/api/sessions/:id/stop` | 1 右腕 ○ | → `{session}`。queued・running・waiting_approval・quota_wait に効く。ほかは 409 |
+| A15 | POST `/api/sessions/:id/continue` | 1 右腕 △ | → `{turn}`。interrupted・failed・stopped 以外は 409 `not_resumable` |
 | A16 | POST `/api/sessions/:id/cancel-retry` | 1 | → `{session}`（［やり直さない］。quota_wait 以外は 409） |
-| A17 | GET `/api/approvals/:id` | 1 | → Approval = `{id,kind,session_id,tool,summary,input,questions?,rule,danger,status,expires_at,decided_at,via}` |
-| A18 | POST `/api/approvals/:id/decision` | 2 | `{behavior:"allow"\|"deny", confirm?:true, answers?, message?}` → Approval。409 `already_decided`（時間切れ・取り消しの後を含む）・409 `confirm_required`（`danger` で allow なのに `confirm` が無い） |
+| A17 | GET `/api/approvals/:id` | 1 | → Approval = `{id,kind,session_id,tool,summary,input,questions?,rule,danger,status,expires_at,decided_at,via,input_sha256}`。`input_sha256` は台帳の `approvals.input`（JSON の文字列のまま。正規化しない）の UTF-8 の SHA-256 の 16 進。口はこれをカードに持たせて A18 に返すだけ（口が自分で作らない） |
+| A18 | POST `/api/approvals/:id/decision` | 2 | `{behavior:"allow"\|"deny", confirm?:true, answers?, message?}` → Approval。409 `already_decided`（時間切れ・取り消しの後を含む）・409 `confirm_required`（`danger` で allow なのに `confirm` が無い）。`via=discord` は `actor_user_id`・`message_id`・`input_sha256` が必須（無ければ 422。ほかの入口は付けられない）で、§5.5 の 5 の照合 |
 | A19 | GET `/api/events` | 1 | SSE（§4.3） |
 | A20 | GET `/api/cache-check` | 1 | → `{total,changed,sessions:[{id,title}]}`（G3。今の版で `prompt_hash` が変わるセッション） |
 | A21 | POST `/api/devices/pair` | 1 | `{code,label}` → 204 + `Set-Cookie`。違う・切れた・使用済み → 403 |
@@ -215,6 +226,9 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | A23 | DELETE `/api/devices/:id` | 2 | → 204 |
 | A24 | POST `/api/devices/pair-code` | ソケットだけ | → `{code,url,expires_at}`（§7） |
 | A25 | GET `/`・`/assets/*` | 1 | 仮の Web の静的ファイル（TCP だけ。`Content-Security-Policy: default-src 'self'`） |
+| A26 | POST `/api/approvals/:id/card` | ソケットだけ・口 discord | `{message_id, content_sha256}` → 204（カードの登録。口がカードを出した直後に。message_id は数字 20 桁まで、content_sha256 は 16 進の小文字 64 字。先勝ち・1 承認に 1 つ → 409 `card_exists`。決まった後 → 409 `already_decided`）。audit `approval.card`（値は残さない） |
+| A27 | GET `/api/discord/config` | ソケットだけ・口 discord | → `{owner_user_id, guild_id}`（口が起動時に読む。設定ファイルが正で、API からは書けない） |
+| A28 | POST `/api/discord` | ソケットだけ | `{enabled}` → `{enabled, stopped, failed}`（止め手。`san discord off\|on`。印で断る API。off で口の unit を止める: 在る時だけ `systemctl --user stop`。無効にする・`--stop-turns` は D3・D9a）。audit `discord.off` / `discord.on` |
 
 - 誤りは `{error:{code,message}}`。**全応答のヘッダ `X-Server-Now`** と SSE の `hello` に Server の今（ms）を入れる（残り時間を実時間で減らす元。本文には入れない）
 ### 4.3 SSE（`GET /api/events`。全セッション分を 1 本で）
@@ -265,9 +279,11 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 2. **基盤の側の設定で先に通ってしまう道を塞ぐ**: Claude Code の allow の規則に当たる呼び出しは `canUseTool` に来ない【推: 型の `allowedTools` の説明】。この機械の user の設定には、必ず訊く型に当たる allow が 1 件在る【確: 2026-12-15 に見た】。`TurnSpec.forceAsk`（= `Gate.mustAsk`）が true の呼び出しを、アダプタが必ず permission_request にする（#50 の決定で、訊く物すべてに広げた。8）
 3. **#18 の最初の作業は実物の確認**（アダプタを書く前。2〜3 ターン）: 一時リポジトリの `.claude/settings.local.json` に `Bash(git commit:*)` を許した上で `git commit --allow-empty` を頼み、(i) SDK の `hooks.PreToolUse` の呼び戻しが `disableAllHooks:true` の下でも走るか (ii) そこで返した `permissionDecision:"ask"` が allow の設定に勝って `canUseTool` が呼ばれるか、を見る
 4. 結果ごとのアダプタの形（**どれでも `Runtime`・`TurnSpec`・`Event` は変わらない**。変わるのは `runtime/claude/` の中だけ）: (a) 両方通る → PreToolUse で ask に倒し、`canUseTool` で受ける ／ (b) 呼び戻しは走るが ask が勝たない → PreToolUse の呼び戻しの中で permission_request を出して答えを待ち、allow / deny を返す（matcher の `timeout` を承認の時間切れより長くする）／ (c) 呼び戻しが走らない → `disableAllHooks` をやめ、`settingSources` から user を外して要る物（CLAUDE.md・MCP）を渡し直す（arch §9 の案 b。D9 から外れるので設計に戻して決める）。`settings.permissions.ask` に接頭辞を渡す形は、§5.2 の読み方を表せないので使わない
-5. 自分で自分を承認しない: 子の環境に `SAN_TURN=<turn_id>` を置く。CLI は `SAN_TURN` が在ると `approve` `deny` `answer` `project add|set` `device *` を終了コード 3 で断る。命令の側も `self` の型で必ず訊く
-   - **Server が要求元を見る**（#50。`os/peer.ts`）: 印（`X-San-Turn`。子の環境の `SAN_TURN` を CLI が写す自己申告）は `env -u SAN_TURN`・自前の HTTP・`node -e` で外れる。ソケット経由の承認系・設定系（`marked` の API と A18）では、相手の pid の `/proc/<pid>/cgroup` に `san-` で始まり `.scope` で終わる単位が在れば 403 `marked_origin`、確かめられなければ 403 `origin_unknown`（要求元を確かめられなかった）。印の検査も残す（どちらかで断る）。CLI はどちらも終了コード 3。A18 は gate が断り、audit の `approval.refuse_marked` に `reason`（`header` / `peer` / `unknown`）を残す。対象でない API（読む・発言・止める）は調べない
+5. 自分で自分を承認しない: 子の環境に `SAN_TURN=<turn_id>` を置く。CLI は `SAN_TURN` が在ると `approve` `deny` `answer` `project add|set` `device *` `discord *` を終了コード 3 で断る。命令の側も `self` の型で必ず訊く
+   - **Server が要求元を見る**（#50。`os/peer.ts`）: 印（`X-San-Turn`。子の環境の `SAN_TURN` を CLI が写す自己申告）は `env -u SAN_TURN`・自前の HTTP・`node -e` で外れる。ソケット経由の承認系・設定系（`marked` の API と A18）では、相手の pid の `/proc/<pid>/cgroup` に `san-` で始まり `.scope` で終わる単位が在れば 403 `marked_origin`、確かめられなければ 403 `origin_unknown`（要求元を確かめられなかった）。印の検査も残す（どちらかで断る）。CLI はどちらも終了コード 3。A18 は gate が断り、audit の `approval.refuse_marked` に `reason`（`header` / `peer` / `unknown`）を残す。D2a からは入口を決めるため、ソケットの全部の要求で調べる（読む・発言・止めるは turn でも今までどおり通す。unknown の扱いは §4.1 の入口の 7）
    - 相手の pid の取り方: Node に SO_PEERCRED の口が無いので、受けた繋がりの inode（`_handle.fd` を `fstat`）を `ss -H -x -p`（絶対パス・引数固定・2 秒）で引く。ss は名前（プロセス名・ソケットのパス）を逃がさずに出すので、改行で行を作られ得る前提で読む: 相手の inode は自分の側の行だけから取り（2 通り以上なら unknown）、相手の pid は `/proc/<pid>/fd/<fd>` が `socket:[相手の inode]` を指す物だけ使う。確かめた pid のどれかが scope の中なら turn。1 回 13〜17ms【確: m0-results.md「#50 要求元の見分け」】
+   - **口の unit（D2a。`docs/design/discord.md` §3.4）**: 相手の pid の cgroup（`0::` の行）の最後の単位が `self-agent-next-discord.service` / `self-agent-next-hand.service` に**完全一致**し、`systemctl --user show -p Transient -p FragmentPath -p DropInPaths -p ActiveState -p ControlGroup`（絶対パス・引数固定・2 秒）で `Transient=no`、`DropInPaths` が空、`ActiveState=active`、`ControlGroup` が相手の cgroup（`0::` の道）と一致、`FragmentPath` が `${XDG_CONFIG_HOME:-~/.config}/systemd/user/<名前>` で lstat で通常のファイル（symlink でない）・持ち主が自分、の時だけ `via=discord` / `via=hand`。pid・開始時刻（`/proc/<pid>/stat`）・unit で覚える（64 まで。確かめられなかった時は覚えない）。1 回 10〜15ms【確: 2026-12-18】。scope の中が先（口の名前の下でも turn）。名前の頭が口の名前で完全一致でない単位（`-x` を足す・下の cgroup・別の型）・一時の unit・置き場の違う unit・drop-in の在る unit・symlink や持ち主の違う unit ファイル・確かめられない・持ち主が口とほかに混ざる → suspect（全部の API で 403 `origin_suspect`）
+   - **A18 の `via=discord`（D2a）**: 本文の `actor_user_id` = 設定の `discord.owner_user_id`・`message_id` = A26 で登録したカードの投稿・`input_sha256` = 台帳の `approvals.input`（JSON の文字列。UTF-8）の SHA-256 の 16 進 64 字、を gate が照合（同じ長さなら定数時間で比べる）。3 項目のどれかが欠ける・形が違う（文字列でない・空・64 字を超える）時も 403。外れたら 403 `discord_mismatch`、設定が空なら 403 `discord_owner_unset`。audit `approval.refuse_discord` に、外れた項目の種類（`reasons`: `missing` `actor` `message` `card_unregistered` `input` `owner_unset`）と、押した人の id が在ればその SHA-256 の頭 8 字（`actor`）を残す。id そのもの・ハッシュ・投稿の本文は残さない。A26 の `content_sha256` は口の側の検査用（投稿の本文を確かめる。§3.3 の 4）で、Server は照合に使わない。`via=hand` は経路の段で 403、gate でも `approval.refuse_hand` で断る（2 枚目）
    - 同時に来た要求の ss は 1 本にまとめる（走っている間に来た要求は次の 1 本を一緒に待つ。結果は使い回さない）。`_handle.fd` は Node の内部の口なので、起動時に自分のソケットに繋いで 1 回試し、unknown なら stderr に 1 行残して A3 の `peer_check` を `broken` にする（待ち受けは止めない）
    - Linux だけ。ほかの OS では調べず印だけで断り、起動時に 1 行残す（Mac は M7 で決める）。TCP は対象の API に端末の Cookie が要る（子は持たない）ので調べない
    - **限界**: cgroup も柵ではない。子は Server と同じ uid なので、`systemd-run --user --scope` で別の scope に出られる（`systemd-run` は `self` で必ず訊く）。`systemctl --user`・`busctl`・`dbus-send`・`gdbus` で systemd に新しい scope を作らせる・自分を移すこともでき、`/sys/fs/cgroup/…/cgroup.procs` への書き込みでも出られる。これらと `tmux`・`screen` で在るセッションへ命令を送る形・`ssh`・`at` / `crontab` は `self` で必ず訊き、許可の組にも保存できない（§5.3・§5.4。#50）。`python3 -c` などの中は読めないので既定で訊くだけ。同じ uid なので台帳（SQLite）を直に開いて書くこともできる。それでも、環境の値を 1 つ外すだけで抜けた印の自己申告よりずっと強い
@@ -336,8 +352,8 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | コマンド | `san`（`bin/san` を `~/.local/bin/san` に symlink） |
 | 子の環境（R4） | 名前が `ANTHROPIC_` `CLAUDE_CODE_` `CODEX_` `OPENAI_` で始まる物と `CLAUDECODE` `GEMINI_API_KEY` `GOOGLE_API_KEY` を落とし、`SAN_TURN` を足す【確: m0 と同じ落とし方で `apiKeySource=none`】。#18 のレビューで `AWS_BEARER_TOKEN_BEDROCK` も落とし、`TurnSpec.env` で足せるのは `SAN_` で始まる名前だけにした |
 | 設定ファイルの env | 上の落とし方は親の環境と `TurnSpec.env` だけを見るので、user・project・local の `settings.json` の `env` はここでは落ちない → §5.5 の 6（flag 層の `settings.env` で戻す） |
-| 設定の項目（#16 が全部を一度に作る。後の issue は足さない） | `server_name`（文字列・必須）／`port`（8810）／`owner_login`（文字列。空なら TCP は全部 403）／`public_origin`（`https://…:9445`）／`timezone`（null = 機械の時刻帯）／`approval_timeout_min`（15）／`accounts`（`{"claude":"main"}`）／`webhook_url`（Discord の Webhook の形 `{content}` で POST。空なら送らない。ログに出さない）／`claude`（`{"disable_hooks":true,"model":null,"effort":null,"env_allow":[]}`。`env_allow` は user の設定の env のうち子に渡す名前の並び（§5.5 の 6）。認証と行き先の名前は入れられない。#38 で足した）／`scope`（`{"memory_max":"2G","tasks_max":256}`）。知らない鍵は起動時にエラー |
-| CLI の副コマンド（全部 `--json` 可。終了コード: 0 成功・1 失敗・2 使い方・3 印の在る所からの拒否） | `status`／`inbox`／`ack <notice>`／`project list\|add <name> <path>\|set <name> --policy <json>`／`session list\|new <project> [-m 文]\|show <id>`／`send <session> <文>`／`read <session> [--follow]`／`stop <session>`／`continue <session>`／`retry cancel <session>`／`approve <id> [--danger]`／`deny <id> [-m 理由]`／`answer <id> <答え…>`／`device pair\|list\|revoke <id>`／`cache-check`（Server の起動は unit の `ExecStart` で、CLI の副コマンドにしない） |
+| 設定の項目（#16 が全部を一度に作る。後の issue は足さない） | `server_name`（文字列・必須）／`port`（8810）／`owner_login`（文字列。空なら TCP は全部 403）／`public_origin`（`https://…:9445`）／`timezone`（null = 機械の時刻帯）／`approval_timeout_min`（15）／`accounts`（`{"claude":"main"}`）／`webhook_url`（Discord の Webhook の形 `{content}` で POST。空なら送らない。ログに出さない）／`claude`（`{"disable_hooks":true,"model":null,"effort":null,"env_allow":[]}`。`env_allow` は user の設定の env のうち子に渡す名前の並び（§5.5 の 6）。認証と行き先の名前は入れられない。#38 で足した）／`scope`（`{"memory_max":"2G","tasks_max":256}`）／`discord`（`{"owner_user_id":"","guild_id":""}`。数字だけ 20 桁まで。空ならオーナー未設定で `via=discord` の承認は全部 403。API からは書けない。D2a で足した）。知らない鍵は起動時にエラー |
+| CLI の副コマンド（全部 `--json` 可。終了コード: 0 成功・1 失敗・2 使い方・3 印の在る所からの拒否） | `status`／`inbox`／`ack <notice>`／`project list\|add <name> <path>\|set <name> --policy <json>`／`session list\|new <project> [-m 文]\|show <id>`／`send <session> <文>`／`read <session> [--follow]`／`stop <session>`／`continue <session>`／`retry cancel <session>`／`approve <id> [--danger]`／`deny <id> [-m 理由]`／`answer <id> <答え…>`／`device pair\|list\|revoke <id>`／`discord off\|on`（A28。印の在る所からは 3）／`cache-check`（Server の起動は unit の `ExecStart` で、CLI の副コマンドにしない） |
 
 ## 9. ソースの構成（1 ファイル = 1 issue。同じファイルを 2 つの issue が作らない）
 | issue | 作るファイル（`src/` の下） | テスト（`test/` の下。src と同じ形で `<名前>.test.ts`） |

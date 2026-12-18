@@ -2,6 +2,9 @@
 // 訊く物は approvals + notices の行にし、答え・拒否・時間切れ・取り消しで呼び戻しに返す。状態（turns）を移すのは core。
 // 決める書き込みは「WHERE id=? AND status='pending'」の 1 文だけ（先勝ち）。メモリの待ちを解くのは、台帳の確定を見た後。
 // 承認の結果の行（許可しました など）は core が書くので、ここでは足さない。
+// Discord の口（via=discord）からの答えは、押した人・カードの投稿・input のハッシュを Server でも照合する（docs/design/discord.md §3.4）。
+// 右腕（via=hand）からは決めさせない（§2。経路の段でも断る。ここは 2 枚目）。
+import { createHash, timingSafeEqual } from "node:crypto";
 import { audit, type Actor } from "../core/audit.ts";
 import { createNotice, handleApprovalNotice } from "../core/notices.ts";
 import { CoreError, type Ctx } from "../core/store.ts";
@@ -22,24 +25,64 @@ export type ApprovalRow = {
   id: string; server_id: string; session_id: string; turn_id: string; request_id: string; kind: "permission" | "question";
   tool: string; input: string; summary: string; rule: string; danger: number; status: ApprovalStatus;
   answer: string | null; expires_at: number; decided_at: number | null; via: string | null; device_id: string | null; created_at: number;
+  card_message_id: string | null; card_content_sha256: string | null;
 };
 
 // A18 の本文。answers は API の形（問いの文 → label の配列か 1 つの文字列）。
 export type Decision = { behavior: "allow" | "deny"; confirm?: boolean; answers?: unknown; message?: string };
 // 決める人。turn は要求元の SAN_TURN（基盤の子の印。自己申告）。鍵が在れば（空文字でも）断る（§5.5 の 5）。
 // origin はソケットの相手の見分け（src/os/peer.ts）。turn・unknown なら断る。無い（TCP・調べない OS）なら印だけ。
-export type Decider = Actor & { turn?: string | null; origin?: PeerOrigin };
+// discord は via=discord の時の必須 3 項目（A18 の本文の actor_user_id・message_id・input_sha256）。
+// 欠けた項目は undefined（gate が 403 にして audit に残す）。
+export type DiscordProof = { actorUserId?: string | undefined; messageId?: string | undefined; inputSha256?: string | undefined };
+export type Decider = Actor & { turn?: string | null; origin?: PeerOrigin; discord?: DiscordProof };
+// カードの登録（口がカードを出した直後）。message_id = 投稿の id、content_sha256 = 投稿の本文の SHA-256（16 進）。
+export type Card = { messageId: string; contentSha256: string };
 
 export type GateOptions = {
   ctx: Ctx;              // core と同じ物（トランザクションと確定後の emit を共有する）
   env: RuleEnv;          // 判定に要る置き場と待ち受け
   timeoutMin: number;    // 設定の approval_timeout_min（1〜20）
+  discordOwner?: string; // 設定の discord.owner_user_id（空・無い = 未設定。via=discord の答えは全部断る）
 };
 
 type Waiter = { requestId: string; turnId: string; resolve: (a: Answer) => void; cancelTimer: () => void };
 
 export function getApproval(ctx: Ctx, id: string): ApprovalRow | undefined {
   return ctx.db.prepare("SELECT * FROM approvals WHERE id = ? AND server_id = ?").get(id, ctx.serverId) as ApprovalRow | undefined;
+}
+
+// 決めさせなかった理由（403 の code → 文）。
+const REFUSED = {
+  marked_origin: "基盤の子（SAN_TURN の在る所・作業セッションの scope の中）からは承認できない",
+  origin_unknown: "要求元を確かめられなかった（基盤の子でないと分からないので断った）",
+  hand_forbidden: "右腕からは承認できない",
+  discord_owner_unset: "設定に Discord のオーナーの id が無いので、Discord からは承認できない",
+  discord_mismatch: "押した人・カードの投稿・中身のどれかが合わない",
+} as const;
+
+// 同じ長さの時だけ比べる（長さは漏れてよい）。
+function same(a: string, b: string): boolean {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+
+// 台帳の approvals.input（JSON の文字列のまま。正規化しない）の UTF-8 の SHA-256 の 16 進。A17 などの view に出し、口はそれを持ち回るだけ。
+export function inputSha256(row: Pick<ApprovalRow, "input">): string {
+  return createHash("sha256").update(row.input, "utf8").digest("hex");
+}
+
+// via=discord の照合で外れた項目（値は返さない）。空なら合っている。
+function discordMismatch(row: ApprovalRow, proof: DiscordProof | undefined, owner: string): string[] {
+  if (owner === "") return ["owner_unset"];
+  if (!proof || proof.actorUserId === undefined || proof.messageId === undefined || proof.inputSha256 === undefined) return ["missing"];
+  const out: string[] = [];
+  if (!same(proof.actorUserId, owner)) out.push("actor");
+  if (row.card_message_id === null) out.push("card_unregistered");
+  else if (!same(proof.messageId, row.card_message_id)) out.push("message");
+  if (!same(proof.inputSha256, inputSha256(row))) out.push("input");
+  return out;
 }
 
 function clip(s: string): string {
@@ -86,6 +129,7 @@ export class ApprovalGate implements Gate {
   readonly #ctx: Ctx;
   readonly #env: RuleEnv;
   readonly #timeoutMs: number;
+  readonly #discordOwner: string;
   readonly #waiting = new Map<string, Waiter>();   // approval id → 待ち（この起動で作った物）
   readonly #timers = new Map<string, () => void>(); // approval id → タイマーの取り消し
   #closed = false;
@@ -95,6 +139,7 @@ export class ApprovalGate implements Gate {
     this.#ctx = opts.ctx;
     this.#env = opts.env;
     this.#timeoutMs = opts.timeoutMin * 60_000;
+    this.#discordOwner = opts.discordOwner ?? "";
   }
 
   // §5.1 の判定（ask と同じ物）。core が TurnSpec.judge に束ね、アダプタが PreToolUse の呼び戻しで使う（§5.5 の 8）。
@@ -152,7 +197,8 @@ export class ApprovalGate implements Gate {
   }
 
   // 承認を決める（A18・CLI の approve / deny / answer）。http が直に呼ぶ。勝てば決めた後の行を返す。
-  // 404 無い ／ 403 印の在る所・基盤の子から（marked_origin）・要求元が分からない（origin_unknown）／ 409 already_decided（時間切れ・取り消しの後を含む）／ 409 confirm_required ／ 422 答えの形
+  // 404 無い ／ 403 印の在る所・基盤の子から（marked_origin）・要求元が分からない（origin_unknown）・右腕から（hand_forbidden）・
+  // Discord の照合が外れた（discord_mismatch）・オーナーの id が未設定（discord_owner_unset）／ 409 already_decided（時間切れ・取り消しの後を含む）／ 409 confirm_required ／ 422 答えの形
   decide(approvalId: string, d: Decision, by: Decider): ApprovalRow {
     const ctx = this.#ctx;
     const out = ctx.tx(() => {
@@ -169,6 +215,21 @@ export class ApprovalGate implements Gate {
       if (by.origin?.kind === "unknown") {
         audit(ctx, by, "approval.refuse_marked", approvalId, { reason: "unknown", detail: by.origin.reason });
         return { refused: "origin_unknown" as const };
+      }
+      if (by.via === "hand") {
+        audit(ctx, by, "approval.refuse_hand", approvalId);
+        return { refused: "hand_forbidden" as const };
+      }
+      if (by.via === "discord") {
+        // 値（id・ハッシュ）は残さない。外れた項目の種類と、押した人の id の SHA-256 の頭 8 字（誰が押したかを後で追う）
+        const reasons = discordMismatch(row, by.discord, this.#discordOwner);
+        if (reasons.length > 0) {
+          const actor = by.discord?.actorUserId;
+          audit(ctx, { via: by.via }, "approval.refuse_discord", approvalId, {
+            reasons, ...(actor === undefined ? {} : { actor: createHash("sha256").update(actor, "utf8").digest("hex").slice(0, 8) }),
+          });
+          return { refused: reasons[0] === "owner_unset" ? "discord_owner_unset" as const : "discord_mismatch" as const };
+        }
       }
       if (d.behavior !== "allow" && d.behavior !== "deny") throw new CoreError(422, "invalid_behavior", "behavior は allow か deny");
       if (row.status !== "pending") throw new CoreError(409, "already_decided", "もう決まっている");
@@ -199,10 +260,24 @@ export class ApprovalGate implements Gate {
       ctx.emit({ type: "approval", approvalId });
       return { refused: false as const, status, answer };
     });
-    if (out.refused === "marked_origin") throw new CoreError(403, "marked_origin", "基盤の子（SAN_TURN の在る所・作業セッションの scope の中）からは承認できない");
-    if (out.refused === "origin_unknown") throw new CoreError(403, "origin_unknown", "要求元を確かめられなかった（基盤の子でないと分からないので断った）");
+    if (out.refused !== false) throw new CoreError(403, out.refused, REFUSED[out.refused]);
     this.#settle(approvalId, out.status, out.answer);
     return getApproval(ctx, approvalId)!;
+  }
+
+  // カードを登録する（via=discord だけ。経路の段で断る）。先勝ち・1 承認に 1 つ。決まった後は 409。
+  registerCard(approvalId: string, card: Card, by: Actor): void {
+    const ctx = this.#ctx;
+    ctx.tx(() => {
+      const row = getApproval(ctx, approvalId);
+      if (!row) throw new CoreError(404, "not_found", "承認が無い");
+      if (row.status !== "pending") throw new CoreError(409, "already_decided", "もう決まっている");
+      const r = ctx.db.prepare(
+        "UPDATE approvals SET card_message_id = ?, card_content_sha256 = ? WHERE id = ? AND status = 'pending' AND card_message_id IS NULL",
+      ).run(card.messageId, card.contentSha256, approvalId);
+      if (r.changes === 0) throw new CoreError(409, "card_exists", "カードはもう登録されている");
+      audit(ctx, by, "approval.card", approvalId);   // 投稿の id・本文は残さない
+    });
   }
 
   // 起動時: 切れた pending を expired にし、まだ切れていない物にタイマーを掛け直す。expired にした数を返す。

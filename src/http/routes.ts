@@ -1,17 +1,20 @@
 // API の一覧（docs/design/m1-core.md §4.2 の A1〜A25）。段・要求・応答は表のとおり。誤りは {error:{code,message}}。
 // 状態を書くのは core（sessions）と approvals。ここは本文の検査と、台帳を応答の形に直すだけ
 // （プロジェクトの名前・許可の組の変更（A8）は core に口が無いので、ここで 1 つのトランザクションで書く）。
+// 入口ごとの可否（docs/design/discord.md §2・§3.4・§6。D2a）は server.ts が Route の hand・door・marked で決める。
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { checkPolicy } from "../approvals/policy.ts";
 import type { ApprovalGate, ApprovalRow } from "../approvals/gate.ts";
-import { getApproval } from "../approvals/gate.ts";
+import { getApproval, inputSha256, type DiscordProof } from "../approvals/gate.ts";
 import type { RuleEnv } from "../approvals/rules.ts";
 import type { Config } from "../config.ts";
 import { audit, type Actor } from "../core/audit.ts";
+import { discordEnabled, setDiscordEnabled } from "../core/discord-flag.ts";
 import { ackNotice, type NoticeRow } from "../core/notices.ts";
 import { addProject, type Display, type Places, type Sessions } from "../core/sessions.ts";
 import { CoreError, getProject, getSession, lastTurn, type Ctx, type LineRow, type ProjectRow, type TurnRow } from "../core/store.ts";
 import type { SigninStatus } from "../notify/signin.ts";
+import type { Doors } from "../os/doors.ts";
 import type { PeerOrigin } from "../os/peer.ts";
 import type { Bus, Policy } from "../ports.ts";
 import type { Effort } from "../runtime/types.ts";
@@ -20,12 +23,14 @@ import type { EventHub, HubViews } from "./sse.ts";
 import { CSP, readStatic } from "./static.ts";
 
 export type Level = 0 | 1 | 2;
+// 入口: web = TCP、cli = ソケットの普通のシェル、discord = Discord の口の unit、hand = 右腕の unit（src/os/peer.ts で見分ける）
+export type Via = "web" | "cli" | "discord" | "hand";
 
 // 要求（server.ts が段・印・本文を読み終えた後の形）。
 export type Req = {
   raw: IncomingMessage;
   res: ServerResponse;
-  via: "web" | "cli";
+  via: Via;
   level: Level;
   device: Device | null;
   turn: string | undefined;    // 印のヘッダ（在れば空文字でも文字列）
@@ -45,6 +50,11 @@ export type Route = {
   level: Level;
   only?: "tcp" | "socket";
   marked?: true | "gate";           // 印の在る・基盤の子からの要求を断る（承認系・設定系。§5.5 の 5）。"gate" は調べて gate に渡す（A18）
+                                    // true の物は via=discord からも断る（設定系は CLI だけ）
+  hand?: "free" | "grant";          // 右腕（via=hand）に許す物（右腕の道具。discord.md §2）。無い物は 403 hand_forbidden。
+                                    // "grant" は札が要る（D2b。まだ出せないので 403 grant_required）。在る物は要求元が分からない時も 403
+  door?: true;                      // Discord の口（via=discord）だけが使う（カードの登録・設定の読み出し）
+  unknownOk?: true;                 // 要求元が分からない（unknown）時も受ける（A1・A3・A28。中身はハンドラが絞る）
   handle(req: Req, params: string[]): Reply | Promise<Reply>;
 };
 
@@ -52,7 +62,7 @@ export type AppDeps = {
   ctx: Ctx;
   bus: Pick<Bus, "on">;            // core と同じ物（SSE が聞く）
   core: Sessions;
-  gate: Pick<ApprovalGate, "decide">;
+  gate: Pick<ApprovalGate, "decide" | "registerCard">;
   config: Config;
   bootId: string;
   bootAt: number;
@@ -61,6 +71,7 @@ export type AppDeps = {
   places: Places;                  // プロジェクトの登録で断る場所
   ruleEnv: RuleEnv;                // 許可の組の検査
   webDir: string;
+  doors: Doors;                    // 口の unit を止める（san discord off）
 };
 
 export type RouteDeps = AppDeps & { devices: Devices; pairing: Pairing; hub: EventHub; port: () => number; peerCheck: () => "ok" | "broken" | "skipped" };
@@ -77,6 +88,8 @@ const MODEL_MAX = 100;
 const MESSAGE_MAX = 2000;    // 拒否の理由
 const CODE_MAX = 64;         // 合言葉（本物は 22 字）
 const CONTROL = /[\u0000-\u001f\u007f]/;   // NUL・改行を含む制御文字
+const DISCORD_ID = /^[0-9]{1,20}$/;          // Discord の id（snowflake）
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 // ---- 本文の検査 ----
 
@@ -155,6 +168,7 @@ export function approvalView(a: ApprovalRow): Record<string, unknown> {
     id: a.id, kind: a.kind, session_id: a.session_id, tool: a.tool, summary: a.summary, input,
     ...(a.kind === "question" ? { questions: input.questions ?? [] } : {}),
     rule: a.rule, danger: a.danger === 1, status: a.status, expires_at: a.expires_at, decided_at: a.decided_at, via: a.via,
+    input_sha256: inputSha256(a),   // 口はこれをカードに持たせて A18 に返すだけ（自分で正規化しない。discord.md §3.4）
   };
 }
 
@@ -228,13 +242,15 @@ export function buildRoutes(d: RouteDeps): Route[] {
   };
 
   return [
-    { id: "A1", method: "GET", path: /^\/api\/health$/, level: 0, handle: () => ok({ ok: true }) },
+    { id: "A1", method: "GET", path: /^\/api\/health$/, level: 0, unknownOk: true, handle: () => ok({ ok: true }) },
 
     { id: "A2", method: "GET", path: /^\/api\/me$/, level: 1, handle: (req) => ok({ level: req.level, ...(req.device ? { device: req.device } : {}) }) },
 
     {
-      id: "A3", method: "GET", path: /^\/api\/status$/, level: 1,
-      handle: () => {
+      id: "A3", method: "GET", path: /^\/api\/status$/, level: 1, unknownOk: true,
+      handle: (req) => {
+        // 要求元が分からない時は、秘密でない最小の物だけ（見分けの状態と旗）
+        if (req.origin?.kind === "unknown") return ok({ peer_check: d.peerCheck(), discord: { enabled: discordEnabled(ctx) } });
         const server = db.prepare("SELECT id, name FROM servers WHERE id = ?").get(ctx.serverId) as { id: string; name: string };
         const quotas = db.prepare(
           "SELECT runtime, account, window, status, resets_at, seen_at FROM quotas WHERE server_id = ? ORDER BY runtime, account, window",
@@ -245,6 +261,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
           quotas,
           signin: d.signin(),
           peer_check: d.peerCheck(),   // 要求元の見分けの起動時の自己診断（#50。Linux 以外は skipped）
+          discord: { enabled: discordEnabled(ctx), owner_set: d.config.discord.owner_user_id !== "" },   // 値は出さない
           counts: {
             inbox: count("SELECT COUNT(*) AS n FROM notices WHERE server_id = ? AND handled_at IS NULL"),
             running: count("SELECT COUNT(*) AS n FROM sessions WHERE server_id = ? AND status IN ('running', 'waiting_approval')"),
@@ -256,7 +273,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
     },
 
     {
-      id: "A4", method: "GET", path: /^\/api\/inbox$/, level: 1,
+      id: "A4", method: "GET", path: /^\/api\/inbox$/, level: 1, hand: "free",
       handle: () => {
         // 各組は due_at の在る物を近い順 → 無い物を古い順
         const rows = db.prepare(
@@ -280,7 +297,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
     },
 
     {
-      id: "A6", method: "GET", path: /^\/api\/projects$/, level: 1,
+      id: "A6", method: "GET", path: /^\/api\/projects$/, level: 1, hand: "free",
       handle: () => ok((db.prepare("SELECT * FROM projects WHERE server_id = ? ORDER BY created_at, rowid").all(ctx.serverId) as ProjectRow[]).map(projectView)),
     },
 
@@ -319,7 +336,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
     },
 
     {
-      id: "A9", method: "GET", path: /^\/api\/sessions$/, level: 1,
+      id: "A9", method: "GET", path: /^\/api\/sessions$/, level: 1, hand: "free",
       handle: (req) => {
         const projectId = req.query.get("project") || undefined;
         const display = req.query.get("display") || undefined;
@@ -329,7 +346,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
     },
 
     {
-      id: "A10", method: "POST", path: /^\/api\/sessions$/, level: 1,
+      id: "A10", method: "POST", path: /^\/api\/sessions$/, level: 1, hand: "grant",
       handle: (req) => {
         keys(req.body, ["project_id", "title", "model", "effort", "text"]);
         const projectId = reqStr(req.body, "project_id");
@@ -354,7 +371,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
     },
 
     {
-      id: "A11", method: "GET", path: /^\/api\/sessions\/([a-z0-9]+)$/, level: 1,
+      id: "A11", method: "GET", path: /^\/api\/sessions\/([a-z0-9]+)$/, level: 1, hand: "free",
       handle: (_req, [id]) => {
         session(id!);
         const approvals = (db.prepare("SELECT * FROM approvals WHERE session_id = ? AND status = 'pending' ORDER BY created_at, rowid").all(id!) as ApprovalRow[]).map(approvalView);
@@ -364,7 +381,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
     },
 
     {
-      id: "A12", method: "GET", path: /^\/api\/sessions\/([a-z0-9]+)\/lines$/, level: 1,
+      id: "A12", method: "GET", path: /^\/api\/sessions\/([a-z0-9]+)\/lines$/, level: 1, hand: "free",
       handle: (req, [id]) => {
         session(id!);
         const after = intParam(req.query, "after");
@@ -389,7 +406,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
     },
 
     {
-      id: "A13", method: "POST", path: /^\/api\/sessions\/([a-z0-9]+)\/messages$/, level: 1,
+      id: "A13", method: "POST", path: /^\/api\/sessions\/([a-z0-9]+)\/messages$/, level: 1, hand: "grant",
       handle: (req, [id]) => {
         keys(req.body, ["text"]);
         return ok({ turn: turnView(core.send(id!, reqStr(req.body, "text"), actorOf(req))) });
@@ -397,7 +414,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
     },
 
     {
-      id: "A14", method: "POST", path: /^\/api\/sessions\/([a-z0-9]+)\/stop$/, level: 1,
+      id: "A14", method: "POST", path: /^\/api\/sessions\/([a-z0-9]+)\/stop$/, level: 1, hand: "free",
       handle: async (req, [id]) => {
         keys(req.body, []);
         return ok({ session: await core.stopSession(id!, actorOf(req)) });
@@ -405,7 +422,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
     },
 
     {
-      id: "A15", method: "POST", path: /^\/api\/sessions\/([a-z0-9]+)\/continue$/, level: 1,
+      id: "A15", method: "POST", path: /^\/api\/sessions\/([a-z0-9]+)\/continue$/, level: 1, hand: "grant",
       handle: (req, [id]) => {
         keys(req.body, []);
         return ok({ turn: turnView(core.continue(id!, actorOf(req))) });
@@ -425,8 +442,15 @@ export function buildRoutes(d: RouteDeps): Route[] {
     {
       id: "A18", method: "POST", path: /^\/api\/approvals\/([a-z0-9]+)\/decision$/, level: 2, marked: "gate",
       handle: (req, [id]) => {
-        keys(req.body, ["behavior", "confirm", "answers", "message"]);
+        const PROOF = ["actor_user_id", "message_id", "input_sha256"];
+        keys(req.body, ["behavior", "confirm", "answers", "message", ...(req.via === "discord" ? PROOF : [])]);
         const b = req.body;
+        // via=discord は押した人・カードの投稿・input のハッシュが必須（discord.md §3.4）。欠け・形違いも gate が 403 にして audit に残す
+        let discord: DiscordProof | undefined;
+        if (req.via === "discord") {
+          const field = (k: string): string | undefined => (typeof b[k] === "string" && b[k] !== "" && (b[k] as string).length <= 64 ? b[k] as string : undefined);
+          discord = { actorUserId: field("actor_user_id"), messageId: field("message_id"), inputSha256: field("input_sha256") };
+        }
         if (b.confirm !== undefined && typeof b.confirm !== "boolean") bad("confirm は真偽値");
         if (b.message !== undefined && (typeof b.message !== "string" || b.message.length > MESSAGE_MAX)) bad(`message は ${MESSAGE_MAX} 字までの文字列`);
         const decided = d.gate.decide(id!, {
@@ -434,8 +458,46 @@ export function buildRoutes(d: RouteDeps): Route[] {
           ...(b.confirm === undefined ? {} : { confirm: b.confirm as boolean }),
           ...(b.answers === undefined ? {} : { answers: b.answers }),
           ...(b.message === undefined ? {} : { message: b.message as string }),
-        }, { ...actorOf(req), turn: req.turn ?? null, ...(req.origin ? { origin: req.origin } : {}) });   // 印・要求元は gate が断る（audit に残す）
+        }, { ...actorOf(req), turn: req.turn ?? null, ...(req.origin ? { origin: req.origin } : {}), ...(discord ? { discord } : {}) });   // 印・要求元・Discord の照合は gate が断る（audit に残す）
         return ok(approvalView(decided));
+      },
+    },
+
+    {
+      // カードの登録（discord.md §3.4）。口がカードを出した直後に。先勝ち・1 承認に 1 つ（分けた通は最後の通）
+      id: "A26", method: "POST", path: /^\/api\/approvals\/([a-z0-9]+)\/card$/, level: 2, only: "socket", door: true,
+      handle: (req, [id]) => {
+        keys(req.body, ["message_id", "content_sha256"]);
+        const messageId = reqStr(req.body, "message_id");
+        const contentSha256 = reqStr(req.body, "content_sha256");
+        if (!DISCORD_ID.test(messageId)) bad("message_id は数字だけ（20 桁まで）");
+        if (!SHA256_HEX.test(contentSha256)) bad("content_sha256 は 16 進の小文字 64 字");
+        d.gate.registerCard(id!, { messageId, contentSha256 }, actorOf(req));
+        return noContent;
+      },
+    },
+
+    {
+      // 口が起動時に読む（discord.md §3.4。via=discord だけ）。設定ファイルが正で、API からは書けない
+      id: "A27", method: "GET", path: /^\/api\/discord\/config$/, level: 2, only: "socket", door: true,
+      handle: () => ok({ owner_user_id: d.config.discord.owner_user_id, guild_id: d.config.discord.guild_id }),
+    },
+
+    {
+      // 止め手（discord.md §6）: san discord off|on。ソケットの普通のシェルからだけ（turn・discord・hand・分からない → 403）
+      // 要求元が分からない時も止める側（enabled:false）だけは受ける（見分けが壊れた時の退き先）
+      id: "A28", method: "POST", path: /^\/api\/discord$/, level: 2, only: "socket", marked: true, unknownOk: true,
+      handle: async (req) => {
+        keys(req.body, ["enabled"]);
+        if (typeof req.body.enabled !== "boolean") bad("enabled は真偽値");
+        const enabled = req.body.enabled;
+        if (enabled && req.origin?.kind === "unknown") throw new CoreError(403, "origin_unknown", "要求元を確かめられなかったので、開ける側は受けない（止める側は受ける）");
+        const unknown = req.origin?.kind === "unknown";
+        // 要求元が分からない止める側は、既に off なら何もしない（audit も systemctl も無し）
+        if (unknown && !discordEnabled(ctx)) return ok({ enabled, stopped: [], failed: [] });
+        setDiscordEnabled(ctx, enabled, actorOf(req), unknown ? { origin: "unknown" } : {});
+        const units = enabled ? { stopped: [], failed: [] } : await d.doors.stop();
+        return ok({ enabled, stopped: units.stopped, failed: units.failed });
       },
     },
 
