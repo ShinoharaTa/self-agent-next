@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
+import type { PeerOrigin } from "../../src/os/peer.ts";
 import type { FakeStep } from "../../src/runtime/fake.ts";
 import { USAGE } from "../helpers/harness.ts";
 import { startApp, until, type App } from "../http/app.ts";
@@ -62,6 +63,32 @@ test("本物の Server: 印つきの approve は届かず、承認は待った�
   // 読む命令は印が在っても通る
   assert.equal((await san(app, ["--json", "inbox"], { extraEnv: { SAN_TURN: "t_child" } })).code, 0);
 
+  assert.equal((await san(app, ["approve", aid])).code, 0);
+});
+
+test("要求元（#50）: Server が基盤の子・確かめられないと断った 403 も終了コード 3。文で分かる", async () => {
+  const o = { current: { kind: "outside" } as PeerOrigin };
+  app = await startApp({ turns: [PUSH] }, { boot: { peer: async () => o.current } });
+  const dir = join(app.workDir, "p");
+  mkdirSync(dir, { recursive: true });
+  assert.equal((await san(app, ["project", "add", "p", dir])).code, 0);
+  assert.equal((await san(app, ["session", "new", "p", "-m", "push"])).code, 0);
+  await until(async () => (await san(app!, ["--json", "inbox"])).json.waiting.length === 1, "承認待ち");
+  const aid = (await san(app, ["--json", "inbox"])).json.waiting[0].approval.id as string;
+
+  o.current = { kind: "unknown", reason: "ss が無い" };
+  const r = await san(app, ["approve", aid]);
+  assert.equal(r.code, 3);
+  assert.match(r.err.join("\n"), /要求元を確かめられなかった/);
+  const j = await san(app, ["--json", "device", "list"]);
+  assert.equal(j.code, 3);
+  assert.equal(JSON.parse(j.err[0]!).error.code, "origin_unknown");
+  o.current = { kind: "turn", unit: "san-sv1-t1.scope" };
+  const t = await san(app, ["approve", aid]);
+  assert.equal(t.code, 3);
+  assert.match(t.err.join("\n"), /scope の中/);
+  assert.equal((await san(app, ["--json", "inbox"])).code, 0);
+  o.current = { kind: "outside" };
   assert.equal((await san(app, ["approve", aid])).code, 0);
 });
 

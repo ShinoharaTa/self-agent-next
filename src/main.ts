@@ -20,6 +20,7 @@ import { systemClock } from "./lib/clock.ts";
 import { newId } from "./lib/id.ts";
 import { startSigninWatch, type SigninDeps, type SigninWatch } from "./notify/signin.ts";
 import { startWebhook, type Webhook, type WebhookDeps } from "./notify/webhook.ts";
+import type { PeerCheck } from "./os/peer.ts";
 import { SystemdScopes } from "./os/scope.ts";
 import { resolvePaths, type Paths } from "./paths.ts";
 import type { Bus, Clock, Scopes } from "./ports.ts";
@@ -78,6 +79,7 @@ export type BootOptions = {
   clock?: Clock;
   port?: number;             // 設定の port の上書き（テストは 0 = 空きを OS に任せる）
   pingMs?: number;
+  peer?: PeerCheck | null;   // ソケットの相手の見分け（既定は OS で決める。src/os/peer.ts）
   webDir?: string;
   signal?: AbortSignal;      // 起動の途中で止める（SIGTERM・SIGINT）。止まったら掴んだ物を放して投げる
 };
@@ -222,7 +224,7 @@ export async function boot(o: BootOptions = {}): Promise<Running> {
     const http = (stops.http = await make.http({
       ctx, bus, core, gate, config, bootId, bootAt, version: version(), signin: () => watch.status(),
       places: { home, dataDir: paths.dataDir, configDir: dirname(paths.config) }, ruleEnv, webDir: o.webDir ?? WEB_DIR,
-    }, { port, socketPath: paths.socket, ...(o.pingMs ? { pingMs: o.pingMs } : {}) }));
+    }, { port, socketPath: paths.socket, ...(o.pingMs ? { pingMs: o.pingMs } : {}), ...(o.peer !== undefined ? { peer: o.peer } : {}) }));
     check();
     return { http, ctx, bus, core, gate, bootId, paths, config, close };
   } catch (e) {
