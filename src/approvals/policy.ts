@@ -24,6 +24,8 @@ const TAILS: string[][] = [
   ["delete-x"], ["terminate-x"], ["remove-x"], ["s3", "rm", "x"], ["s3", "rb", "x"], ["rm", "x"], ["rb", "x"], ["remove", "x"], ["x:delete"],
   ["destroy"], ["apply", "-destroy"], ["-destroy"], ["down"], ["uninstall", "x"], ["del", "x"], ["un", "x"], ["unpublish"],
   ["volume", "rm", "x"], ["system", "prune"], ["prune", "-a"],
+  ["purge-x"], ["deregister-x"], ["batch-delete-x"], ["schedule-key-deletion"], ["sync", "--delete"], ["--delete"], ["purge", "x"], ["down", "-v"],
+  ["--delete-branch"], ["x-delete"], ["graphql", "-f", "query=mutation{deleteX}"], ["state", "rm", "x"], ["workspace", "delete", "x"],
 ];
 
 function mustOf(command: string, env: RuleEnv): boolean {

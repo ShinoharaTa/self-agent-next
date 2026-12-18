@@ -6,10 +6,10 @@ import { type Dirent, existsSync, lstatSync, readdirSync, readlinkSync, realpath
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { Policy } from "../ports.ts";
 
-export type MustRule = "remote_destroy" | "vcs" | "deploy" | "priv" | "listen" | "outside" | "guard" | "secret" | "exec" | "self" | "destroy" | "opaque";
-// 表（§5.3）の順。複数に当たったら、先の物を rule にする（danger はどれか 1 つでも在れば付く）。
-// remote_destroy はカードに残す型（discord.md §3.2）なので先頭に置き、deploy・vcs と重なっても型の名前に出す
-export const MUST_ORDER: MustRule[] = ["remote_destroy", "vcs", "deploy", "priv", "listen", "outside", "guard", "secret", "exec", "self", "destroy", "opaque"];
+export type MustRule = "remote_destroy" | "self" | "secret" | "vcs" | "deploy" | "priv" | "listen" | "outside" | "guard" | "exec" | "destroy" | "opaque";
+// 表（§5.3）の順。複数に当たったら、先の物を rule にする（表示用。danger はどれか 1 つでも在れば付く）。当たった型の全部は Verdict.kinds。
+// カードに残す型（remote_destroy・self・secret。discord.md §3.2）を先頭に置き、ほかの型と重なっても型の名前に出す
+export const MUST_ORDER: MustRule[] = ["remote_destroy", "self", "secret", "vcs", "deploy", "priv", "listen", "outside", "guard", "exec", "destroy", "opaque"];
 
 // 判定に要る置き場と待ち受け。表はコードの定数で、ここには場所だけを渡す（§5.5 の 1）。
 export type RuleEnv = {
@@ -23,15 +23,16 @@ export type RuleEnv = {
 
 // ask=false は通す。must は (1) に当たった（policy でも外せない）。rule は当たった型の名前（approvals.rule）。
 // 通すときの rule: read・edit・bash-read・policy。(4) で訊くときは "default"、質問は gate が "question" を付ける。
-export type Verdict = { ask: boolean; must: boolean; rule: string; danger: boolean };
+// kinds は当たった必ず訊く型の全部（MUST_ORDER の順。通す・既定で訊くときは空）。D5b はこれで「カードに残す型のどれかが在るか」を見る。
+export type Verdict = { ask: boolean; must: boolean; rule: string; danger: boolean; kinds: MustRule[] };
 
 // ---- Bash を切る（§5.2 の 1）----
 
 // 語。uq は text と同じ長さで、クォートや展開の中の字を \0 にした物（グロブ・ブレース・チルダ・代入はこれで見る）。
 export type Word = { text: string; uq: string; quoted: boolean; lit: boolean; env?: boolean; pwd?: boolean };
 // lit=false は $X・$(…)・バッククォートを含む。env は環境変数の展開（$X・${…}・$$ など）を含む。pwd は $PWD を置き換えた
-type Redir = { op: string; target: Word };
-export type Seg = { words: Word[]; redirs: Redir[] };
+type Redir = { op: string; target: Word; body?: string };   // body はヒアドキュメントの中身
+export type Seg = { words: Word[]; redirs: Redir[]; pipeIn?: boolean };   // pipeIn は前の区切りから | で受ける
 
 class Opaque extends Error {}
 function opaque(why: string): never {
@@ -86,7 +87,7 @@ function parseInto(src: string, depth: number, out: Seg[], vars: Vars | null): v
   let seg: Seg = { words: [], redirs: [] };
   let w: Word | null = null;
   let redirOp: string | null = null;
-  const heredocs: { delim: string; strip: boolean; quoted: boolean }[] = [];
+  const heredocs: { delim: string; strip: boolean; quoted: boolean; redir: Redir }[] = [];
 
   const start = (): Word => (w ??= { text: "", uq: "", quoted: false, lit: true });
   const add = (ch: string, quoted: boolean): void => {
@@ -108,9 +109,10 @@ function parseInto(src: string, depth: number, out: Seg[], vars: Vars | null): v
     if (redirOp) {
       if (redirOp === "<<" || redirOp === "<<-") {
         if (!word.lit) opaque("ヒアドキュメントの区切りが読めない");
-        heredocs.push({ delim: word.text, strip: redirOp === "<<-", quoted: word.quoted });
       }
-      seg.redirs.push({ op: redirOp, target: word });
+      const redir: Redir = { op: redirOp, target: word };
+      if (redirOp === "<<" || redirOp === "<<-") heredocs.push({ delim: word.text, strip: redirOp === "<<-", quoted: word.quoted, redir });
+      seg.redirs.push(redir);
       redirOp = null;
     } else {
       seg.words.push(word);
@@ -195,6 +197,7 @@ function parseInto(src: string, depth: number, out: Seg[], vars: Vars | null): v
         body += line + "\n";
       }
       if (!hd.quoted && /[$`]/.test(body)) opaque("ヒアドキュメントの中に展開");
+      hd.redir.body = body;
     }
     heredocs.length = 0;
     return i;
@@ -229,7 +232,10 @@ function parseInto(src: string, depth: number, out: Seg[], vars: Vars | null): v
       endSeg(); i += src[i + 1] === "&" ? 2 : 1; continue;
     }
     if (c === "|") {
-      endSeg(); i += src[i + 1] === "|" || src[i + 1] === "&" ? 2 : 1; continue;
+      const pipe = src[i + 1] !== "|";
+      endSeg(); i += src[i + 1] === "|" || src[i + 1] === "&" ? 2 : 1;
+      if (pipe) seg.pipeIn = true;
+      continue;
     }
     if (c === "<" || c === ">") {
       if (src[i + 1] === "(") {   // <(…)・>(…)
@@ -776,6 +782,7 @@ type State = {
   items: string[][];                  // policy.bash_allow を読んだ物
   editInCwd: boolean;
   words: number;
+  chain: string[];                    // | で繋がった前の区切りの語（通信する命令・解釈系へ流す形の Discord の検査）
 };
 
 function hit(acc: Acc, rule: MustRule, danger = false): void {
@@ -939,25 +946,61 @@ function isSqlDestroy(t: string): boolean {
   return /\bdrop\s{1,64}(table|database|schema|index|view|trigger|user|role|column|if)\b/i.test(t) || /\btruncate\s{1,64}(table\s{1,64})?[A-Za-z_"`]/i.test(t);
 }
 
-// Discord のホスト（discord.md §3.2。コードの定数）。下位（ptb.・canary.・gateway.）も。語の中のどこに在っても当てる（self）
+// Discord のホスト（discord.md §3.2。コードの定数）。下位（ptb.・canary.・gateway.）も。大小・末尾の点・ポートを問わない（self）
 const DISCORD_HOSTS = ["discord.com", "discordapp.com", "discord.gg"];
 const DISCORD_HOST_RE = new RegExp(`(^|[^A-Za-z0-9-])([A-Za-z0-9-]+\\.)*(${DISCORD_HOSTS.map((h) => h.replace(/\./g, "\\.")).join("|")})(?![A-Za-z0-9-])`, "i");
-function touchesDiscord(t: string): boolean {
-  return DISCORD_HOST_RE.test(t);
+const MAX_SCAN = 64 * 1024;   // 粗く読む文字列の長さ（超えた分は見ない。判定の入力は MAX_INPUT で既に切っている）
+// 文字列の中に Discord のホストが在るか。%xx の復号・全角（NFKC）・URL として読んだホスト（。や \ の扱い）でも見る
+function touchesDiscord(raw: string): boolean {
+  const t = raw.length > MAX_SCAN ? raw.slice(0, MAX_SCAN) : raw;
+  const forms = [t, t.normalize("NFKC")];
+  try { forms.push(decodeURIComponent(t)); } catch { forms.push(t.replace(/%([0-9a-f]{2})/gi, (_, h: string) => String.fromCharCode(parseInt(h, 16)))); }
+  if (forms.some((f) => DISCORD_HOST_RE.test(f))) return true;
+  for (const m of t.matchAll(/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s'"<>]+/g)) {
+    try {
+      if (DISCORD_HOST_RE.test(new URL(m[0]).hostname)) return true;
+    } catch { /* 読めない URL は上の文字列の検査だけ */ }
+  }
+  return false;
 }
+// URL のホストが Discord のホストか（WebFetch。読めない URL は文字列のまま見る）。
+function isDiscordUrl(url: string): boolean {
+  try {
+    return touchesDiscord(new URL(url).hostname);
+  } catch {
+    return touchesDiscord(url);
+  }
+}
+// 通信する命令（引数に Discord のホストが在れば self）・解釈系（語の全部と、渡す本文）
+const NET_CMDS = ["curl", "wget", "http", "https", "xh", "xhs", "nc", "ncat", "netcat", "socat", "ssh", "scp", "sftp", "websocat", "wscat", "telnet", "openssl",
+  "aria2c", "lftp", "ftp"];
+const INTERP_CMDS = ["node", "nodejs", "python", "python2", "python3", "perl", "ruby", "php", "deno", "bun", "lua", "Rscript", "osascript"];
 
 // ---- 外のサービスの取り返しのつかない操作（remote_destroy。discord.md §3.2）----
 
-// MCP の道具の名前の語（tool の部分を _・-・大文字の境で切った語のどれかが一致すれば当てる）
+// MCP の道具の名前の語（tool の部分を語に切り、語がこれと一致するか、これで始まるか終われば当てる。un で始まる語は除く）
 const REMOTE_DESTROY_WORDS = ["delete", "remove", "destroy", "drop", "purge", "terminate", "revoke", "wipe", "erase", "uninstall", "truncate"];
-// mcp__<server>__<tool> の tool の部分を語に切る（英数字でない字・大文字の境。DELETEItem → delete・item）
+// mcp__<server>__<tool> の tool の部分を語に切る（英数字でない字・大文字の境。全角は NFKC で直す。DELETEItem → delete・item）
 function toolWords(tool: string): string[] {
   const at = tool.indexOf("__", 5);
-  const name = at < 0 ? tool.slice(5) : tool.slice(at + 2);
-  return (name.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+/g) ?? []).map((x) => x.toLowerCase());
+  const name = (at < 0 ? tool.slice(5) : tool.slice(at + 2)).normalize("NFKC");
+  const camel = (name.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+/g) ?? []).map((x) => x.toLowerCase());
+  const plain = name.toLowerCase().split(/[^a-z0-9]+/).filter((x) => x !== "");   // 大小の混ざり（dELETE・DELETEs）は大小の境で切らずにも見る
+  return [...camel, ...plain];
+}
+function isDestroyWord(w: string): boolean {
+  if (REMOTE_DESTROY_WORDS.includes(w)) return true;
+  if (w.startsWith("un") && !w.startsWith("uninstall")) return false;   // undelete・undrop
+  return REMOTE_DESTROY_WORDS.some((x) => w.startsWith(x) || w.endsWith(x));   // deleteall・batchdelete・softdelete・dropdb
 }
 function mcpRemoteDestroy(tool: string): boolean {
-  return toolWords(tool).some((w) => REMOTE_DESTROY_WORDS.includes(w));
+  return toolWords(tool).some(isDestroyWord);
+}
+// MCP の入力: 最上位の文字列の値が語の一覧と一致（{action:"delete"}）・HTTP の方法の鍵が DELETE
+const METHOD_KEYS = ["method", "http_method", "httpmethod", "verb", "request_method"];
+function mcpInputRemoteDestroy(input: Record<string, unknown>, all: { key: string; value: string }[]): boolean {
+  if (Object.values(input).some((v) => typeof v === "string" && REMOTE_DESTROY_WORDS.includes(v.trim().toLowerCase()))) return true;
+  return all.some(({ key, value }) => METHOD_KEYS.includes(key.toLowerCase()) && value.trim().toUpperCase() === "DELETE");
 }
 
 // 大域オプションの値（vals）を飛ばした位置引数と、最初の depth 個の位置引数より前に、値を取るか分からないオプション（= の無い知らない物）が在ったか
@@ -973,19 +1016,31 @@ function leadWords(texts: string[], vals: string[], flags: string[], depth: numb
   }
   return { pos, unsure };
 }
-// HTTP の方法が DELETE か（-X DELETE・-XDELETE・--request DELETE・--request=DELETE・--method DELETE・--method=DELETE）
-function methodDelete(texts: string[], short: string | null, long: string[]): boolean {
-  return texts.some((t, k) => {
+// HTTP の方法の値（-X DELETE・-XDELETE・--request DELETE・--request=DELETE・--method DELETE・--method=DELETE）。束の中の -X も
+function methodsOf(texts: string[], short: string | null, long: string[]): string[] {
+  const out: string[] = [];
+  texts.forEach((t, k) => {
     let v: string | undefined;
     const name = t.split("=")[0]!;
     if (t.startsWith("--") && long.some((l) => longIs(name, l))) v = t.includes("=") ? t.slice(t.indexOf("=") + 1) : texts[k + 1];
-    else if (short && /^-[^-]/.test(t) && t.includes(short)) {   // 束の中の -X（-sX DELETE・-sXDELETE）。前の字が値を取る物でも当てる側に倒す
+    else if (short && /^-[^-]/.test(t) && t.includes(short)) {   // 前の字が値を取る物（-oXfile）でも当てる側に倒す
       const at = t.indexOf(short);
       v = at < t.length - 1 ? t.slice(at + 1) : texts[k + 1];
     }
-    return v !== undefined && v.toUpperCase() === "DELETE";
+    if (v !== undefined) out.push(v.toUpperCase());
+  });
+  return out;
+}
+// URL の道（パス）の語に語の一覧が在るか（curl -X POST https://x/items/1/delete）
+function urlPathHasDestroy(texts: string[]): boolean {
+  return texts.some((t) => {
+    if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(t)) return false;
+    let path: string;
+    try { path = new URL(t).pathname; } catch { path = t.replace(/^[^:]+:\/\/[^/]*/, ""); }
+    return (path.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+/g) ?? []).some((w) => REMOTE_DESTROY_WORDS.includes(w.toLowerCase()));
   });
 }
+const CURL_DATA = ["-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json", "-F", "--form", "--form-string", "-T", "--upload-file"];
 const KUBECTL_VALS = ["-n", "--namespace", "--context", "--cluster", "--kubeconfig", "-s", "--server", "--user", "--token", "--as", "--as-group", "--as-uid",
   "--request-timeout", "--certificate-authority", "--client-certificate", "--client-key", "--cache-dir", "--tls-server-name", "-v", "--v", "--log-file", "--profile", "--profile-output"];
 const KUBECTL_FLAGS = ["--insecure-skip-tls-verify", "--match-server-version", "--warnings-as-errors", "--disable-compression"];
@@ -995,31 +1050,55 @@ const AWS_VALS = ["--profile", "--region", "--output", "--endpoint-url", "--quer
 const AWS_FLAGS = ["--debug", "--no-verify-ssl", "--no-paginate", "--no-sign-request", "--no-cli-pager", "--cli-auto-prompt", "--no-cli-auto-prompt"];
 const PULUMI_VALS = ["-C", "--cwd", "-s", "--stack", "--color", "--tracing", "--logflow", "-v", "--verbose"];
 const CDK_VALS = ["-a", "--app", "-c", "--context", "-p", "--plugin", "--profile", "-r", "--role-arn", "-o", "--output", "--ca-bundle-path", "--proxy"];
+const DOCKER_VALS = ["-H", "--host", "--context", "-c", "--config", "-l", "--log-level"];
 // 削除を副コマンドの語（: で区切った一節も。heroku apps:destroy・netlify sites:delete）で受ける SaaS の CLI
 const SAAS_CMDS = ["fly", "flyctl", "vercel", "heroku", "supabase", "netlify", "wrangler"];
 const SAAS_WORDS = ["destroy", "remove", "delete", "rm"];
+const TF_CMDS = ["terraform", "tofu", "terragrunt"];
+// 表の命令の名前（opaque の粗い読みで使う）
+const REMOTE_CMDS = ["gh", "curl", "wget", "http", "https", "xh", "xhs", "aws", "gcloud", "az", "kubectl", "helm", ...TF_CMDS, "pulumi", "cdk", "docker", "docker-compose",
+  "npm", "pnpm", "yarn", ...SAAS_CMDS];
 
-// name は剥がした後の名前、texts はその後ろの語。sub・sub2 は大域オプションを飛ばした位置引数（gh・docker・npm）
-function cliRemoteDestroy(name: string, texts: string[], sub: string | undefined, sub2: string | undefined, pos: string[]): boolean {
+// name は剥がした後の名前、texts はその後ろの語（大域オプションも含む）
+function cliRemoteDestroy(name: string, texts: string[]): boolean {
   switch (name) {
-    case "gh":
-      // gh <組> delete（repo・release・secret・variable・label・gist・codespace・run・cache・issue など）・release delete-asset・repo deploy-key|autolink delete
-      return sub2 === "delete" || sub2 === "delete-asset" || (sub === "repo" && (sub2 === "deploy-key" || sub2 === "autolink") && pos[2] === "delete")
-        || (sub === "api" && methodDelete(texts, "X", ["method"]));
-    case "curl": return methodDelete(texts, "X", ["request"]);
-    case "wget": return methodDelete(texts, null, ["method"]);
-    case "http": case "https": case "xh": case "xhs": {   // HTTPie・xh: 最初の位置引数が方法
-      const p = positional(texts);
-      return p[0]?.toUpperCase() === "DELETE";
+    case "gh": {
+      const p = positional(texts, ["-R", "--repo"]);
+      const [sub, sub2] = p;
+      if (sub === "api") {
+        if (methodsOf(texts, "X", ["method"]).includes("DELETE")) return true;
+        // graphql の本文の mutation の最初の field が delete・remove・archive で始まる
+        return p.includes("graphql") && /\bmutation\b[^{]*\{\s*(delete|remove|archive)/i.test(texts.join(" "));
+      }
+      // gh <組> delete（repo・release・secret・variable・label・gist・codespace・run・cache・issue など）・release delete-asset・project item-delete
+      return sub2 === "delete" || sub2 === "delete-asset" || (sub === "project" && sub2 !== undefined && sub2.endsWith("-delete"))
+        || ((sub === "secret" || sub === "variable") && sub2 === "remove")
+        || (sub === "repo" && (sub2 === "deploy-key" || sub2 === "autolink") && p[2] === "delete")
+        || (sub === "pr" && sub2 === "close" && texts.some((t) => longIs(t, "delete-branch") || shortHas(t, "d")));
     }
+    case "curl": {
+      const m = methodsOf(texts, "X", ["request"]);
+      if (m.includes("DELETE")) return true;
+      const writes = m.some((x) => x !== "GET" && x !== "HEAD") || texts.some((t) => CURL_DATA.includes(t.split("=")[0]!) || /^-[dFT]./.test(t));
+      return writes && urlPathHasDestroy(texts);
+    }
+    case "wget": return methodsOf(texts, null, ["method"]).includes("DELETE");
+    case "http": case "https": case "xh": case "xhs":   // HTTPie・xh: 位置引数のどこかの DELETE（-a a:b DELETE url）
+      return positional(texts).some((t) => t.toUpperCase() === "DELETE");
     case "aws": {
       const r = leadWords(texts, AWS_VALS, AWS_FLAGS, 2);
-      const op = (t: string | undefined): boolean => t !== undefined && /^(delete|terminate|remove)-/.test(t);
-      const s3 = (k: number): boolean => r.pos[k] === "s3" && ["rm", "rb"].includes(r.pos[k + 1] ?? "");
+      const op = (t: string | undefined): boolean => t !== undefined
+        && (/^(delete|terminate|remove|deregister|purge|batch-delete)-/.test(t) || t === "schedule-key-deletion");
+      const s3 = (k: number): boolean => r.pos[k] === "s3"
+        && (["rm", "rb"].includes(r.pos[k + 1] ?? "") || (r.pos[k + 1] === "sync" && texts.some((t) => t === "--delete")));
       return op(r.pos[1]) || s3(0) || (r.unsure && r.pos.some((t, k) => op(t) || s3(k)));
     }
-    case "gcloud": case "az":   // 組の深さが決まらないので、位置引数のどこかに delete
-      return positional(texts).includes("delete");
+    case "gcloud": {   // 組の深さが決まらないので、位置引数のどこかに delete・destroy・storage … rm
+      const p = positional(texts);
+      return p.includes("delete") || p.includes("destroy") || (p.includes("storage") && p.slice(p.indexOf("storage") + 1).includes("rm"));
+    }
+    case "az":
+      return positional(texts).some((t) => t === "delete" || t.startsWith("delete-") || t === "purge");
     case "kubectl": {
       const r = leadWords(texts, KUBECTL_VALS, KUBECTL_FLAGS, 1);
       return r.pos[0] === "delete" || (r.unsure && r.pos.includes("delete"));
@@ -1029,23 +1108,72 @@ function cliRemoteDestroy(name: string, texts: string[], sub: string | undefined
       const del = ["uninstall", "delete", "del", "un"];
       return del.includes(r.pos[0] ?? "") || (r.unsure && r.pos.some((t) => del.includes(t)));
     }
-    case "terraform": {   // 大域オプションは -chdir=x の形だけ
-      const p = positional(texts);
-      return p[0] === "destroy" || (p[0] === "apply" && texts.some((t) => t === "-destroy" || t === "--destroy"));
+    case "terraform": case "tofu": case "terragrunt": {   // 大域オプションは -chdir=x の形だけ
+      let p = positional(texts);
+      if (name === "terragrunt" && (p[0] === "run-all" || p[0] === "run")) p = p.slice(1);
+      return p[0] === "destroy" || (p[0] === "apply" && texts.some((t) => t === "-destroy" || t === "--destroy"))
+        || (p[0] === "state" && p[1] === "rm") || (p[0] === "workspace" && p[1] === "delete");
     }
     case "pulumi": case "cdk": {
       const r = leadWords(texts, name === "pulumi" ? PULUMI_VALS : CDK_VALS, [], 1);
       const del = name === "pulumi" ? ["destroy", "down"] : ["destroy"];
       return del.includes(r.pos[0] ?? "") || (r.unsure && r.pos.some((t) => del.includes(t)));
     }
-    case "docker":
-      return (sub === "volume" && (sub2 === "rm" || sub2 === "remove")) || (sub === "system" && sub2 === "prune")
-        || (sub === "image" && sub2 === "prune" && texts.some((t) => longIs(t, "all") || shortHas(t, "a")));
+    case "docker": {
+      const [sub, sub2] = positional(texts, DOCKER_VALS);
+      const volumes = texts.some((t) => t === "-v" || longIs(t, "volumes") || /^-[^-]*v/.test(t));
+      return (sub === "volume" && (sub2 === "rm" || sub2 === "remove" || sub2 === "prune")) || (sub === "system" && sub2 === "prune")
+        || (sub === "image" && sub2 === "prune" && texts.some((t) => longIs(t, "all") || shortHas(t, "a")))
+        || (sub === "compose" && positional(texts, [...DOCKER_VALS, "-f", "--file", "-p", "--project-name", "--env-file", "--profile"]).includes("down") && volumes);
+    }
+    case "docker-compose":
+      return positional(texts, ["-f", "--file", "-p", "--project-name", "--env-file", "--profile"]).includes("down")
+        && texts.some((t) => t === "-v" || longIs(t, "volumes") || /^-[^-]*v/.test(t));
     case "npm": case "pnpm": case "yarn":
-      return sub === "unpublish";
+      return positional(texts, ["--prefix", "-w", "--workspace", "-C", "--dir", "--filter", "-F", "--cwd"])[0] === "unpublish";
   }
   if (SAAS_CMDS.includes(name)) return positional(texts).some((t) => t.split(":").some((x) => SAAS_WORDS.includes(x)));
   return false;
+}
+
+// パッケージを走らせる包み（npx・bunx・pnpm exec|dlx|<bin>・yarn dlx|<bin>・npm exec|x・uvx・pipx run）の中の命令の語。無ければ null
+const PKG_BINS: Record<string, string> = { "aws-cdk": "cdk", awscli: "aws", "netlify-cli": "netlify", "firebase-tools": "firebase", "@pulumi/pulumi": "pulumi" };
+const RUNNER_VALS = ["-p", "--package", "--from", "--with", "--python", "--spec", "--prefix", "-w", "--workspace", "-C", "--dir", "--filter", "-F", "--cwd"];
+function runnerInner(name: string, texts: string[]): string[] | null {
+  let i = 0;
+  const skip = (): void => {
+    while (i < texts.length && texts[i]!.startsWith("-") && texts[i] !== "--") i += RUNNER_VALS.includes(texts[i]!) ? 2 : 1;
+    if (texts[i] === "--") i++;
+  };
+  skip();
+  if (name === "npx" || name === "bunx" || name === "uvx") { /* 次の語が命令 */ }
+  else if (name === "pipx") { if (texts[i] !== "run") return null; i++; skip(); }
+  else if (name === "npm") { if (texts[i] !== "exec" && texts[i] !== "x") return null; i++; skip(); }
+  else if (name === "pnpm" || name === "yarn") { if (texts[i] === "exec" || texts[i] === "dlx") { i++; skip(); } }
+  else return null;
+  if (i >= texts.length) return null;
+  const pkg = texts[i]!.replace(/(.)@[^/]*$/, "$1");   // 版を外す（wrangler@3・@scope/x@1）
+  const bin = PKG_BINS[pkg] ?? basename(pkg);
+  return [bin, ...texts.slice(i + 1)];
+}
+
+// ---- 読めない（opaque）時の粗い読み。当たり過ぎてよい（カードが増えるだけ）----
+const COARSE_DESTROY = /(^|[^A-Za-z0-9])(delete|destroy|remove|rm|rb|uninstall|unpublish|prune|purge|del|down|terminate|deregister)([^A-Za-z]|$)/i;
+const COARSE_SELF = /(^|[^A-Za-z0-9_.-])(systemd-run|systemctl|busctl|dbus-send|gdbus|qdbus|loginctl|machinectl|run0|nsenter|unshare|cgexec|socat|ssh)([^A-Za-z0-9_-]|$)|\/run\/user\/\d+\/(bus|systemd)|\bsan(\.ts)?\s+(approve|deny|answer|project|device)\b|\bclaude\s+(mcp|plugin|plugins|config|install|update|setup-token|login|logout)\b/;
+const COARSE_DANGER = [/(^|[^A-Za-z0-9_-])rm\s+([^;&|\n]*\s)?(-[A-Za-z]*[rR]|--recursive)/, /git\s+push\b[^;&|\n]*(\s--force|\s--delete|\s--mirror|\s-[A-Za-z]*[fd]\b|\s\+|\s:)/,
+  /reset\s+--hard/, /git\s+clean\s+[^;&|\n]*-[A-Za-z]*f/, /\bsudo\b/, /\bgh\s+repo\s+delete\b/, /\s-delete\b/, /\bbranch\s+-[A-Za-z]*D/];
+function coarse(raw: string, st: State): void {
+  const t = raw.length > MAX_SCAN ? raw.slice(0, MAX_SCAN) : raw;
+  for (const name of REMOTE_CMDS) {
+    const re = new RegExp(`(^|[^A-Za-z0-9_.-])${name.replace(/[-.]/g, "\\$&")}(?![A-Za-z0-9_-])`, "g");
+    for (const m of t.matchAll(re)) {
+      if (COARSE_DESTROY.test(t.slice(m.index + m[0].length, m.index + m[0].length + 200))) { hit(st.acc, "remote_destroy"); break; }
+    }
+  }
+  if (touchesDiscord(t) || COARSE_SELF.test(t) || st.at.selfDirs.some((d) => t.includes(d)) || st.at.sockDirs.some((d) => t.includes(d))
+    || touchesSelf(t.split(/\s+/), st.at.port)) hit(st.acc, "self");
+  if (SECRET_TOKENS.some((x) => t.includes(x)) || HOME_SECRETS.some((x) => t.includes(x)) || t.includes("/proc/") || st.at.secrets.some((d) => t.includes(d))) hit(st.acc, "secret");
+  if (COARSE_DANGER.some((re) => re.test(t)) || isSqlDestroy(t.slice(0, MAX_COMMAND))) st.acc.danger = true;
 }
 
 // 自分の待ち受けを指す形（:8810・ホスト名とポートの語）。
@@ -1454,6 +1582,9 @@ function sedSafe(script: string): boolean {
 // 区切りを 1 つ読む。通せる形なら true（must は st.acc に足す）。
 function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   const acc = st.acc;
+  const segTexts = [...seg.words.map((w) => w.text), ...seg.redirs.map((r) => r.body ?? r.target.text)];
+  const prevChain = seg.pipeIn ? st.chain : [];
+  st.chain = [...prevChain, ...segTexts];
   st.words += seg.words.length + seg.redirs.length;
   if (st.words > MAX_WORDS) opaque("語が多い");
   let ws = seg.words;
@@ -1481,7 +1612,6 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     }
   }
   if (touchesSelf(ws.map((w) => w.text), st.at.port)) hit(acc, "self");
-  if (ws.some((w) => touchesDiscord(w.text))) hit(acc, "self");   // Discord へ直に送る道（discord.md §3.2・§4）
   if ([...ws, ...seg.redirs.map((r) => r.target)].some((w) => touchesBus(w.text, st.at))) hit(acc, "self");
 
   let redirOk = true;
@@ -1532,6 +1662,13 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   const args = ws.slice(1);
   const texts = args.map((w) => w.text);
   const nonLit = args.some((w) => !w.lit && !(isAssign(w) && TAINT_CMDS.includes(name)));
+  // Discord へ直に送る道（discord.md §3.2・§4）: 通信する命令の引数・解釈系とシェルの語と本文（-c・-e・ヒアドキュメント）・| でそれらへ流す前の語
+  if ((NET_CMDS.includes(name) || INTERP_CMDS.includes(name) || SHELLS.includes(name) || name === "eval" || (name === "gh" && texts.includes("api")))
+    && [...segTexts, ...prevChain].some(touchesDiscord)) hit(acc, "self");
+  // 外のサービスの削除（表の命令と、パッケージを走らせる包みの中の命令）
+  if (cliRemoteDestroy(name, texts)) hit(acc, "remote_destroy");
+  const inner = runnerInner(name, texts);
+  if (inner && cliRemoteDestroy(inner[0]!, inner.slice(1))) hit(acc, "remote_destroy");
   if (xargs && !XARGS_OK.includes(name)) opaque(`xargs の先の ${name} は標準入力で中身が変わる`);
   if (nonLit && (SUBCMD_CMDS.includes(name) || WRITE_CMDS.includes(name) || SHELLS.includes(name) || name === "eval")) opaque("語が変数や展開");
 
@@ -1583,7 +1720,6 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   let notPass = false;
 
   // 副コマンドで配る・消す（その語を副コマンドとして取る命令だけ）
-  if (cliRemoteDestroy(name, texts, sub, sub2, pos)) hit(acc, "remote_destroy");
   const dsubs = DEPLOY_SUBS[name];
   if (dsubs && sub !== undefined && (dsubs.includes(sub) || sub.startsWith("deploy:"))) hit(acc, "deploy");
   if (name === "vercel" && (sub === undefined || texts.some((t) => longIs(t, "prod")))) hit(acc, "deploy");
@@ -1810,7 +1946,10 @@ function policyInstall(norm: string[]): boolean {
 
 function reparse(src: string, st: State, depth: number): void {
   if (depth + 1 > MAX_DEPTH) opaque("入れ子が深い");
+  const chain = st.chain;
+  st.chain = [];
   for (const seg of parseBash(src, depth + 1, st.vars)) analyzeSeg(seg, st, depth + 1);
+  st.chain = chain;
 }
 
 // policy.bash_allow の 1 項目を、読んだ後の語の並びにする。1 つの命令の直書きの語だけでなければ null。
@@ -1831,6 +1970,7 @@ export function policyWords(item: string): string[] | null {
 function analyzeBash(command: string, st: State): boolean {
   let all = true;
   let any = false;
+  st.chain = [];
   try {
     if (command.length > MAX_COMMAND) opaque("命令が長い");
     for (const seg of parseBash(command, 0, st.vars)) {
@@ -1840,6 +1980,7 @@ function analyzeBash(command: string, st: State): boolean {
   } catch (e) {
     if (!(e instanceof Opaque)) throw e;
     hit(st.acc, "opaque");
+    coarse(command, st);   // 読めない形の中の remote_destroy・self・secret と危険の印は、生の文字列を粗く見て足す
     return false;
   }
   return any && all && !st.acc.taint;
@@ -1856,7 +1997,9 @@ export function isBlanketTool(name: string): boolean {
 }
 const SECRET_TOKENS = [".env", ".ssh", ".gnupg", ".aws", ".netrc", ".npmrc", ".git-credentials", ".docker", ".kube", ".config/gh", ".codex", ".credentials", "id_", ".pem", ".key", "environ"];
 // mcp の道具の入力で、命令を受けていそうな鍵
-const COMMAND_KEYS = ["command", "cmd", "script", "shell", "bash", "exec"];
+const COMMAND_KEYS = ["command", "cmd", "script", "shell", "bash", "exec", "cli_command", "command_line", "commandline"];
+// 値が表の命令（remote_destroy の CLI）で始まる物も命令として読む（{cli_command} 以外の鍵で渡す道具）
+const TABLE_CMD_HEAD = new RegExp(`^\\s*(\\S*/)?(${REMOTE_CMDS.map((n) => n.replace(/[-.]/g, "\\$&")).join("|")})(\\s|$)`);
 
 function isReadTool(tool: string): boolean {
   return READ_TOOLS.includes(tool) || tool.startsWith("Task");
@@ -1908,23 +2051,14 @@ function isLocalUrl(url: string, port: number): boolean {
     || /^\d+$/.test(host);   // 10 進の 1 つの数（2130706433 = 127.0.0.1）
 }
 
-// URL のホストが Discord のホストか（読めない URL は文字列のまま見る）。
-function isDiscordUrl(url: string): boolean {
-  try {
-    return touchesDiscord(new URL(url).hostname);
-  } catch {
-    return touchesDiscord(url);
-  }
-}
-
 function verdictOf(acc: Acc, pass: string | null): Verdict {
-  const must = MUST_ORDER.find((r) => acc.must.has(r));
-  if (must) return { ask: true, must: true, rule: must, danger: acc.danger };
-  if (pass) return { ask: false, must: false, rule: acc.usedPolicy ? "policy" : pass, danger: false };
-  return { ask: true, must: false, rule: "default", danger: false };
+  const kinds = MUST_ORDER.filter((r) => acc.must.has(r));
+  if (kinds.length) return { ask: true, must: true, rule: kinds[0]!, danger: acc.danger, kinds };
+  if (pass) return { ask: false, must: false, rule: acc.usedPolicy ? "policy" : pass, danger: false, kinds: [] };
+  return { ask: true, must: false, rule: "default", danger: false, kinds: [] };
 }
 
-const OPAQUE_VERDICT: Verdict = { ask: true, must: true, rule: "opaque", danger: false };
+const OPAQUE_VERDICT: Verdict = { ask: true, must: true, rule: "opaque", danger: false, kinds: ["opaque"] };
 
 export type JudgeInput = { cwd: string; policy: Policy; tool: string; input: Record<string, unknown> };
 
@@ -1932,10 +2066,10 @@ export type JudgeInput = { cwd: string; policy: Policy; tool: string; input: Rec
 export function judge(req: JudgeInput, env: RuleEnv): Verdict {
   try {
     const size = JSON.stringify(req.input ?? {}).length;
-    if (size > MAX_INPUT) return { ...OPAQUE_VERDICT };
+    if (size > MAX_INPUT) return { ...OPAQUE_VERDICT, kinds: ["opaque"] };
     return judgeInner(req, env);
   } catch {
-    return { ...OPAQUE_VERDICT };
+    return { ...OPAQUE_VERDICT, kinds: ["opaque"] };
   }
 }
 
@@ -1946,7 +2080,7 @@ function judgeInner(req: JudgeInput, env: RuleEnv): Verdict {
   const policy = req.policy && typeof req.policy === "object" ? req.policy : {};
   const items = (Array.isArray(policy.bash_allow) ? policy.bash_allow : [])
     .map((x) => (typeof x === "string" ? policyWords(x) : null)).filter((x): x is string[] => x !== null && itemShapeProblem(x) === null);
-  const st: State = { at, acc, dirs: [at.cwd], cdSeen: false, vars: { PWD: at.cwd, HOME: env.home }, items, editInCwd: policy.edit_in_cwd !== false, words: 0 };
+  const st: State = { at, acc, dirs: [at.cwd], cdSeen: false, vars: { PWD: at.cwd, HOME: env.home }, items, editInCwd: policy.edit_in_cwd !== false, words: 0, chain: [] };
   const tool = req.tool;
   const input = req.input ?? {};
   const toolsAllow = (Array.isArray(policy.tools_allow) ? policy.tools_allow : []).filter((t) => typeof t === "string" && !isBlanketTool(t));
@@ -1989,9 +2123,12 @@ function judgeInner(req: JudgeInput, env: RuleEnv): Verdict {
     if (tool.startsWith("mcp__")) {
       if (MCP_DEPLOY.test(tool)) hit(acc, "deploy");
       if (mcpRemoteDestroy(tool)) hit(acc, "remote_destroy");
-      for (const { key, value } of strings(input)) {
+      const all = strings(input);
+      if (mcpInputRemoteDestroy(input, all)) hit(acc, "remote_destroy");
+      for (const { key, value } of all) {
         if (isSqlDestroy(value)) hit(acc, "destroy", true);
-        if (COMMAND_KEYS.includes(key.toLowerCase())) analyzeBash(value, st);
+        if (touchesDiscord(value)) hit(acc, "self");   // 入力の URL・本文の全部（入れ子も）
+        if (COMMAND_KEYS.includes(key.toLowerCase()) || TABLE_CMD_HEAD.test(value)) analyzeBash(value, st);
       }
     }
   } catch (e) {
