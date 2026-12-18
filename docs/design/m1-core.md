@@ -178,7 +178,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 
 ## 4. API（`/api`。JSON。振る舞いの台帳を兼ねる）
 ### 4.1 待ち受けと段
-> TCP の列（ブラウザ・段 1 と 2 のヘッダと Cookie）は、Discord に切り替えた後に消す（D12）。`docs/design/discord.md` §10
+> TCP の列（ブラウザ・段 1 と 2 のヘッダと Cookie）は、D12（試験 2 でオーナーが Discord で 1 周を確かめた後）に消す。`docs/design/discord.md` §10
 | | TCP `127.0.0.1:8810` | Unix ソケット（0600） |
 |---|---|---|
 | 相手 | ブラウザ（`tailscale serve` 越し） | 同じ機械の CLI |
@@ -187,7 +187,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | 段 2（承認・許可の組・端末） | 段 1 + 端末の Cookie（無い・失効 → 403 `device_required`） | 繋げた時点で満たす（印の在る所からは CLI が断る。§5.5） |
 | ほか | `Host` が `public_origin` か `127.0.0.1:8810` 以外 → 403。書き込みは `Origin` 一致と `Content-Type: application/json` を必須 | 静的ファイルは出さない。`via='cli'` で記録 |
 ### 4.2 一覧（25 本）
-> A2・A21〜A25（端末と仮の Web）は、Discord に切り替えた後に消す（D12）。`docs/design/discord.md` §10
+> A2・A21〜A25（端末と仮の Web）は、D12（試験 2 でオーナーが Discord で 1 周を確かめた後）に消す。`docs/design/discord.md` §10
 | 番号 | メソッド・パス | 段 | 要求 → 応答 |
 |---|---|---|---|
 | A1 | GET `/api/health` | 0 | → `{ok}` |
@@ -312,7 +312,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 - 取り消し: ［やり直さない］・待ちの間のオーナーの発言・［止める］。予約は台帳（`turns.retry_due_at`）に在り、再起動をまたぐ（起動時に quota/retry が読み直す）。全体を止める設定は足さない
 
 ## 7. 認証（#23）
-> この節（ヘッダ・端末の Cookie・合言葉）は、Discord に切り替えた後に消す（D12）。`docs/design/discord.md` §10
+> この節（ヘッダ・端末の Cookie・合言葉）は、D12（試験 2 でオーナーが Discord で 1 周を確かめた後）に消す。`docs/design/discord.md` §10
 - **ヘッダ**: `Tailscale-User-Login` を設定の `owner_login` と比べる（大文字小文字は無視）。値はログ・audit・DB に書かない。`127.0.0.1` に直に繋げば偽れるので、これだけで通すのは段 1 まで
 - **端末の Cookie の発行**（オーナーの決定。2026-12-15）: SSH 先で `san device pair`（A24）→ 合言葉つきの URL（`<public_origin>/#pair=<code>`）が出る → その端末のブラウザで 1 回開くと A21 を呼び、`Set-Cookie: san_device=<乱数 32 バイトの base64url>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=34560000`。最初の訪問で黙って発行しない（ヘッダを偽れる所から Cookie も取れてしまう）
 - **合言葉**: 乱数 16 バイト（128 bit）以上の base64url。1 回きり（使ったら捨てる）・期限 10 分・誤りが 5 回で捨てる・同時に生きているのは 1 つ（出し直すと前の物は無効）。メモリにだけ持ち、ログに出さない
@@ -320,7 +320,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 - 段 2 が要る操作: 承認の答え（A18）・プロジェクトの登録と許可の組（A7・A8）・端末の一覧と失効（A22・A23）。設定ファイルは API から書かない。限界: 同じ uid のプロセスはソケットも DB も触れる。事故の防止で、悪意の防止ではない（arch §8.2）
 
 ## 8. 置き場と名前
-> `ポート`・`外から` の行、設定の `port`・`owner_login`・`public_origin`、CLI の `device` は、Discord に切り替えた後に消す（D12）。`docs/design/discord.md` §10
+> `ポート`・`外から` の行、設定の `port`・`owner_login`・`public_origin`、CLI の `device` は、D12（試験 2 でオーナーが Discord で 1 周を確かめた後）に消す。`docs/design/discord.md` §10
 | 物 | 値 |
 |---|---|
 | データ | `${XDG_DATA_HOME:-~/.local/share}/self-agent-next/ledger.sqlite`（控えは同じ場所）。`SAN_DATA_DIR` で差し替え（テスト・M3 の 2 台目） |
