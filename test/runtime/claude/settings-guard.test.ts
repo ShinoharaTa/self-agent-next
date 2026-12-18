@@ -246,7 +246,7 @@ test("プロジェクトの enabledPlugins がオブジェクトでなければ�
 });
 
 test("プロジェクト側の extraKnownMarketplaces・その別名・pluginConfigs は断る。文にファイルの場所と鍵の名前が入り、値は入らない。user の物は断らない", () => {
-  assert.deepEqual([...PLUGIN_SOURCE_KEYS].sort(), ["additionalMarketplaces", "extraKnownMarketplaces", "pluginConfigs"]);
+  assert.deepEqual([...PLUGIN_SOURCE_KEYS].sort(), ["additionalMarketplaces", "extraKnownMarketplaces", "pluginConfigs", "syncClaudeAiPlugins"]);
   for (const key of PLUGIN_SOURCE_KEYS) {
     const p = place({ local: { [key]: { m: { source: { source: "url", url: "https://leak-secret-value.invalid" } } } } });
     const r = guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, []);
@@ -257,5 +257,23 @@ test("プロジェクト側の extraKnownMarketplaces・その別名・pluginCon
     assert.ok(!r.message.includes("leak-secret-value"), r.message);
     const u = place({ user: { [key]: {} } });
     assert.equal(guardSettingsEnv(settingsFiles(u.cwd, u.parentEnv), {}, []).ok, true, key);
+  }
+});
+
+test("enabledPlugins の鍵の順は、プロジェクトだけの名前 → user の名前（user の値が後に来る）", () => {
+  const p = place({ user: { enabledPlugins: { "u1@m": true, "both@m": true } }, project: { enabledPlugins: { "both@m": false, "p1@m": true } } });
+  const r = guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, []);
+  assert.ok(r.ok && r.enabledPlugins);
+  assert.deepEqual(Object.keys(r.enabledPlugins), ["p1@m", "u1@m", "both@m"]);
+  assert.equal(r.enabledPlugins["both@m"], true);
+});
+
+test("local の syncClaudeAiPlugins は断る（同期した plugin をその workspace で隠す）。文に値は入らない", () => {
+  const p = place({ local: { syncClaudeAiPlugins: false } });
+  const r = guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, []);
+  assert.equal(r.ok, false);
+  if (!r.ok) {
+    assert.ok(r.message.includes("syncClaudeAiPlugins") && r.message.includes(join(p.cwd, ".claude", "settings.local.json")), r.message);
+    assert.ok(!r.message.includes("false"), r.message);
   }
 });

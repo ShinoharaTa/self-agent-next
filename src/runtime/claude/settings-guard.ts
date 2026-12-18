@@ -36,9 +36,10 @@ export const HELPER_KEYS: readonly string[] = [
 ];
 
 // プロジェクト側のファイルに在れば子を起こさない鍵（plugin の取得元・設定を変える物。SDK の Settings 型から。issue #50 の決定 4）。
-// additionalMarketplaces は extraKnownMarketplaces の別名、pluginConfigs は plugin の MCP サーバーの設定・選択肢。
+// additionalMarketplaces は extraKnownMarketplaces の別名、pluginConfigs は plugin の MCP サーバーの設定・選択肢、
+// syncClaudeAiPlugins は local で同期した plugin をその workspace で隠す。
 // strictKnownMarketplaces・blockedMarketplaces・prependPlugins などは managed の設定でしか効かない（型の説明）ので見ない。
-export const PLUGIN_SOURCE_KEYS: readonly string[] = ["extraKnownMarketplaces", "additionalMarketplaces", "pluginConfigs"];
+export const PLUGIN_SOURCE_KEYS: readonly string[] = ["extraKnownMarketplaces", "additionalMarketplaces", "pluginConfigs", "syncClaudeAiPlugins"];
 
 const MAX_BYTES = 1024 * 1024;
 
@@ -196,9 +197,11 @@ export function guardSettingsEnv(files: SettingsFiles, childEnv: Record<string, 
   if (!pluginsFound) return { ok: true, env };
 
   // flag 層の enabledPlugins はプロジェクトの値に勝つ【確: m0-results.md「#50 の 4」】。名前ごとに重なるか全部を置き換えるかは型に書かれていないので、
-  // 置き換わる場合にも user の plugin が消えないように、user の名前も user の値で明示して入れる
+  // 置き換わる場合にも user の plugin が消えないように、user の名前も user の値で明示して入れる。
+  // 順はプロジェクトの名前 → user の名前（CLI が名前を正規化して重なった時に、user の値が後に来て勝つように）
   const userPlugins = user.found && user.obj && isObject(user.obj.enabledPlugins) ? user.obj.enabledPlugins : {};
   const enabledPlugins: Record<string, unknown> = Object.create(null);
-  for (const name of [...Object.keys(userPlugins), ...projectPlugins]) enabledPlugins[name] = Object.hasOwn(userPlugins, name) ? userPlugins[name] : false;
+  for (const name of projectPlugins) if (!Object.hasOwn(userPlugins, name)) enabledPlugins[name] = false;
+  for (const name of Object.keys(userPlugins)) enabledPlugins[name] = userPlugins[name];
   return { ok: true, env, enabledPlugins };
 }
