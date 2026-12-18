@@ -2,6 +2,7 @@
 // - 子は scope（os/scope.ts）の中で起こし、ターンがどう終わっても scope を 1 回止める（G1）
 // - 子の環境から API キーなどを落とし、SAN_TURN を足す（R4。env.ts）
 // - 設定ファイルの env は flag 層の settings.env で戻し、プロジェクトの helper が在れば起こさない（§5.5 の 6。settings-guard.ts）
+//   プロジェクトの enabledPlugins は flag 層の settings.enabledPlugins で user の値に戻し、plugin の取得元・設定の鍵が在れば起こさない（同じ）
 // - skill・slash command の本文の !`cmd` は窓口（PreToolUse・canUseTool）を通らずに走るので、常に止める（§5.5 の 7。外す口なし。m0-results.md「#50」）
 // - MCP は常に strictMcpConfig: true で、渡すのは user 範囲の物だけ（§5.7。mcp-user.ts。プロジェクトの .mcp.json などは起きない）
 // - PreToolUse に来た呼び出しは道具の種類を問わず全部 san の判定（TurnSpec.judge）に掛け、ask の物は ask に倒して canUseTool で
@@ -15,7 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { query as sdkQuery, type HookCallback, type Options, type SDKMessage, type SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
+import { query as sdkQuery, type HookCallback, type Options, type SDKMessage, type Settings, type SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 import type { Scopes } from "../../ports.ts";
 import { scopeCommand, type ScopeLimits } from "../../os/scope.ts";
 import type { Answer, Effort, Event, Probe, Question, Runtime, TurnSpec, Usage } from "../types.ts";
@@ -268,7 +269,7 @@ export class ClaudeRuntime implements Runtime {
     }
   }
 
-  #options(spec: TurnSpec, t: Turn, chan: Channel<Event>, env: Record<string, string>, settingsEnv: Record<string, string>, mcp: UserMcp): Options {
+  #options(spec: TurnSpec, t: Turn, chan: Channel<Event>, env: Record<string, string>, guard: { env: Record<string, string>; enabledPlugins?: Record<string, unknown> }, mcp: UserMcp): Options {
     // §5.5 の 8: 全部の呼び出しを san の判定に掛ける。ask の物は ask に倒す（allow の設定に勝ち、canUseTool に来る）。判定が投げたら訊く側に倒す。
     // pass の物は何も返さない（allow を返すと Claude 側の deny を上書きしうる）。Claude 側で通れば来ず、通らなければ canUseTool に来る。
     const preToolUse: HookCallback = async (input) => {
@@ -309,7 +310,10 @@ export class ClaudeRuntime implements Runtime {
       env,
       permissionMode: "default",
       // §5.5 の 7: disableSkillShellExecution は設定・TurnSpec から外せない
-      settings: { ...(this.#disableHooks ? { disableAllHooks: true } : {}), disableSkillShellExecution: true, env: settingsEnv },
+      settings: {
+        ...(this.#disableHooks ? { disableAllHooks: true } : {}), disableSkillShellExecution: true, env: guard.env,
+        ...(guard.enabledPlugins ? { enabledPlugins: guard.enabledPlugins as NonNullable<Settings["enabledPlugins"]> } : {}),
+      },
       settingsDelivery: "initialize",
       systemPrompt: { type: "preset", preset: "claude_code", append: this.#append },
       // timeout は秒（SDK の型）。判定は同期なので短くてよい。切れたら onFailure で塞ぐ
@@ -355,7 +359,7 @@ export class ClaudeRuntime implements Runtime {
       const mcp = await readUserMcp(userMcpPath(this.#parentEnv));
       if (mcp.state !== "ok" && mcp.state !== "absent") this.#log(`claude: user 範囲の MCP の設定を読めなかったので、MCP 無しで起こした（理由: ${UNREADABLE_TEXT[mcp.state]}）`);
       else if (mcp.dropped) this.#log(`claude: user 範囲の MCP の設定のうち ${mcp.dropped} 個は名前・型・形が違う・数の上限を超えるので渡さない`);
-      for await (const m of this.#query({ prompt: spec.prompt, options: this.#options(spec, t, chan, env, guard.env, mcp) })) {
+      for await (const m of this.#query({ prompt: spec.prompt, options: this.#options(spec, t, chan, env, guard, mcp) })) {
         if (seen.length < 40) seen.push(m.type === "system" || m.type === "result" ? `${m.type}/${m.subtype}` : m.type);
         // 読み飛ばした後に、こちらの発言の処理が進んだ印（assistant・user・result・部分の出力）が来たら見張りを外す。system の知らせでは外さない
         if (m.type === "assistant" || m.type === "user" || m.type === "result" || m.type === "stream_event") unwatch(t);

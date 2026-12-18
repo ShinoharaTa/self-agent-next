@@ -5,6 +5,8 @@
 // - 子の置き場の名前（PLACE_NAMES）は、子の環境に在ればその値に戻し、無ければ空で戻さずファイルに在れば断る
 // - user の設定の env の名前で、設定 claude.env_allow に在る物は戻さない（プロジェクト側にも在れば user の値を明示して入れる）
 // - プロジェクト側のファイルに HELPER_KEYS の鍵が在る・読めない → 子を起こさない（文にはファイルの場所と鍵の名前だけ）
+// - プロジェクト側の enabledPlugins は、出てくる名前と user の名前の全部を flag 層の settings.enabledPlugins で user の値（無ければ false）に戻す（issue #50 の決定 4）
+// - プロジェクト側のファイルに PLUGIN_SOURCE_KEYS の鍵が在る → 子を起こさない（plugin の取得元・設定を変える）
 import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -32,6 +34,11 @@ export const HELPER_KEYS: readonly string[] = [
   "fileSuggestion", "statusLine", "subagentStatusLine", "sshHostCommands",
   "forceLoginMethod", "forceLoginGatewayUrl", "gatewayInternalNetworks",
 ];
+
+// プロジェクト側のファイルに在れば子を起こさない鍵（plugin の取得元・設定を変える物。SDK の Settings 型から。issue #50 の決定 4）。
+// additionalMarketplaces は extraKnownMarketplaces の別名、pluginConfigs は plugin の MCP サーバーの設定・選択肢。
+// strictKnownMarketplaces・blockedMarketplaces・prependPlugins などは managed の設定でしか効かない（型の説明）ので見ない。
+export const PLUGIN_SOURCE_KEYS: readonly string[] = ["extraKnownMarketplaces", "additionalMarketplaces", "pluginConfigs"];
 
 const MAX_BYTES = 1024 * 1024;
 
@@ -114,6 +121,8 @@ export function readSmallWhy(path: string, max: number = MAX_BYTES): ReadWhy {
   }
 }
 
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
 type Read = { found: false } | { found: true; obj: Record<string, unknown> } | { found: true; obj: null };
 
 function readSettings(path: string): Read {
@@ -124,7 +133,7 @@ function readSettings(path: string): Read {
     const v: unknown = JSON.parse(text);
     if (!v || typeof v !== "object" || Array.isArray(v)) return { found: true, obj: null };
     const env = (v as Record<string, unknown>).env;
-    if (env !== undefined && (!env || typeof env !== "object" || Array.isArray(env))) return { found: true, obj: null };
+    if (env !== undefined && !isObject(env)) return { found: true, obj: null };
     return { found: true, obj: v as Record<string, unknown> };
   } catch {
     return { found: true, obj: null };
@@ -133,12 +142,15 @@ function readSettings(path: string): Read {
 
 const envOf = (obj: Record<string, unknown>): Record<string, unknown> => (obj.env ?? {}) as Record<string, unknown>;
 
-export type GuardResult = { ok: true; env: Record<string, string> } | { ok: false; message: string };
+// enabledPlugins は、プロジェクト側のファイルに enabledPlugins が在る時だけ在る（user の名前とプロジェクトの名前の全部 → user の値か false）。
+export type GuardResult = { ok: true; env: Record<string, string>; enabledPlugins?: Record<string, unknown> } | { ok: false; message: string };
 
-// childEnv はアダプタが子に渡す環境（env.ts の childEnv の結果）。返す env を SDK の settings.env に入れる。
+// childEnv はアダプタが子に渡す環境（env.ts の childEnv の結果）。返す env を SDK の settings.env に、enabledPlugins を settings.enabledPlugins に入れる。
 export function guardSettingsEnv(files: SettingsFiles, childEnv: Record<string, string>, envAllow: readonly string[]): GuardResult {
   if (files.refuse) return { ok: false, message: files.refuse };
   const projectNames = new Set<string>();
+  const projectPlugins = new Set<string>();
+  let pluginsFound = false;
   const where = new Map<string, string>();   // 名前 → 最初に在ったファイル（PLACE_NAMES を断る文に使う）
   for (const path of files.project) {
     const r = readSettings(path);
@@ -146,6 +158,14 @@ export function guardSettingsEnv(files: SettingsFiles, childEnv: Record<string, 
     if (r.obj === null) return { ok: false, message: `プロジェクトの設定ファイル ${path} を読めない（JSON でない・通常のファイルでない・1MiB を超える）ので、子を起こさない` };
     const helpers = HELPER_KEYS.filter((k) => Object.hasOwn(r.obj!, k));
     if (helpers.length) return { ok: false, message: `プロジェクトの設定ファイル ${path} に ${helpers.join("・")} が在るので、子を起こさない` };
+    const sources = PLUGIN_SOURCE_KEYS.filter((k) => Object.hasOwn(r.obj!, k));
+    if (sources.length) return { ok: false, message: `プロジェクトの設定ファイル ${path} に ${sources.join("・")} が在るので、子を起こさない` };
+    if (Object.hasOwn(r.obj, "enabledPlugins")) {
+      const plugins = r.obj.enabledPlugins;
+      if (!isObject(plugins)) return { ok: false, message: `プロジェクトの設定ファイル ${path} の enabledPlugins がオブジェクトでないので、子を起こさない` };
+      pluginsFound = true;
+      for (const k of Object.keys(plugins)) projectPlugins.add(k);
+    }
     for (const k of Object.keys(envOf(r.obj))) {
       projectNames.add(k);
       if (!where.has(k)) where.set(k, path);
@@ -173,5 +193,12 @@ export function guardSettingsEnv(files: SettingsFiles, childEnv: Record<string, 
   for (const name of projectNames) if (!(allow.has(name) && Object.hasOwn(userEnv, name))) env[name] = back(name);
   for (const name of ROUTE_NAMES) env[name] = back(name);
   for (const name of PLACE_NAMES) if (Object.hasOwn(childEnv, name)) env[name] = childEnv[name]!;
-  return { ok: true, env };
+  if (!pluginsFound) return { ok: true, env };
+
+  // flag 層の enabledPlugins はプロジェクトの値に勝つ【確: m0-results.md「#50 の 4」】。名前ごとに重なるか全部を置き換えるかは型に書かれていないので、
+  // 置き換わる場合にも user の plugin が消えないように、user の名前も user の値で明示して入れる
+  const userPlugins = user.found && user.obj && isObject(user.obj.enabledPlugins) ? user.obj.enabledPlugins : {};
+  const enabledPlugins: Record<string, unknown> = Object.create(null);
+  for (const name of [...Object.keys(userPlugins), ...projectPlugins]) enabledPlugins[name] = Object.hasOwn(userPlugins, name) ? userPlugins[name] : false;
+  return { ok: true, env, enabledPlugins };
 }

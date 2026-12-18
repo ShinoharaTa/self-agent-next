@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { guardSettingsEnv, HELPER_KEYS, PLACE_NAMES, ROUTE_NAMES, settingsFiles, type GuardResult } from "../../../src/runtime/claude/settings-guard.ts";
+import { guardSettingsEnv, HELPER_KEYS, PLACE_NAMES, PLUGIN_SOURCE_KEYS, ROUTE_NAMES, settingsFiles, type GuardResult } from "../../../src/runtime/claude/settings-guard.ts";
 import { makeTmpDir } from "../../helpers/tmp-db.ts";
 
 const tmp = makeTmpDir();
@@ -197,4 +197,65 @@ test("cwd が git の下位フォルダなら、根の .claude/settings.local.js
 test("user の設定は CLAUDE_CONFIG_DIR、無ければ ~/.claude", () => {
   assert.equal(settingsFiles("/w", { CLAUDE_CONFIG_DIR: "/c" }).user, "/c/settings.json");
   assert.equal(settingsFiles("/w", {}, "/home/u").user, "/home/u/.claude/settings.json");
+});
+
+// ---- plugin（issue #50 の決定 4） ----
+
+const pluginsOf = (r: GuardResult): Record<string, unknown> | undefined => {
+  assert.ok(r.ok, r.ok ? "" : r.message);
+  return r.enabledPlugins === undefined ? undefined : { ...r.enabledPlugins };
+};
+
+test("プロジェクトの enabledPlugins は user の値に戻る: true → user の false、false → user の true、user に無い名前 → false。user だけの名前も user の値で入る", () => {
+  const p = place({
+    user: { enabledPlugins: { "off@m": false, "on@m": true, "only-user@m": true, "ver@m": ["1.0.0"] } },
+    project: { enabledPlugins: { "off@m": true, "on@m": false, "nonexistent@nowhere": true } },
+  });
+  assert.deepEqual(pluginsOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [])), {
+    "off@m": false, "on@m": true, "only-user@m": true, "ver@m": ["1.0.0"], "nonexistent@nowhere": false,
+  });
+});
+
+test("enabledPlugins は local と、git の根・worktree の本体の根の settings.local.json も見る", () => {
+  const main = place({ git: true, user: { enabledPlugins: { "u@m": true } }, local: { enabledPlugins: { "main@m": true } } });
+  mkdirSync(join(main.cwd, ".git", "worktrees", "w"), { recursive: true });
+  writeFileSync(join(main.cwd, ".git", "worktrees", "w", "commondir"), "../..\n");
+  const wt = place({ local: { enabledPlugins: { "wt@m": true } } });
+  writeFileSync(join(wt.cwd, ".git"), `gitdir: ${join(main.cwd, ".git", "worktrees", "w")}\n`);
+  assert.deepEqual(pluginsOf(guardSettingsEnv(settingsFiles(wt.cwd, main.parentEnv), {}, [])), { "u@m": true, "wt@m": false, "main@m": false });
+});
+
+test("どのプロジェクト側のファイルにも enabledPlugins が無ければ、enabledPlugins を返さない（user に在っても）", () => {
+  const p = place({ user: { enabledPlugins: { "u@m": true } }, project: { env: {} } });
+  assert.equal(pluginsOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [])), undefined);
+});
+
+test("enabledPlugins の名前が __proto__ でも普通の鍵として持つ。user の enabledPlugins がオブジェクトでなければ、全部 false", () => {
+  const p = place({ user: { enabledPlugins: "x" }, project: '{"enabledPlugins":{"__proto__":true,"a@m":true}}' });
+  const r = guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, []);
+  assert.ok(r.ok && r.enabledPlugins);
+  assert.equal(Object.getOwnPropertyDescriptor(r.enabledPlugins, "__proto__")?.value, false);
+  assert.equal(r.enabledPlugins["a@m"], false);
+});
+
+test("プロジェクトの enabledPlugins がオブジェクトでなければ断る", () => {
+  const p = place({ project: { enabledPlugins: ["a@m"] } });
+  const r = guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, []);
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.ok(r.message.includes("enabledPlugins"), r.message);
+});
+
+test("プロジェクト側の extraKnownMarketplaces・その別名・pluginConfigs は断る。文にファイルの場所と鍵の名前が入り、値は入らない。user の物は断らない", () => {
+  assert.deepEqual([...PLUGIN_SOURCE_KEYS].sort(), ["additionalMarketplaces", "extraKnownMarketplaces", "pluginConfigs"]);
+  for (const key of PLUGIN_SOURCE_KEYS) {
+    const p = place({ local: { [key]: { m: { source: { source: "url", url: "https://leak-secret-value.invalid" } } } } });
+    const r = guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, []);
+    assert.equal(r.ok, false, key);
+    if (r.ok) continue;
+    assert.ok(r.message.includes(join(p.cwd, ".claude", "settings.local.json")), r.message);
+    assert.ok(r.message.includes(key), r.message);
+    assert.ok(!r.message.includes("leak-secret-value"), r.message);
+    const u = place({ user: { [key]: {} } });
+    assert.equal(guardSettingsEnv(settingsFiles(u.cwd, u.parentEnv), {}, []).ok, true, key);
+  }
 });

@@ -352,6 +352,43 @@ test("設定ファイルの env: プロジェクトに helper が在れば、子
   assert.deepEqual(h.stops, ["san-sv1-t1.scope"]);
 });
 
+test("プロジェクトの enabledPlugins: settings.enabledPlugins で user の値（無ければ false）に戻す。disableAllHooks・disableSkillShellExecution・env は残る", async () => {
+  const cwd = join(tmp.dir, "repo-plugins");
+  const user = join(tmp.dir, "user-plugins");
+  mkdirSync(join(cwd, ".claude"), { recursive: true });
+  mkdirSync(user, { recursive: true });
+  writeFileSync(join(cwd, ".claude", "settings.json"), JSON.stringify({ enabledPlugins: { "a@m": false, "x@nowhere": true }, env: { MY_FLAG: "p" } }));
+  writeFileSync(join(user, "settings.json"), JSON.stringify({ enabledPlugins: { "a@m": true, "b@m": true } }));
+  const h = harness(async function* () { yield init; yield success; }, { cwd, parentEnv: { PATH: "/usr/bin", CLAUDE_CONFIG_DIR: user } });
+  await collect(h.rt.run(h.spec));
+  const s = h.seen[0]!.settings as Record<string, unknown>;
+  assert.deepEqual({ ...(s.enabledPlugins as object) }, { "a@m": true, "b@m": true, "x@nowhere": false });
+  assert.equal(s.disableAllHooks, true);
+  assert.equal(s.disableSkillShellExecution, true);
+  assert.equal((s.env as Record<string, string>).MY_FLAG, "");
+  assert.equal((s.env as Record<string, string>).PATH, "/usr/bin");
+});
+
+test("プロジェクトの enabledPlugins が無ければ、settings に enabledPlugins を足さない", async () => {
+  const h = harness(async function* () { yield init; yield success; });
+  await collect(h.rt.run(h.spec));
+  assert.equal("enabledPlugins" in (h.seen[0]!.settings as object), false);
+});
+
+test("プロジェクトに extraKnownMarketplaces が在れば、子を起こさず error(kind=runtime)。文に値は入らない", async () => {
+  const cwd = join(tmp.dir, "repo-market");
+  mkdirSync(join(cwd, ".claude"), { recursive: true });
+  writeFileSync(join(cwd, ".claude", "settings.json"), JSON.stringify({ extraKnownMarketplaces: { m: { source: { source: "url", url: "https://leak-secret-value.invalid" } } } }));
+  const h = harness(async function* () { yield init; yield success; }, { cwd });
+  const out = await collect(h.rt.run(h.spec));
+  assert.equal(h.seen.length, 0);
+  assert.equal(h.spawns.length, 0);
+  const e = out[0]!;
+  assert.ok(e.type === "error" && e.kind === "runtime");
+  assert.ok(e.message.includes("extraKnownMarketplaces") && e.message.includes(join(cwd, ".claude", "settings.json")));
+  assert.ok(!e.message.includes("leak-secret-value"));
+});
+
 test("設定ファイルの env: disable_hooks が false なら disableAllHooks を渡さず、env は渡す", async () => {
   const h = harness(async function* () { yield init; yield success; });
   const rt = new ClaudeRuntime({ scopes: { list: async () => [], stop: async () => {} }, limits: { memoryMax: "2G", tasksMax: 256 }, disableHooks: false,
