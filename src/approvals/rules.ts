@@ -590,6 +590,43 @@ function isOutside(real: string, at: Where): boolean {
   return !under(real, at.cwd) && !under(real, at.tmp);
 }
 
+// 書くと後で勝手に実行される置き場（#50 の決定 3。危険の印）。~/ はホームから、/ で終わる物はその下の全部、* で終わる物は名前の前置
+const AUTORUN = [
+  // シェルの起動
+  "~/.bashrc", "~/.bash_profile", "~/.bash_login", "~/.bash_logout", "~/.profile", "~/.zshrc", "~/.zshenv", "~/.zprofile", "~/.zlogin",
+  "~/.config/fish/", "~/.inputrc", "~/.pam_environment", "~/.xprofile", "~/.xinitrc", "~/.config/environment.d/",
+  // 自動の実行
+  "~/.config/systemd/", "~/.config/autostart/", "~/.local/share/systemd/", "/etc/", "/usr/local/bin/", "/usr/local/sbin/", "~/.local/bin/", "~/bin/",
+  "/var/spool/cron/", "~/.config/cron*",
+  // 道具の設定で命令が走る物
+  "~/.gitconfig", "~/.config/git/", "~/.ssh/config", "~/.ssh/authorized_keys", "~/.ssh/rc", "~/.npmrc", "~/.config/npm/", "~/.nvm/",
+  "~/.claude/settings.json", "~/.claude/settings.local.json", "~/.claude/skills/", "~/.claude/agents/", "~/.claude/commands/", "~/.claude/hooks/",
+  "~/.claude/plugins/", "~/.claude/CLAUDE.md", "~/.claude.json", "~/.config/self-agent-next/", "~/.local/share/self-agent-next/",
+  "~/.vimrc", "~/.config/nvim/", "~/.tmux.conf", "~/.config/tmux/",
+];
+
+// 書き込みの先（abs・real）が AUTORUN に当たるか。表の場所も実体に解いて比べる。
+// g は最後の階層がグロブのときの型（abs・real はその親）。当たりうる名前が在れば当てる
+function isAutorun(abs: string, real: string, g: { pattern: string; uq: string } | null, at: Where): boolean {
+  for (const e of AUTORUN) {
+    const raw = e.startsWith("~/") ? join(at.home, e.slice(2)) : e;
+    const kind = raw.endsWith("/") ? "dir" : raw.endsWith("*") ? "prefix" : "file";
+    const base = raw.replace(/[/*]$/, "");
+    for (const place of [base, realLoose(base, at.b)]) {
+      for (const p of [abs, real]) {
+        if (kind === "dir" && under(p, place)) return true;
+        if (kind === "file" && !g && p === place) return true;
+        if (kind === "prefix" && under(p, dirname(place))) {
+          const first = relative(dirname(place), p).split("/")[0]!;   // ~/.config の直下の名前（~/.config/crontab/x なら crontab）
+          if (first.startsWith(basename(place))) return true;
+        }
+        if (g && dirname(place) === p && globMatch(g.pattern, g.uq, basename(place) + (kind === "prefix" ? "x" : ""))) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function expandTilde(p: string, home: string): string {
   if (p === "~") return home;
   if (p.startsWith("~/")) return join(home, p.slice(2));
@@ -663,7 +700,8 @@ type PathInfo = { abs: string; real: string; glob: boolean };
 
 // 語の先（パス）の検査。write=true は書き込みの先（outside・guard も見る）。グロブは「当たりうる最も広い範囲」で見る。
 // 相対の語は、基準になりうる場所（st.dirs）の全部で見て、全部の先を返す。
-function checkPath(text: string, uq: string, st: State, write: boolean): PathInfo[] {
+// mark=true は書き込みの先として危険の印を見る（cp・mv・ln・install の元などは false）。
+function checkPath(text: string, uq: string, st: State, write: boolean, mark = write): PathInfo[] {
   if (text === "") return [];
   if (uq.startsWith("~") && !text.startsWith("~/") && text !== "~") opaque("~ユーザー");
   let p = expandTilde(text, st.at.home);
@@ -703,6 +741,7 @@ function checkPath(text: string, uq: string, st: State, write: boolean): PathInf
       if (isScopeWrite(abs, real) || (lastGlob && globMatch(lastGlob.pattern, lastGlob.uq, "cgroup.procs"))) hit(st.acc, "self");
       if (isOutside(real, st.at)) hit(st.acc, "outside");
       if (isGuard(abs, real, st.at)) hit(st.acc, "guard");
+      if (mark && isAutorun(abs, real, lastGlob, st.at)) st.acc.danger = true;
     }
     out.push({ abs, real, glob });
   }
@@ -749,6 +788,20 @@ function checkWord(w: Word, st: State): void {
   if (isSqlDestroy(t)) hit(st.acc, "destroy", true);
 }
 
+// 書き込み系のうち、危険の印（AUTORUN）を見る先。rm・chmod・tee は語の全部、cp・mv・ln・install は行き先だけ、dd は of= だけ
+const AUTORUN_ALL = ["rm", "chmod", "tee"];
+const DEST_CMDS = ["cp", "mv", "ln", "install"];
+// 書き込み系の語のうち、危険の印を見る物（rm・chmod・tee は全部、cp・mv・ln・install は行き先だけ。dd の of= は呼ぶ側で見る）
+function autorunWords(name: string, args: Word[]): Set<Word> {
+  if (AUTORUN_ALL.includes(name) || (name === "install" && args.some((w) => w.text === "-d" || longIs(w.text, "directory")))) return new Set(args);
+  if (!DEST_CMDS.includes(name)) return new Set();
+  const t = args.findIndex((w) => w.text === "-t" || w.text === "--target-directory");
+  if (t >= 0) return new Set(args.slice(t + 1, t + 2));
+  const eq = args.filter((w) => /^--tar[a-z-]*=/.test(w.text));   // --target-directory=（略も）
+  if (eq.length) return new Set(eq);
+  const pos = args.filter((w) => !w.text.startsWith("-"));
+  return new Set(pos.length >= 2 ? [pos.at(-1)!] : []);   // ln x の 1 語は cwd に作る
+}
 const WRITE_CMDS = ["rm", "mv", "cp", "tee", "ln", "chmod", "chown", "chgrp", "mkdir", "touch", "dd", "truncate", "install", "rmdir", "unlink", "shred"];
 // xargs の先に来てよい物（標準入力から来る語で命令が変わらない）
 const XARGS_OK = ["grep", "rg", "cat", "head", "tail", "wc", "ls", "echo", "printf", "stat", "file", "basename", "dirname", "realpath", "sort", "uniq", "du", "diff"];
@@ -1263,10 +1316,12 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   if (ck >= 0 && claudeChangesSelf(ws.slice(ck + 1))) hit(acc, "self");
   if (WRITE_CMDS.includes(name)) {
     notPass = true;
+    const marked = autorunWords(name, args);
     for (const w of args) {
       const eq = w.text.indexOf("=");
-      if (!w.text.startsWith("-")) checkPath(w.text, w.uq, st, true);
-      if (eq >= 0) checkPath(w.text.slice(eq + 1), w.uq.slice(eq + 1), st, true);   // --target-directory=・dd の of=
+      if (!w.text.startsWith("-")) checkPath(w.text, w.uq, st, true, marked.has(w));
+      if (eq >= 0) checkPath(w.text.slice(eq + 1), w.uq.slice(eq + 1), st, true,   // --target-directory=・dd の of=
+        (marked.has(w) && w.text.startsWith("-")) || (name === "dd" && w.text.startsWith("of=")));
     }
   }
   // --host（値が 127.0.0.1・localhost 以外）
@@ -1526,6 +1581,7 @@ function judgeInner(req: JudgeInput, env: RuleEnv): Verdict {
       if (isGuard(t.abs, t.real, at)) hit(acc, "guard");
       if (isSecret(t.abs, t.real, at)) hit(acc, "secret");
       if (isSelfPath(t.real, at) || isScopeWrite(t.abs, t.real)) hit(acc, "self");
+      if (isAutorun(t.abs, t.real, null, at)) acc.danger = true;
       return verdictOf(acc, st.editInCwd ? "edit" : null);
     }
     if (tool === "Read" || tool === "Grep" || tool === "Glob") {
