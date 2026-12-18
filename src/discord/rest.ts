@@ -1,7 +1,7 @@
 // 最小の Discord REST（docs/design/discord.md §0.4・§4・§8 の D3）。依存なし・組み込みの fetch（差し替えられる）。
 // rate limit: 応答ヘッダ（X-RateLimit-Remaining・Reset-After・Bucket）を bucket ごとに覚え、残りが 0 なら戻るまで待つ。
 // 同じ経路の要求は 1 本の待ち行列で順に送る。429 は retry_after（秒）だけ待って送り直す（global なら全部の要求を待たせる）。
-// 5xx は待ちを延ばしながら上限まで送り直す。トークン・webhook の URL・interaction の token はログにも誤りの文にも出さない（redact）。
+// 5xx は冪等な method だけ、待ちを延ばしながら上限まで送り直す（POST は誤りで返す）。待ちの秒が読めなければ 1 秒、60 秒を超える 429 は待たない。トークン・webhook の URL・interaction の token はログにも誤りの文にも出さない（redact）。
 import { setTimeout as delay } from "node:timers/promises";
 import type {
   Channel, CreateChannelBody, GatewayBot, InteractionResponse, Message, MessageBody, Snowflake, StartThreadBody, Webhook, WebhookBody,
@@ -9,11 +9,21 @@ import type {
 import { redact } from "./redact.ts";
 
 export const API_BASE = "https://discord.com/api/v10";
-export const USER_AGENT = "DiscordBot (self-agent-next, 0.1)";
+export const USER_AGENT = "DiscordBot (https://github.com/ShinoharaTa/self-agent-next, 0.1)";   // 公式の形 DiscordBot (<URL>, <版>)
 export const MAX_5XX_RETRIES = 3;      // 5xx の送り直し（4 回目で諦める）
 export const MAX_429_RETRIES = 5;      // 429 の送り直し
 export const RETRY_BASE_MS = 500;      // 5xx の待ちの元（0.5・1・2 秒）
 export const REQUEST_TIMEOUT_MS = 15_000;
+export const MAX_WAIT_MS = 60_000;     // これより長い 429 は待たずに誤りで返す
+const DEFAULT_WAIT_S = 1;              // 待ちの秒が読めない時
+// 5xx で送り直してよい（冪等な）method。POST は送り直さない（投稿が 2 つになりうる。呼ぶ側が決める）
+const IDEMPOTENT = new Set(["GET", "PATCH", "PUT", "DELETE"]);
+
+// ヘッダ・本文の秒を読む。有限の 0 以上でなければ既定の 1 秒
+export function seconds(v: unknown): number {
+  const n = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_WAIT_S;
+}
 
 export type RestOptions = {
   token: string;
@@ -32,11 +42,13 @@ export class DiscordHttpError extends Error {
   readonly status: number;
   readonly code: number | undefined;
   readonly route: string;
-  constructor(status: number, code: number | undefined, route: string, message: string) {
+  readonly retryAfterMs: number | undefined;   // 長すぎて待たなかった 429 の待ち
+  constructor(status: number, code: number | undefined, route: string, message: string, retryAfterMs?: number) {
     super(message);
     this.status = status;
     this.code = code;
     this.route = route;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -129,10 +141,10 @@ export class Rest {
   #learn(routeKey: string, h: Headers): void {
     const hash = h.get("x-ratelimit-bucket");
     if (hash) this.#hashes.set(routeKey, hash);
-    const remaining = h.get("x-ratelimit-remaining");
+    const remaining = Number(h.get("x-ratelimit-remaining") ?? NaN);
     const resetAfter = h.get("x-ratelimit-reset-after");
-    if (remaining !== null && resetAfter !== null) {
-      this.#buckets.set(this.#bucketKey(routeKey), { remaining: Number(remaining), resetAt: this.#now() + Number(resetAfter) * 1000 });
+    if (Number.isFinite(remaining) && resetAfter !== null) {
+      this.#buckets.set(this.#bucketKey(routeKey), { remaining, resetAt: this.#now() + Math.min(MAX_WAIT_MS, seconds(resetAfter) * 1000) });
     }
   }
 
@@ -162,9 +174,12 @@ export class Rest {
       let body: any = undefined;
       try { body = text ? JSON.parse(text) : undefined; } catch { /* JSON でない */ }
       if (res.status === 429) {
-        const after = Number(body?.retry_after ?? res.headers.get("retry-after") ?? 1);
+        const after = seconds(body?.retry_after ?? res.headers.get("retry-after"));
         const global = body?.global === true || res.headers.get("x-ratelimit-global") === "true" || res.headers.get("x-ratelimit-scope") === "global";
-        const ms = Math.max(0, Math.ceil(after * 1000));
+        const ms = Math.ceil(after * 1000);
+        if (ms > MAX_WAIT_MS) {
+          throw new DiscordHttpError(429, body?.code, route.shown, `Discord の REST ${route.shown} が 429。${Math.ceil(ms / 1000)} 秒待てと言うので待たない`, ms);
+        }
         if (global) this.#globalUntil = Math.max(this.#globalUntil, this.#now() + ms);
         else this.#buckets.set(this.#bucketKey(route.key), { remaining: 0, resetAt: this.#now() + ms });
         if (++tries429 > MAX_429_RETRIES) throw new DiscordHttpError(429, body?.code, route.shown, `Discord の REST ${route.shown} が 429 を続けて返した`);
@@ -172,6 +187,7 @@ export class Rest {
         continue;
       }
       if (res.status >= 500) {
+        if (!IDEMPOTENT.has(method)) throw new DiscordHttpError(res.status, undefined, route.shown, `Discord の REST ${route.shown} が ${res.status}（POST は送り直さない）`);
         if (++tries5xx > MAX_5XX_RETRIES) throw new DiscordHttpError(res.status, undefined, route.shown, `Discord の REST ${route.shown} が ${res.status} を続けて返した`);
         const ms = this.#retryBase * 2 ** (tries5xx - 1);
         this.#log(`Discord の REST: ${route.shown} が ${res.status}。${ms} ms 待って送り直す（${tries5xx}/${MAX_5XX_RETRIES}）`);

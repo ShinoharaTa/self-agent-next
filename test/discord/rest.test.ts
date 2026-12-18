@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 import { MASK, redact } from "../../src/discord/redact.ts";
-import { DiscordHttpError, Rest, routeOf } from "../../src/discord/rest.ts";
+import { DiscordHttpError, MAX_WAIT_MS, Rest, routeOf, seconds } from "../../src/discord/rest.ts";
 import { CallbackType, MessageFlag } from "../../src/discord/types.ts";
 import { FakeDiscord, type RestRecord } from "./fake.ts";
 
@@ -42,7 +42,7 @@ test("道: 投稿・編集・スレッド・channel・webhook の作成。Bot �
   ]);
   for (const x of fake.rest.requests) {
     assert.equal(x.headers.authorization, `Bot ${TOKEN}`);
-    assert.match(String(x.headers["user-agent"]), /^DiscordBot \(/);
+    assert.match(String(x.headers["user-agent"]), /^DiscordBot \(https:\/\/[^,]+, [\w.]+\)$/);
   }
   assert.deepEqual(fake.rest.requests[0]!.body, { content: "a", allowed_mentions: { parse: [] }, flags: 4096 });
 });
@@ -123,15 +123,62 @@ test("429 が続けば諦める", async () => {
   assert.equal(sent("20").length, 6, "最初 + 5 回");
 });
 
-test("5xx: 待ちを延ばして送り直し、通れば返す。続けば上限で諦める", async () => {
-  fake.rest.on(isMsg("20"), { status: 502 }, 2);
+const isEdit = (ch: string) => (r: RestRecord): boolean => r.method === "PATCH" && r.path.startsWith(`/api/v10/channels/${ch}/messages/`);
+
+test("5xx: 冪等な物（PATCH・GET）は待ちを延ばして送り直し、通れば返す。続けば上限で諦める", async () => {
+  fake.rest.on(isEdit("20"), { status: 502 }, 2);
   const r = rest();
-  const m = await r.createMessage("20", { content: "x" });
+  const m = await r.editMessage("20", "99", { content: "x" });
   assert.equal(m.content, "x");
-  assert.equal(sent("20").length, 3);
-  fake.rest.on(isMsg("21"), { status: 500, body: { message: "boom" } }, 100);
-  await assert.rejects(r.createMessage("21", { content: "y" }), (e: unknown) => e instanceof DiscordHttpError && e.status === 500 && /:id/.test(e.message));
-  assert.equal(sent("21").length, 4, "最初 + 3 回");
+  assert.equal(fake.rest.requests.filter(isEdit("20")).length, 3);
+  fake.rest.on(isEdit("21"), { status: 500, body: { message: "boom" } }, 100);
+  await assert.rejects(r.editMessage("21", "99", { content: "y" }), (e: unknown) => e instanceof DiscordHttpError && e.status === 500 && /:id/.test(e.message));
+  assert.equal(fake.rest.requests.filter(isEdit("21")).length, 4, "最初 + 3 回");
+  fake.rest.on((x) => x.path.endsWith("/gateway/bot"), { status: 503 }, 1);
+  assert.ok((await r.gatewayBot()).url);
+});
+
+test("5xx: POST は送り直さず誤りで返す（投稿が 2 つにならない）", async () => {
+  fake.rest.on(isMsg("20"), { status: 502 }, 1);
+  await assert.rejects(rest().createMessage("20", { content: "x" }), (e: unknown) => e instanceof DiscordHttpError && e.status === 502);
+  assert.equal(sent("20").length, 1);
+  fake.rest.on((x) => x.path.startsWith("/api/v10/webhooks/"), { status: 500 }, 1);
+  await assert.rejects(rest().executeWebhook("40", "fake-webhook-secret", { content: "x" }), (e: unknown) => e instanceof DiscordHttpError && e.status === 500);
+  assert.equal(fake.rest.requests.filter((x) => x.path.startsWith("/api/v10/webhooks/")).length, 1);
+});
+
+test("待ちの秒: 読めない・負・無限は既定 1 秒", () => {
+  assert.equal(seconds("0.25"), 0.25);
+  assert.equal(seconds(2), 2);
+  for (const v of ["abc", "", null, undefined, -1, Infinity, NaN, "Infinity"]) assert.equal(seconds(v), 1, String(v));
+});
+
+test("429: retry_after が読めなければ 1 秒待って送り直す。global でも壊れない", async () => {
+  fake.rest.on(isMsg("20"), { status: 429, body: { message: "x", retry_after: "soon", global: true } });
+  const r = rest();
+  const t0 = Date.now();
+  await r.createMessage("20", { content: "x" });
+  const other = await r.createChannel("10", { name: "p" }).then(() => Date.now() - t0);
+  assert.ok(Date.now() - t0 >= 950 && Date.now() - t0 < 3000, `待った: ${Date.now() - t0}ms`);
+  assert.ok(other < 3000);
+});
+
+test("Reset-After が読めなくても待ち続けない", async () => {
+  fake.rest.on(isMsg("20"), { status: 200, body: { id: "1", channel_id: "20", content: "" }, headers: { "X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "never" } });
+  const r = rest();
+  await r.createMessage("20", { content: "1" });
+  const t0 = Date.now();
+  await r.createMessage("20", { content: "2" });
+  assert.ok(Date.now() - t0 < 2000, `${Date.now() - t0}ms`);
+});
+
+test("429: 60 秒を超える待ちは待たずに誤りで返し、待ちの秒を持たせる", async () => {
+  assert.equal(MAX_WAIT_MS, 60_000);
+  fake.rest.on(isMsg("20"), { status: 429, body: { message: "x", retry_after: 120, global: false } });
+  const t0 = Date.now();
+  await assert.rejects(rest().createMessage("20", { content: "x" }), (e: unknown) => e instanceof DiscordHttpError && e.status === 429 && e.retryAfterMs === 120_000 && /120 秒/.test(e.message));
+  assert.ok(Date.now() - t0 < 1000);
+  assert.equal(sent("20").length, 1);
 });
 
 test("4xx: 誤りの文に id・トークン・webhook の token を出さない", async () => {
@@ -167,4 +214,7 @@ test("redact: トークン・webhook の URL・interaction の token・Authoriza
   assert.ok(s.includes(`/webhooks/${MASK}/${MASK}?wait=true`));
   assert.ok(s.includes(`/interactions/${MASK}/${MASK}/callback`));
   assert.equal(redact("short ab", ["ab"]), "short ab", "8 字未満は伏せない");
+  const j = redact(JSON.stringify({ op: 2, d: { token: "some-other-secret-value", intents: 1 } }));
+  assert.ok(!j.includes("some-other-secret-value"));
+  assert.ok(j.includes(`"token":"${MASK}"`));
 });

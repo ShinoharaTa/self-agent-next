@@ -260,6 +260,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 - **受け付ける相手**: 作者 = オーナーの ID・Bot でない・webhook でない・今のサーバー・category `san` の中。ほかは捨てる。他人の押下は ephemeral の定型文。Server でも照合する（§3.4）
 - **PIN**（K8。危険の印・見えない所の在るカードだけ）: Server の台帳に scrypt のハッシュ。設定は CLI だけ（`san pin set`）。入力は modal、口は値を A18 に渡すだけで持たない。検査は Server（`via=discord` の危険の許可は PIN が合わなければ 403）。カード 1 枚で 3 回・続けて 5 回違えば閉じ、開けるのは CLI。未設定なら Discord から危険は通らない
 - **ID を書かない**: トークンは口の置き場（`~/.config/self-agent-next/discord.json`。0600）。オーナーの ID・サーバーの ID は Server の設定（§3.4）。channel・投稿・webhook は口の DB。リポジトリには `<…>` の見本だけ
+- **同じ uid から読める**: 口のトークンと設定は、同じ uid のプロセスから読める（`/proc/<pid>/environ`・設定ファイル）。守りは判定の `secret`・`self` の型と、要求元の見分け（§3.4）だけ
 
 ## 7. 今の Bot を右腕にする（K6・K13・K14）
 - **旧 self-agent はもう止めた**（2026-12-18。オーナーの指示「古い self agent はいま稼働してないので停めてしまってもいいよ」）。`~/.claude/settings.json` の旧宛てのフック 5 つを外してから、旧の user unit を止め、自動起動を無効にした。控えと戻し方は残してある

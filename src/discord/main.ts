@@ -4,12 +4,13 @@
 // 有効かは Server の status の discord_enabled（D2a が足す）。true の時だけ繋ぐ。無い・false なら繋がずに終わる（§6 の止め手）。
 // 終わり方（終了コード。unit の RestartPreventExitStatus と組）:
 //   0 = 止められた（SIGTERM・SIGINT。Gateway を 1000 で閉じて静かに終わる）
-//   1 = Server に繋げない・思わぬ誤り（unit が上げ直す）
-//   2 = やり直せない誤り（設定・トークン・intents。上げ直しても同じなので上げ直さない）
+//   1 = 思わぬ誤り（unit が上げ直す）。Server が落ちている間は終わらずに待って訊き直す（unit の StartLimit を使い切らない）
+//   2 = やり直せない誤り（設定・トークン・intents・許していない行き先。上げ直しても同じなので上げ直さない）
 //   3 = 無効（discord_enabled が true でない。上げ直さない）
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { ApiError, Client, Unreachable } from "../cli/client.ts";
 import { resolvePaths } from "../paths.ts";
 import { Gateway, type WebSocketLike } from "./gateway.ts";
@@ -20,6 +21,38 @@ import type { Ready } from "./types.ts";
 type Env = Record<string, string | undefined>;
 
 export const EXIT = { stopped: 0, retry: 1, fatal: 2, disabled: 3 } as const;
+
+export const SERVER_RETRY_BASE_MS = 1_000;    // Server に訊き直す待ち（倍々・上限 60 秒）
+export const SERVER_RETRY_MAX_MS = 60_000;
+export const SERVER_WAIT_LOG_MS = 5 * 60_000;  // 待っている事のログは最初と以後 5 分ごと
+
+// API の行き先（SAN_DISCORD_API）。既定以外は 127.0.0.1・localhost の http だけ（偽の Discord。テストの台）
+export function apiBaseOf(env: Env): { base: string; local: boolean } {
+  const v = env.SAN_DISCORD_API;
+  if (!v || v === API_BASE) return { base: API_BASE, local: false };
+  let u: URL;
+  try {
+    u = new URL(v);
+  } catch {
+    throw new Error("SAN_DISCORD_API が URL でない");
+  }
+  if (u.protocol !== "http:" || (u.hostname !== "127.0.0.1" && u.hostname !== "localhost")) {
+    throw new Error("SAN_DISCORD_API は http://127.0.0.1 か http://localhost だけ");
+  }
+  return { base: v, local: true };
+}
+
+// Gateway の URL（/gateway/bot の url・resume_gateway_url）の行き先。既定の API なら wss:// で discord.gg かその下位、差し替えなら ws://127.0.0.1 だけ
+export function gatewayUrlAllowed(url: string, local: boolean): boolean {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  if (local) return u.protocol === "ws:" && u.hostname === "127.0.0.1";
+  return u.protocol === "wss:" && (u.hostname === "discord.gg" || u.hostname.endsWith(".discord.gg"));
+}
 
 export type PortSettings = { token: string };
 
@@ -57,6 +90,9 @@ export type PortOptions = {
   env?: Env;
   log?: (line: string) => void;
   WebSocket?: new (url: string) => WebSocketLike;
+  signal?: AbortSignal;          // Server を待っている間に止める
+  serverRetryBaseMs?: number;
+  serverRetryMaxMs?: number;
 };
 
 export type Port = {
@@ -73,34 +109,54 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
 
   let settings: PortSettings;
   let socketPath: string;
+  let api: { base: string; local: boolean };
   try {
     settings = loadPortSettings(portSettingsPath(env));
     socketPath = resolvePaths(env).socket;
+    api = apiBaseOf(env);
   } catch (e) {
     log(`Discord の口: 起動できない: ${e instanceof Error ? e.message : String(e)}`);
     return end(EXIT.fatal);
   }
   const say = (l: string): void => log(redact(l, [settings.token]));
 
-  // Server が有効と言う時だけ繋ぐ
-  try {
-    const status = await new Client({ socketPath }).call<{ discord_enabled?: unknown }>("GET", "/api/status");
-    if (status.discord_enabled !== true) {
-      say("Discord の口: Server で無効（discord_enabled が true でない）なので繋がない。`san discord on` で有効にする");
-      return end(EXIT.disabled);
+  // Server が有効と言う時だけ繋ぐ。Server が落ちている・答えない間は待って訊き直す
+  const base = o.serverRetryBaseMs ?? SERVER_RETRY_BASE_MS;
+  const max = o.serverRetryMaxMs ?? SERVER_RETRY_MAX_MS;
+  let lastWaitLog = -Infinity;
+  for (let n = 0; ; n++) {
+    if (o.signal?.aborted) return end(EXIT.stopped);
+    try {
+      const status = await new Client({ socketPath }).call<{ discord_enabled?: unknown }>("GET", "/api/status");
+      if (status.discord_enabled !== true) {
+        say("Discord の口: Server で無効（discord_enabled が true でない）なので繋がない。`san discord on` で有効にする");
+        return end(EXIT.disabled);
+      }
+      if (n > 0) say("Discord の口: Server に訊けた。続ける");
+      break;
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "discord_off") {
+        say("Discord の口: Server で無効（discord_off）なので繋がない");
+        return end(EXIT.disabled);
+      }
+      if (!(e instanceof Unreachable || e instanceof ApiError)) throw e;
+      if (Date.now() - lastWaitLog >= SERVER_WAIT_LOG_MS) {
+        lastWaitLog = Date.now();
+        say(`Discord の口: Server に訊けない（${e.message}）。待って訊き直す`);
+      }
     }
-  } catch (e) {
-    if (e instanceof Unreachable || e instanceof ApiError) {
-      say(`Discord の口: Server に訊けない: ${e.message}`);
-      return end(EXIT.retry);
+    try {
+      await delay(Math.min(max, base * 2 ** Math.min(n, 30)), undefined, o.signal ? { signal: o.signal } : {});
+    } catch {
+      return end(EXIT.stopped);
     }
-    throw e;
   }
 
-  const rest = new Rest({ token: settings.token, base: env.SAN_DISCORD_API || API_BASE, log: say });
+  const rest = new Rest({ token: settings.token, base: api.base, log: say });
   const gateway = new Gateway({
     token: settings.token,
-    gatewayUrl: async () => (await rest.gatewayBot()).url,
+    gatewayBot: () => rest.gatewayBot(),
+    allowUrl: (url) => gatewayUrlAllowed(url, api.local),
     log: say,
     ...(o.WebSocket ? { WebSocket: o.WebSocket } : {}),
     onDispatch: (ev) => {
@@ -118,14 +174,16 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
 async function main(): Promise<void> {
   let port: Port | null = null;
   let stopping = false;
+  const ac = new AbortController();
   const stop = (): void => {
     stopping = true;
+    ac.abort();
     port?.stop();
   };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
   try {
-    port = await startPort({ log: (l) => console.error(l) });
+    port = await startPort({ log: (l) => console.error(l), signal: ac.signal });
   } catch (e) {
     console.error(`Discord の口: 思わぬ誤り: ${e instanceof Error ? e.message : String(e)}`);
     process.exit(EXIT.retry);

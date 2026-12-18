@@ -8,10 +8,13 @@ export const MASK = "[伏せ]";
 const TOKEN_PATH = /\/(webhooks|interactions)\/[^/?#\s"']+\/[^/?#\s"']+/gi;
 // Authorization の値
 const AUTH = /\b(Bot|Bearer)\s+[^\s"',]+/g;
+// JSON の中の "token": "…"（identify の本文・webhook の作成の応答など）
+const JSON_TOKEN = /"token"\s*:\s*"(?:[^"\\]|\\.)*"/g;
 
 // secrets に渡した文字列（トークンなど）は、在れば全部伏せる。短すぎる物（8 字未満）は誤って普通の語を伏せるので使わない。
 export function redact(text: string, secrets: readonly string[] = []): string {
   let out = text;
   for (const s of secrets) if (s.length >= 8) out = out.split(s).join(MASK);
-  return out.replace(TOKEN_PATH, (_m, kind: string) => `/${kind}/${MASK}/${MASK}`).replace(AUTH, (_m, kind: string) => `${kind} ${MASK}`);
+  return out.replace(TOKEN_PATH, (_m, kind: string) => `/${kind}/${MASK}/${MASK}`).replace(AUTH, (_m, kind: string) => `${kind} ${MASK}`)
+    .replace(JSON_TOKEN, `"token":"${MASK}"`);
 }

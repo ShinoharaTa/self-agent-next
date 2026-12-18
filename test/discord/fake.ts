@@ -36,6 +36,7 @@ export class FakeConn {
   readonly received: Payload[] = [];
   closedBy: "client" | "server" | null = null;
   clientCloseCode: number | null = null;   // 口が送った close の番号
+  readonly at = Date.now();               // 繋いだ時刻
   seq = 0;
   readonly #socket: Socket;
   readonly #gw: FakeGateway;
@@ -127,6 +128,8 @@ export class FakeGateway {
   heartbeatInterval = 1000;
   ack = true;               // false で heartbeat に ack を返さない
   autoReady = true;         // identify に READY を返す
+  identifyInvalid = false;  // identify に op 9（d:false）を返す（identify の嵐を見る）
+  hello = true;             // false で繋いでも hello を送らない
   resumeOk = true;          // false で resume に op 9（d:false）を返す
   refuse = 0;               // この数だけ upgrade を断る（繋ぎ直しの待ちを見る）
   readonly conns: FakeConn[] = [];
@@ -139,6 +142,7 @@ export class FakeGateway {
     if (p.op === 1) {
       if (this.ack) conn.send({ op: 11, d: null });
     } else if (p.op === 2) {
+      if (this.identifyInvalid) return conn.send({ op: 9, d: false });
       if (!this.autoReady) return;
       const id = `fake-session-${++this.#n}`;
       this.sessions.add(id);
@@ -181,7 +185,7 @@ export class FakeGateway {
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     const conn = new FakeConn(socket, path, this);
     this.conns.push(conn);
-    conn.send({ op: 10, d: { heartbeat_interval: this.heartbeatInterval } });
+    if (this.hello) conn.send({ op: 10, d: { heartbeat_interval: this.heartbeatInterval } });
   }
 }
 
@@ -195,6 +199,7 @@ export class FakeRest {
   readonly #rules: Rule[] = [];
   #id = 1000;
   gatewayUrl = "";
+  startLimit = { total: 1000, remaining: 999, reset_after: 0, max_concurrency: 1 };
 
   // 当たる要求に、times 回だけ差し込む応答（先に足した物が先）
   on(match: (r: RestRecord) => boolean, reply: Rule["reply"], times = 1): void {
@@ -215,7 +220,7 @@ export class FakeRest {
     const p = r.path.replace(/^\/api\/v10/, "");
     let m: RegExpExecArray | null;
     if (r.method === "GET" && p === "/gateway/bot") {
-      return { status: 200, body: { url: this.gatewayUrl, shards: 1, session_start_limit: { total: 1000, remaining: 999, reset_after: 0, max_concurrency: 1 } } };
+      return { status: 200, body: { url: this.gatewayUrl, shards: 1, session_start_limit: this.startLimit } };
     }
     if ((m = /^\/channels\/(\w+)\/messages(?:\/(\w+))?$/.exec(p)) && (r.method === "POST" || r.method === "PATCH")) {
       return { status: 200, body: { id: m[2] ?? this.#nextId(), channel_id: m[1], content: r.body?.content ?? "", author: { id: "1", username: "fake-bot", bot: true } } };

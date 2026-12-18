@@ -7,7 +7,7 @@ import { createServer, request, type Server } from "node:http";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { EXIT, loadPortSettings, startPort } from "../../src/discord/main.ts";
+import { EXIT, SERVER_RETRY_MAX_MS, apiBaseOf, gatewayUrlAllowed, loadPortSettings, startPort } from "../../src/discord/main.ts";
 import { startApp, type App } from "../http/app.ts";
 import { makeTmpDir, type TmpDir } from "../helpers/tmp-db.ts";
 import { FakeDiscord, until } from "./fake.ts";
@@ -47,7 +47,7 @@ before(async () => {
   app = await startApp({ turns: [[]] }, { clock: "real" });
   tmp = makeTmpDir();
   fake = await FakeDiscord.start();
-  fake.gw.heartbeatInterval = 200;
+  fake.gw.heartbeatInterval = 1000;   // 口の下限（1 秒）以上
   settings = join(tmp.dir, "discord.json");
   writeFileSync(settings, JSON.stringify({ token: TOKEN }));
   chmodSync(settings, 0o600);
@@ -107,9 +107,55 @@ test("Server の status に discord_enabled が無い（D2a の前）なら、�
   assert.ok(logs.some((l) => l.includes("無効")));
 });
 
-test("Server に繋げなければ 1 で終わる（unit が上げ直す）", async () => {
-  const port = await startPort({ env: envFor(join(tmp.dir, "nowhere")), log: () => undefined });
-  assert.equal(await port.done, EXIT.retry);
+test("Server が落ちていれば、終わらずに待って訊き直し、戻れば続ける（待ちのログは最初の 1 行だけ）", async () => {
+  assert.equal(SERVER_RETRY_MAX_MS, 60_000);
+  const run = join(tmp.dir, "late");
+  mkdirSync(join(run, "self-agent-next"), { recursive: true, mode: 0o700 });
+  const logs: string[] = [];
+  const n = fake.gw.conns.length;
+  const starting = startPort({ env: envFor(run), log: (l) => logs.push(l), serverRetryBaseMs: 20, serverRetryMaxMs: 80 });
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(logs.filter((l) => l.includes("待って訊き直す")).length, 1, logs.join("\n"));
+  const late = await startProxy(app.sock, join(run, "self-agent-next", "api.sock"));
+  try {
+    const port = await starting;
+    await fake.gw.conn(n);
+    await until(() => logs.some((l) => l.includes("READY")), "READY");
+    assert.ok(logs.some((l) => l.includes("続ける")));
+    port.stop();
+    assert.equal(await port.done, EXIT.stopped);
+  } finally {
+    await new Promise<void>((r) => late.close(() => r()));
+  }
+});
+
+test("Server を待っている間に止められたら 0 で終わる", async () => {
+  const ac = new AbortController();
+  const starting = startPort({ env: envFor(join(tmp.dir, "nowhere")), log: () => undefined, serverRetryBaseMs: 20, signal: ac.signal });
+  setTimeout(() => ac.abort(), 100);
+  assert.equal(await (await starting).done, EXIT.stopped);
+});
+
+test("API の行き先: 既定以外は 127.0.0.1・localhost の http だけ。ほかは 2 で終わる", async () => {
+  assert.deepEqual(apiBaseOf({}), { base: "https://discord.com/api/v10", local: false });
+  assert.equal(apiBaseOf({ SAN_DISCORD_API: "http://localhost:9/api/v10" }).local, true);
+  for (const bad of ["https://example.com/api", "http://10.0.0.1:1/api", "ftp://127.0.0.1/", "nonsense"]) {
+    assert.throws(() => apiBaseOf({ SAN_DISCORD_API: bad }), /SAN_DISCORD_API/, bad);
+  }
+  const logs: string[] = [];
+  const port = await startPort({ env: { ...envFor(proxyRun), SAN_DISCORD_API: "https://example.com/api/v10" }, log: (l) => logs.push(l) });
+  assert.equal(await port.done, EXIT.fatal);
+});
+
+test("Gateway の行き先: 既定は wss:// の discord.gg とその下位だけ、差し替えは ws://127.0.0.1 だけ", () => {
+  assert.ok(gatewayUrlAllowed("wss://gateway.discord.gg", false));
+  assert.ok(gatewayUrlAllowed("wss://gateway-us-east1-b.discord.gg", false));
+  assert.ok(gatewayUrlAllowed("wss://discord.gg", false));
+  for (const bad of ["ws://gateway.discord.gg", "wss://discord.gg.example.com", "wss://evildiscord.gg", "wss://127.0.0.1", "nonsense"]) {
+    assert.equal(gatewayUrlAllowed(bad, false), false, bad);
+  }
+  assert.ok(gatewayUrlAllowed("ws://127.0.0.1:1234/gateway", true));
+  for (const bad of ["wss://gateway.discord.gg", "ws://localhost:1/", "ws://10.0.0.1/"]) assert.equal(gatewayUrlAllowed(bad, true), false, bad);
 });
 
 test("偽の Discord に繋いで READY。SIGTERM で 1000 で閉じて 0 で終わる", async () => {

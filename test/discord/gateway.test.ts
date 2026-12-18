@@ -1,7 +1,7 @@
 // 最小の Gateway（src/discord/gateway.ts）を偽の Discord で: identify・resume・identify し直し・op 7・op 9・ack 切れ・close の番号・待ち。
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
-import { Gateway, backoffMs, type GatewayEnd } from "../../src/discord/gateway.ts";
+import { BACKOFF_MAX_MS, Gateway, IDENTIFY_INTERVAL_MS, START_LIMIT_FLOOR, backoffMs, type GatewayEnd, type GatewayOptions } from "../../src/discord/gateway.ts";
 import { Rest } from "../../src/discord/rest.ts";
 import { INTENTS, type Dispatch } from "../../src/discord/types.ts";
 import { FakeDiscord, until, type FakeConn } from "./fake.ts";
@@ -25,16 +25,19 @@ afterEach(async () => {
   await fake.close();
 });
 
-function startGateway(o: { backoffBaseMs?: number } = {}): Gateway {
+function startGateway(o: Partial<GatewayOptions> = {}): Gateway {
   const rest = new Rest({ token: TOKEN, base: fake.apiBase, log: (l) => logs.push(l) });
   gw = new Gateway({
     token: TOKEN,
-    gatewayUrl: async () => (await rest.gatewayBot()).url,
+    gatewayBot: () => rest.gatewayBot(),
     onDispatch: (ev) => events.push(ev),
     log: (l) => logs.push(l),
     random: () => 0.5,
-    backoffBaseMs: o.backoffBaseMs ?? 20,
+    backoffBaseMs: 20,
     invalidSessionWaitMs: () => 10,
+    identifyIntervalMs: 0,
+    minHeartbeatMs: 10,
+    ...o,
   });
   gw.start();
   return gw;
@@ -179,7 +182,9 @@ test("繋げない時は指数の待ちで繋ぎ直し、READY で待ちが戻�
   assert.ok(t[2]! - t[1]! > t[1]! - t[0]!, `待ちが延びる: ${t.map((x) => x - t[0]!).join(",")}`);
   assert.equal(backoffMs(0), 1000);
   assert.equal(backoffMs(3), 8000);
-  assert.equal(backoffMs(10), 60_000, "上限 60 秒");
+  assert.equal(backoffMs(9), 300_000, "上限 5 分");
+  assert.equal(BACKOFF_MAX_MS, 300_000);
+  assert.ok(86_400_000 / BACKOFF_MAX_MS < 1000, "READY の前に切れ続けても 1 日の identify が 1000 を超えない");
 });
 
 test("stop: 1000 で閉じ、繋ぎ直さない", async () => {
@@ -191,5 +196,86 @@ test("stop: 1000 で閉じ、繋ぎ直さない", async () => {
   await until(() => c0.clientCloseCode !== null, "close");
   assert.equal(c0.clientCloseCode, 1000);
   await new Promise((r) => setTimeout(r, 100));
+  assert.equal(fake.gw.conns.length, 1);
+});
+
+test("identify の嵐: identify に op 9 が続くと、繋ぎ直しの待ちが延びる（op 9 も数える）", async () => {
+  fake.gw.identifyInvalid = true;
+  startGateway({ backoffBaseMs: 40 });
+  await fake.gw.conn(4, 5000);
+  const gaps = fake.gw.conns.slice(0, 5).map((c, i, a) => (i === 0 ? 0 : c.at - a[i - 1]!.at)).slice(1);
+  // 待ちは 10（Discord の勧め）・40・80・160 ms
+  assert.ok(gaps[3]! >= 150 && gaps[3]! > gaps[2]! && gaps[2]! > gaps[1]!, `間: ${gaps.join(",")}`);
+});
+
+test("identify の嵐: identify の間は最低の間を空ける（既定 5 秒）", async () => {
+  assert.equal(IDENTIFY_INTERVAL_MS, 5000);
+  fake.gw.identifyInvalid = true;
+  const times: number[] = [];
+  startGateway({ identifyIntervalMs: 300, backoffBaseMs: 1 });
+  const seen = (): number => fake.gw.conns.reduce((n, c) => n + c.received.filter((p) => p.op === 2).length, 0);
+  let last = 0;
+  await until(() => {
+    const n = seen();
+    if (n > last) { times.push(Date.now()); last = n; }
+    return n >= 3;
+  }, "identify 3 回", 5000);
+  for (let i = 1; i < times.length; i++) assert.ok(times[i]! - times[i - 1]! >= 280, `間 ${times[i]! - times[i - 1]!}ms`);
+});
+
+test("session_start_limit の残りが少なければ reset_after まで待ち、ログに 1 行", async () => {
+  assert.equal(START_LIMIT_FLOOR, 50);
+  fake.rest.startLimit = { total: 1000, remaining: 3, reset_after: 400, max_concurrency: 1 };
+  const t0 = Date.now();
+  startGateway();
+  await until(() => names().includes("READY"), "READY", 5000);
+  assert.ok(Date.now() - t0 >= 380, `待った: ${Date.now() - t0}ms`);
+  assert.equal(logs.filter((l) => l.includes("identify の残り")).length, 1);
+});
+
+test("hello が来なければ時間切れで切って繋ぎ直す", async () => {
+  fake.gw.hello = false;
+  startGateway({ helloTimeoutMs: 100 });
+  const c0 = await fake.gw.conn(0);
+  fake.gw.hello = true;
+  await fake.gw.conn(1, 3000);
+  assert.ok(!c0.open || c0.clientCloseCode !== null);
+  assert.ok(logs.some((l) => l.includes("hello が来ない")));
+  await until(() => names().includes("READY"), "READY");
+});
+
+test("heartbeat_interval が下限より短いと切って繋ぎ直す", async () => {
+  fake.gw.heartbeatInterval = 5;
+  startGateway({ minHeartbeatMs: 50 });
+  const c0 = await fake.gw.conn(0);
+  await until(() => logs.some((l) => l.includes("heartbeat_interval")), "ログ");
+  assert.ok(!c0.received.some((p) => p.op === 2), "identify しない");
+  fake.gw.heartbeatInterval = 1000;
+  await until(() => names().includes("READY"), "READY", 5000);
+});
+
+test("resume の URL に繋げなければ /gateway/bot へ戻って identify する", async () => {
+  startGateway();
+  const c0 = await fake.gw.conn(0);
+  await until(() => names().includes("READY"), "READY");
+  fake.gw.refuse = 1;
+  c0.send({ op: 7, d: null });
+  const c1 = await fake.gw.conn(1, 5000);
+  assert.equal(c1.path, "/gateway");
+  await fake.gw.received(c1, 2);
+  assert.ok(logs.some((l) => l.includes("resume の URL に繋げない")));
+});
+
+test("許していない Gateway の URL なら繋がずに止まる", async () => {
+  const g = startGateway({ allowUrl: () => false });
+  const end = await g.ended;
+  assert.equal(end.kind, "fatal");
+  assert.equal(fake.gw.conns.length, 0);
+});
+
+test("許していない resume_gateway_url が READY で来たら止まる", async () => {
+  const g = startGateway({ allowUrl: (u) => u.endsWith("/gateway") });
+  const end = await g.ended;
+  assert.equal(end.kind, "fatal");
   assert.equal(fake.gw.conns.length, 1);
 });
