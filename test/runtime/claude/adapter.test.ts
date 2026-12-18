@@ -283,33 +283,46 @@ test("MCP: 渡るのは .claude.json の直下の mcpServers だけ。projects[c
   assert.deepEqual(h.logs, []);
 });
 
-test("MCP: ファイルが無い・壊れた JSON・mcpServers が配列・FIFO → mcpServers は空で起き、値は Event・記録に出ない", { timeout: 5000 }, async () => {
-  const cases: [string, string | null, boolean][] = [
-    ["absent", null, false], ["broken", '{"mcpServers":{"a":{"command":"secret-value"', false],
-    ["array", JSON.stringify({ mcpServers: [{ command: "secret-value" }] }), false], ["fifo", null, true],
+test("MCP: ファイルが無い・壊れた JSON・mcpServers が配列・FIFO・16MiB 超 → mcpServers は空で起き、notice の Event が 1 つ（無いのは出ない）。値は Event・記録に出ない", { timeout: 5000 }, async () => {
+  const cases: [string, string | null, boolean, string | null][] = [
+    ["absent", null, false, null], ["broken", '{"mcpServers":{"a":{"command":"secret-value"', false, "not-json"],
+    ["array", JSON.stringify({ mcpServers: [{ command: "secret-value" }] }), false, "not-json"], ["fifo", null, true, "not-file"],
+    ["big", JSON.stringify({ mcpServers: { a: { command: "secret-value" } }, pad: "x".repeat(16 * 1024 * 1024) }), false, "too-big"],
   ];
-  for (const [name, body, fifo] of cases) {
+  for (const [name, body, fifo, reason] of cases) {
     const p = mcpPlace(name, body, { fifo });
     const h = harness(async function* () { yield init; yield success; }, { cwd: p.cwd, parentEnv: p.parentEnv });
     const events = await collect(h.rt.run(h.spec));
     assert.equal(h.seen.length, 1, name);
     assert.equal(h.seen[0]!.strictMcpConfig, true, name);
     assert.deepEqual(Object.keys(h.seen[0]!.mcpServers!), [], name);
-    assert.deepEqual(events.map((e) => e.type), ["started", "result"], name);
-    assert.equal(h.logs.length, name === "absent" ? 0 : 1, name);   // 無いのは正常なので記録しない
-    if (name !== "absent") assert.match(h.logs[0]!, new RegExp(`MCP 無しで起こした（理由: ${name === "fifo" ? "通常ファイルでない" : "JSON でない"}）`), name);
+    if (reason === null) assert.deepEqual(events.map((e) => e.type), ["started", "result"], name);   // 無いのは正常なので出さない
+    else assert.deepEqual(events.slice(0, 1), [{ type: "notice", kind: "mcp_degraded", reason, count: 0 }], name);
+    assert.deepEqual(events.slice(reason === null ? 0 : 1).map((e) => e.type), ["started", "result"], name);
+    assert.deepEqual(h.logs, [], name);
     assert.ok(!JSON.stringify([events, h.logs]).includes("secret-value"), name);
   }
 });
 
-test("MCP: 型・形の違う項目は落とし、記録には数だけ出す。__proto__ の名前でも壊れない", async () => {
-  const p = mcpPlace("mixed", '{"mcpServers":{"__proto__":{"command":"x"},"ok":{"type":"http","url":"https://example.invalid","headers":{"Authorization":"secret-value"}},"ws":{"type":"ws","url":"secret-value"},"bad":{"type":"sse"}}}');
+test("MCP: 型・形・名前の違う項目と数の上限を超えた項目は落とし、理由ごとに数だけの notice を出す。名前・値は載せない。__proto__ の名前でも壊れない", async () => {
+  const p = mcpPlace("mixed", '{"mcpServers":{"__proto__":{"command":"x"},"ok":{"type":"http","url":"https://example.invalid","headers":{"Authorization":"secret-value"}},"ws":{"type":"ws","url":"secret-value"},"bad":{"type":"sse"},"bad name":{"command":"x"}}}');
   const h = harness(async function* () { yield init; yield success; }, { cwd: p.cwd, parentEnv: p.parentEnv });
-  await collect(h.rt.run(h.spec));
+  const events = await collect(h.rt.run(h.spec));
   assert.deepEqual(Object.keys(h.seen[0]!.mcpServers!).sort(), ["__proto__", "ok"]);
-  assert.equal(h.logs.length, 1);
-  assert.match(h.logs[0]!, /2 個/);
-  assert.ok(!h.logs[0]!.includes("secret-value") && !h.logs[0]!.includes("ws"));
+  assert.deepEqual(events.filter((e) => e.type === "notice"), [
+    { type: "notice", kind: "mcp_degraded", reason: "bad-name", count: 1 },
+    { type: "notice", kind: "mcp_degraded", reason: "bad-shape", count: 2 },
+  ]);
+  assert.deepEqual(h.logs, []);
+  const text = JSON.stringify(events);
+  assert.ok(!text.includes("secret-value") && !text.includes("ws") && !text.includes("bad name") && !text.includes("example.invalid"));
+  // 上限を超えた分
+  const many: Record<string, unknown> = {};
+  for (let i = 0; i < 66; i++) many[`s${i}`] = { command: "x" };
+  const q = mcpPlace("many", JSON.stringify({ mcpServers: many }));
+  const h2 = harness(async function* () { yield init; yield success; }, { cwd: q.cwd, parentEnv: q.parentEnv });
+  const ev2 = await collect(h2.rt.run(h2.spec));
+  assert.deepEqual(ev2.filter((e) => e.type === "notice"), [{ type: "notice", kind: "mcp_degraded", reason: "too-many", count: 2 }]);
 });
 
 // ---- 設定ファイルの env（§5.5 の 6） ----

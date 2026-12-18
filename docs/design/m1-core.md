@@ -21,7 +21,7 @@ turns(id PK, session_id ! →sessions, status ! in('queued','running','waiting_a
   owner_boot, unit, error_kind, error_raw, usage, created_at int !, started_at int, ended_at int)   -- via: 'web'|'cli'（M4 で 'discord'）
   -- INDEX(session_id,created_at)／INDEX(status)／UNIQUE INDEX(session_id) WHERE status IN ('queued','running','waiting_approval')
 lines(seq int PK AUTOINCREMENT, session_id ! →sessions, turn_id →turns, kind ! in('user','assistant','tool','system'), body !, created_at int !)
-  -- INDEX(session_id,seq)。追記だけ。user = 発言（ターンを作った時）／assistant = text／tool = tool の Event／system = 停止・中断・枠待ち・承認の結果。body は {text}、tool だけ {call_id,name,summary,ok}
+  -- INDEX(session_id,seq)。追記だけ。user = 発言（ターンを作った時）／assistant = text／tool = tool の Event／system = 停止・中断・枠待ち・承認の結果・MCP の設定の知らせ（§5.7）。body は {text}、tool だけ {call_id,name,summary,ok}
 approvals(id PK, server_id ! →servers, session_id ! →sessions, turn_id ! →turns, request_id !, kind ! in('permission','question'),
   tool !, input !, summary !, rule !, danger int ! DEFAULT 0, status ! DEFAULT 'pending' in('pending','allowed','denied','expired','cancelled'),
   answer, expires_at int !, decided_at int, via, device_id →devices, created_at int !)
@@ -99,6 +99,7 @@ export type Event =
   | { type: "permission_request"; requestId: string; tool: string; input: Record<string, unknown>; title?: string }
   | { type: "question"; requestId: string; questions: Question[] }
   | { type: "quota"; status: "allowed" | "warning" | "rejected"; window: string; resetsAt: number | null; raw: unknown }  // resetsAt は ms。window が無い基盤は ""
+  | { type: "notice"; kind: "mcp_degraded"; reason: McpDegraded; count: number }   // §5.7。MCP の設定を読めずに MCP 無し（too-big・not-json・not-file・unreadable。count は 0）・一部を落とした（bad-name・bad-shape・too-many。count は数）。始めの前に出る。名前・値は載せない（#50）
   | { type: "result"; conversationId: string; usage: Usage }
   | { type: "error"; kind: ErrorKind; message: string; resetsAt?: number | null; raw: unknown };   // resetsAt は kind=quota のとき（ms）
 export type Answer = { requestId: string } & ({ behavior: "allow"; answers?: Record<string, string> } | { behavior: "deny"; message: string });  // answers は question のとき（問いの文 → 答え）
@@ -142,7 +143,8 @@ export type BusEvent =                          // プロセス内の出来事�
   | { type: "turn.ended"; turnId: string; sessionId: string; status: string }   // done・failed・stopped・interrupted・quota_wait・retried
   | { type: "approval"; approvalId: string }                                    // 出来た・決まった
   | { type: "notice.created"; noticeId: string } | { type: "notice.handled"; noticeId: string }
-  | { type: "quota"; runtime: RuntimeId; account: string; window: string };
+  | { type: "quota"; runtime: RuntimeId; account: string; window: string }
+  | { type: "mcp_degraded"; reason: McpDegraded; sessionId: string; turnId: string };   // §5.7。同じ理由で起動中に 1 回。M4 の Discord で知らせに繋ぐ（今は聞き手が無く、SSE・Webhook は流さない。#50）
 export interface Bus { emit(e: BusEvent): void; on(fn: (e: BusEvent) => void): () => void }   // 実装は core/bus.ts（#19）
 ```
 ### 3.3 Claude のアダプタ（#18）と、偽の基盤（#17）
@@ -292,9 +294,10 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 - **目的**: 登録したリポジトリの `.mcp.json`（と local 範囲・プラグイン・エージェント定義の `mcpServers`）のサーバーが、承認なしで起きる経路を塞ぐ。今の起こし方では、未信頼の一時フォルダの `.mcp.json` の stdio のサーバーが確認なしで起きる【確: m0-results.md「#43」の T1】
 - **常に strict・外せない**: アダプタは `strictMcpConfig:true` を必ず渡す。設定・`TurnSpec`・API に切る口を作らない。起きるのはアダプタが `mcpServers` で渡した物だけ（strict で `.mcp.json` のサーバーは起きない【確: T1】。エージェント定義の frontmatter の物も strict では起きない【型: `strictMcpConfig` の説明「on-disk agent frontmatter — including subagent frontmatter MCP」。実測では strict 無しでも起きず、原因は未切り分け（T4）】）
 - **渡す物**: `${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json` の直下の `mcpServers`（user 範囲）のうち、名前が `^[A-Za-z0-9_-]{1,64}$` で、型が stdio（`type` 無しを含む）・http・sse で、要る項目（stdio は空でない `command`、http・sse は `http:`・`https:` の `url`（`new URL` で確かめる））と知っている項目（`args` は文字列の並び、`env`・`headers` は文字列の値の表、`timeout` は数、`alwaysLoad` は真偽）の型が合う物を全部。知らない項目はそのまま渡す。64 個まで（超えた分は落とす）。ターンごとに読み直す。相対の `CLAUDE_CONFIG_DIR` は使わず `$HOME` に倒す。`projects[…]` と cwd の下は読まない。渡した物は strict でも `connected` になり、http の物も `needs-auth` に落ちない【確: T2】
-- **読めないときは空**: ファイルが無い・読めない（通常のファイルでない・16MiB を超える。§5.5 の 6 と同じ読み方で、上限だけ大きい。頭の BOM は取り除く）・JSON でない（claude 自身が書いている最中に当たった時のため、50ms 空けて 1 回だけ読み直す）・`mcpServers` がオブジェクトでない → `mcpServers:{}` で起こす（断らない）。名前・型・形の違う項目は 1 つずつ落とす。読めなかったときは黙らず、記録（`log`。§3.1 の Event に警告の種類が無いため）に「user 範囲の MCP の設定を読めなかったので、MCP 無しで起こした（理由: 大きすぎる / JSON でない / 通常ファイルでない / 読めない）」を、落とした項目が在れば数を書き、中身（env・headers・URL・命令の引数）はログ・audit・Event・エラーの文に書かない。無いのは正常なので記録しない
+- **読めないときは空**: ファイルが無い・読めない（通常のファイルでない・16MiB を超える。§5.5 の 6 と同じ読み方で、上限だけ大きい。頭の BOM は取り除く）・JSON でない（claude 自身が書いている最中に当たった時のため、50ms 空けて 1 回だけ読み直す）・`mcpServers` がオブジェクトでない → `mcpServers:{}` で起こす（断らない）。名前・型・形の違う項目と、64 個を超えた項目は 1 つずつ落とし、名前が決まりに合わない（bad-name）→ 型・形が違う（bad-shape）→ 数の上限（too-many）の順に 1 つの理由へ数える。中身（env・headers・URL・命令の引数）と名前はログ・audit・Event・エラーの文に書かない。無いのは正常なので何も出さない
 - **claude.ai のコネクタ**: strict では起きない（`mcpServerStatus()` から消える）【確: T3】。M1 はコネクタ無しで進める（オーナーの決定）。戻すなら後の段で（strict を外さずに戻す道は未確認）。手がかり: `mcpServers` に `claudeai-proxy` 型を明示で渡す形が SDK の型に在る（未確認。後の段）
 - **承認の側**（§5.3）: `claude`（`npx`・`bunx` 越しの `@anthropic-ai/claude-code` も）の `mcp add` `add-json` `add-from-claude-desktop` `remove` `reset-project-choices`・`config set`・`plugin`/`plugins` の `install` `enable` `marketplace add`・`install` `update` `setup-token` `login` `logout` は必ず訊く `self`。`claude` を 1 語で許可の組に入れられない（422）。`~/.claude.json`（と `~/.claude.json.*`・`~/.claude/backups`）を読むのは `secret`
+- **知らせ方**（#50。オーナーの決定 2026-12-18）: 読めない・一部を落とした時、アダプタは理由ごとに `notice`（kind=`mcp_degraded`）の Event を 1 つ出す（§3.1）。core はそれを (1) 会話の流れの `system` の行にする: 「MCP の設定を読めなかったので、MCP 無しで起こした（理由: JSON でない）」「MCP の 2 個を渡さなかった（理由: 名前が決まりに合わない）」。理由は種類と数だけで、パス・名前・値・URL は書かない。同じセッションで前のターン（notice が来た・`started` まで来た最後のターン）にも在った理由は出さず、理由が変わった・直った後にまた起きたらもう一度出す。(2) 同じ理由の種類で、この Server の起動中に初めての時だけ `BusEvent` の `mcp_degraded` を出し、stderr（journal）に理由の種類とセッション id だけの 1 行を書く（§3.2。知らせは M4 の Discord で繋ぐ。notices の行にはしない: あなたの番になり、片付けが要るため）。どちらも覚えはメモリだけで（`started` で理由が無ければ消す）、Server を起こし直すと最初の 1 回がまた出る
 - **M2 以降**: プロジェクトの `.mcp.json` を承認つきで使う道・プラグインの MCP（M1 では失う）・コネクタ
 
 ## 6. 枠待ちとやり直し（#21。数値は arch §2.3・#21 の追記・今の self-agent の #483 の決定のまま）

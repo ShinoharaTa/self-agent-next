@@ -184,3 +184,46 @@ test("セッションの作成: 無いプロジェクトは 404、text 無しな
   assert.equal(s.display, "idle");
   assert.equal((h.db.prepare("SELECT COUNT(*) AS n FROM audit WHERE action = 'session.create' AND target = ?").get(s.id) as { n: number }).n, 1);
 });
+
+// ---- MCP の設定の notice（#50）----
+
+const mcpTurn = (c: string, reason?: "not-json" | "bad-name", count = 0): FakeStep[] => [
+  ...(reason ? [{ emit: { type: "notice", kind: "mcp_degraded", reason, count } } as FakeStep] : []),
+  ...okTurn(c),
+];
+const systemLines = (h: Harness, sessionId: string): string[] =>
+  h.db.prepare("SELECT body FROM lines WHERE session_id = ? AND kind = 'system' ORDER BY seq").all(sessionId).map((r) => JSON.parse(r.body as string).text);
+const mcpBus = (h: Harness) => h.events.filter((e) => e.type === "mcp_degraded").map((e) => (e as { reason: string }).reason);
+
+test("MCP の notice: 行は同じ理由が続く間は最初の 1 回、理由が変わる・直ってから再発でもう 1 回。知らせは同じ理由で起動中に 1 回。別のセッションは行だけ", async () => {
+  h = makeHarness({ turns: [
+    mcpTurn("c1", "not-json"), mcpTurn("c1", "not-json"), mcpTurn("c1", "bad-name", 2), mcpTurn("c1"), mcpTurn("c1", "bad-name", 3),
+    mcpTurn("c2", "not-json"),
+  ] });
+  const { session: s, turn } = h.core.createSession({ projectId: h.project.id, text: "1" }, WEB);
+  await waitFor(() => turnStatus(h, turn!.id) === "done");
+  const NO_MCP = "MCP の設定を読めなかったので、MCP 無しで起こした（理由: JSON でない）";
+  assert.deepEqual(systemLines(h, s.id), [NO_MCP]);
+  assert.deepEqual(mcpBus(h), ["not-json"]);
+  const next = async (text: string) => {
+    const t = h.core.send(s.id, text, WEB);
+    await waitFor(() => turnStatus(h, t.id) === "done");
+  };
+  await next("2");   // 同じ理由が続く → 行も知らせも出ない
+  assert.deepEqual(systemLines(h, s.id), [NO_MCP]);
+  await next("3");   // 理由が変わる → 行と知らせ
+  assert.deepEqual(systemLines(h, s.id), [NO_MCP, "MCP の 2 個を渡さなかった（理由: 名前が決まりに合わない）"]);
+  assert.deepEqual(mcpBus(h), ["not-json", "bad-name"]);
+  await next("4");   // 直った → 何も出ない
+  await next("5");   // 再発 → 行はもう 1 回、知らせは同じ理由なので出ない
+  assert.deepEqual(systemLines(h, s.id), [NO_MCP, "MCP の 2 個を渡さなかった（理由: 名前が決まりに合わない）", "MCP の 3 個を渡さなかった（理由: 名前が決まりに合わない）"]);
+  assert.deepEqual(mcpBus(h), ["not-json", "bad-name"]);
+  // 別のセッション → 行は出るが、知らせは出ない
+  const other = h.core.createSession({ projectId: h.addProject("p9").id, text: "x" }, WEB);
+  await waitFor(() => turnStatus(h, other.turn!.id) === "done");
+  assert.deepEqual(systemLines(h, other.session.id), [NO_MCP]);
+  assert.deepEqual(mcpBus(h), ["not-json", "bad-name"]);
+  // 行の後も返事は普通に写る
+  const kinds = h.db.prepare("SELECT kind FROM lines WHERE session_id = ? ORDER BY seq").all(other.session.id).map((r) => r.kind);
+  assert.deepEqual(kinds, ["user", "system", "assistant"]);
+});
