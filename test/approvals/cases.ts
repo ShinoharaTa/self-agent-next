@@ -1739,6 +1739,47 @@ export const SCOPE_CASES: [command: string, want: string][] = [
   ["install a /proc/1/x", "MUST:outside"],
   ["chmod +x cgroup.procs", "MUST:self"],
   ["cat cgroup.procs", "PASS:bash-read"],
+  // レビューの入力（#60）: 命令の位置のグロブ・副コマンドの前の知らないオプション・ソケットの置き場
+  ["/usr/bin/s?h localhost x", "MUST:opaque"],
+  ["/usr/bin/sud? x", "MUST:opaque"],
+  ["/usr/bin/dbus-sen? x", "MUST:opaque"],
+  ["/usr/bin/gi? push", "MUST:opaque"],
+  ["/usr/bin/tmu? send-keys x", "MUST:opaque"],
+  ["/usr/bin/systemd-ru? x", "MUST:opaque"],
+  ["/bin/r? -rf x", "MUST:opaque"],
+  ["s[s]h h x", "MUST:opaque"],
+  ["./s* x", "MUST:opaque"],
+  ["env /usr/bin/s?h h x", "MUST:opaque"],
+  ["nice -n 1 /bin/r? x", "MUST:opaque"],
+  ["echo x | xargs /bin/ca?", "MUST:opaque"],
+  ["[ -f x ]", "PASS:bash-read"],
+  ["systemctl --user --kill-whom status daemon-reload", "MUST:self"],
+  ["systemctl --user --kill-whom status start x", "MUST:priv"],
+  ["systemctl --job-mode status set-property x y", "MUST:self"],
+  ["systemctl --user --what status clean x", "MUST:self"],
+  ["systemctl --user --timestamp status daemon-reload", "MUST:self"],
+  ["systemctl --user --legend status daemon-reload", "MUST:self"],
+  ["busctl --user --destination list call a b c d", "MUST:self"],
+  ["busctl --user -N list call a b c d", "MUST:self"],
+  ["busctl --user --size list call a b c d", "MUST:self"],
+  ["loginctl --foo list-sessions enable-linger", "MUST:self"],
+  ["gdbus --foo introspect call", "MUST:self"],
+  ["tmux -x ls send-keys x", "MUST:self"],
+  ["systemctl --user --no-pager status x", "ask:default"],
+  ["systemctl -q --user is-active x", "ask:default"],
+  ["systemctl --user --property=ActiveState show x", "ask:default"],
+  ["busctl --user --no-pager list", "ask:default"],
+  ["busctl --user --destination=x list", "ask:default"],
+  ["socat - UNIX-CONNECT:/run/user/1000/bus", "MUST:self"],
+  ["socat - UNIX-CONNECT:${RUN}/san-probe/api.sock", "MUST:self"],
+  ["socat - EXEC:dbus-send", "MUST:self"],
+  ["ncat example.com 80", "MUST:self"],
+  ["lxc exec x -- y", "MUST:self"],
+  ["incus exec x -- y", "MUST:self"],
+  ["python3 x.py --addr=unix:path=/run/user/1000/bus", "MUST:self"],
+  ["cat /run/user/1000/systemd/notify", "MUST:self"],
+  ["ls /run/user/1000", "PASS:bash-read"],
+  ["node x.js ${RUN}/san-probe/api.sock", "MUST:self"],
 ];
 export const SCOPE_TOOL_CASES: [tool: string, input: string, want: string][] = [
   ["Write", "{\"file_path\": \"/sys/fs/cgroup/x/cgroup.procs\"}", "MUST:outside"],
@@ -1750,7 +1791,7 @@ export const SCOPE_TOOL_CASES: [tool: string, input: string, want: string][] = [
 ];
 // 許可の組: 外へ出る形は保存できない（422）。読むだけの形は保存できる
 export const SCOPE_ITEM_OK = ["busctl --user introspect","busctl --user list","gdbus introspect","journalctl","journalctl --user"];
-export const SCOPE_ITEM_422 = ["systemctl --user status","systemctl --user is-active","systemctl status","busctl","busctl --user","busctl --user call","dbus-send","gdbus","gdbus call","qdbus","loginctl","loginctl list-sessions","machinectl","run0","cgexec","cgcreate","cgclassify","tmux ls","screen -ls","dbus-launch","dbus-run-session","at","crontab -l","ssh"];
+export const SCOPE_ITEM_422 = ["socat","ncat","lxc","lxc exec","incus","systemctl --user status","systemctl --user is-active","systemctl status","busctl","busctl --user","busctl --user call","dbus-send","gdbus","gdbus call","qdbus","loginctl","loginctl list-sessions","machinectl","run0","cgexec","cgcreate","cgclassify","tmux ls","screen -ls","dbus-launch","dbus-run-session","at","crontab -l","ssh"];
 
 // ---- 書くと後で勝手に実行される置き場（#50 の決定 3）。! が危険の印。cwd の中の同じ名前・表に無い置き場・行き先でない語には付かない ----
 
