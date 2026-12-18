@@ -275,7 +275,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
    - アダプタ: `PreToolUse` に来た呼び出しは、道具の種類を問わず（Bash・Edit・Write・Read・Grep・Glob・WebFetch・MCP・Skill・Task/Agent・未知の道具）全部判定に掛ける。ask → `permissionDecision:"ask"`（allow に勝ち、`canUseTool` に来て承認カード）。判定が投げたら ask。pass → 何も返さない（allow を返さない。Claude 側の deny を上書きしないため【確: deny は効く】）。pass の物が `canUseTool` に来たら、`PreToolUse` の結果（tool_use_id で覚える）で allow し、permission_request を出さない（判定し直さない）。質問（AskUserQuestion）は常に question にする
    - Skill の呼び出し自体は既定で訊く（読む道具でなく、`tools_allow` にも入れられない）。skill を Skill ツールで使うと、Skill のカードと、その後の命令のカードの 2 枚になる
    - 影響: user の設定の `permissions.allow` は作業セッションでは効かない。よく使う命令はプロジェクトの許可の組（§5.4 の `bash_allow`・`tools_allow`）に入れる。Claude 側の deny は効く
-   - 残る素通り: `PreToolUse` を通らずに走る道（skill の `` !`cmd` `` は 7 で止めた。ほかは実測では見つかっていない）。未確認: 下請けのエージェント（Task/Agent）の中の呼び出しが `PreToolUse` に来るか。判定から実行までの間の差し替え（symlink など）
+   - 残る素通り: `PreToolUse` を通らずに走る道（skill の `` !`cmd` `` は 7 で止めた。ほかは実測では見つかっていない）。下請けのエージェント（Task/Agent）の中の呼び出しも `PreToolUse` に来る【推: SDK の型の `agent_id`（下請けの中から呼ばれた時に在る）】。判定から実行までの間の差し替え（symlink など）
 ### 5.6 窓口の流れと時間切れ
 - `permission_request` → core が `Gate.ask`（Claude Code が自分の規則で通した物は来ない。来た物と PreToolUse で ask に倒した物を見る。§5.5 の 8 で、san の判定が訊く物は全部来る）。通す → その場で allow（行は作らない。lines に道具の行だけ残る）。訊く → approvals の行 + notices の行（鳴る）+ `BusEvent`
 - 時間切れは **Server のタイマー**: `expires_at = 作った時刻 + approval_timeout_min`（既定 15。設定で 1〜20。20 分までは待てる【確: m0】）。切れたら `expired`・via=timer・基盤に deny（「時間切れで拒否」）・audit。notices の行は残り、鳴らし直さない。起動時にも切れた行を掃く。答えと同時のときは §2 の先勝ち

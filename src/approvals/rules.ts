@@ -1504,7 +1504,7 @@ function judgeInner(req: JudgeInput, env: RuleEnv): Verdict {
   return verdictOf(acc, null);
 }
 
-// §5.1 の (1) だけ（TurnSpec.forceAsk に束ねる）。
+// §5.1 の (1) だけ（テストが使う。TurnSpec.judge は Gate.judge に束ねる）。
 export function mustAsk(cwd: string, tool: string, input: Record<string, unknown>, env: RuleEnv): boolean {
   return judge({ cwd, policy: {}, tool, input }, env).must;
 }

@@ -116,7 +116,7 @@ type Turn = {
   finished: Promise<void>;                   // query の流れが終わった
   finish: () => void;
   staleTimer?: ReturnType<typeof setTimeout>;  // #51: 前のターンの残りの result の後に、次を待つ見張り
-  passed: Set<string>;                       // PreToolUse の呼び戻しで san の判定が pass だった tool_use_id（canUseTool で使う）
+  passed: Map<string, string>;               // PreToolUse の呼び戻しで san の判定が pass だった tool_use_id → その入力の JSON（canUseTool で使う）
 };
 
 // 見張りを外す（こちらの発言の処理が進んでいる）。
@@ -210,7 +210,7 @@ export class ClaudeRuntime implements Runtime {
     const { promise: finished, resolve: finish } = Promise.withResolvers<void>();
     let stopping: Promise<void> | null = null;
     const turn: Turn = {
-      cancelled: false, started: false, abort: new AbortController(), waits: new Map(), finished, finish, passed: new Set(),
+      cancelled: false, started: false, abort: new AbortController(), waits: new Map(), finished, finish, passed: new Map(),
       stopScope: () => (stopping ??= this.#scopes.stop(spec.unit).catch(() => {})),   // 止められなくても、起動時の掃除（core/recover）が拾う
     };
     this.#turns.set(spec.turnId, turn);
@@ -273,14 +273,15 @@ export class ClaudeRuntime implements Runtime {
     // pass の物は何も返さない（allow を返すと Claude 側の deny を上書きしうる）。Claude 側で通れば来ず、通らなければ canUseTool に来る。
     const preToolUse: HookCallback = async (input) => {
       if (input.hook_event_name !== "PreToolUse") return {};
+      const toolInput = asRecord(input.tool_input);
       let verdict: "ask" | "pass";
       try {
-        verdict = spec.judge(input.tool_name, asRecord(input.tool_input)) === "pass" ? "pass" : "ask";
+        verdict = spec.judge(input.tool_name, toolInput) === "pass" ? "pass" : "ask";
       } catch {
         verdict = "ask";
       }
       if (verdict === "pass") {
-        if (input.tool_use_id) t.passed.add(input.tool_use_id);
+        if (input.tool_use_id) t.passed.set(input.tool_use_id, JSON.stringify(toolInput));
         return {};
       }
       return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "self-agent-next の判定で訊く" } };
@@ -289,8 +290,11 @@ export class ClaudeRuntime implements Runtime {
       const requestId = opts.toolUseID || randomUUID();
       unwatch(t);   // 承認待ちに入った = 生きている
       if (t.cancelled) return { behavior: "deny", message: "ターンが止められた" };
-      // PreToolUse の呼び戻しで pass だった物は、その結果で通す（判定し直さない。質問は答えが要るので必ず訊く）
-      if (toolName !== "AskUserQuestion" && opts.toolUseID && t.passed.delete(opts.toolUseID)) return { behavior: "allow", updatedInput: input };
+      // PreToolUse の呼び戻しで pass だった物は、入力が同じならその結果で通す（判定し直さない。質問は答えが要るので必ず訊く）。
+      // 入力が変わっていれば覚えを使わず、permission_request にして Gate.ask に判定させる
+      const passed = opts.toolUseID ? t.passed.get(opts.toolUseID) : undefined;
+      if (opts.toolUseID) t.passed.delete(opts.toolUseID);
+      if (toolName !== "AskUserQuestion" && passed !== undefined && passed === JSON.stringify(input)) return { behavior: "allow", updatedInput: input };
       const answer = this.#wait(t, requestId, opts.signal);
       if (toolName === "AskUserQuestion") chan.push({ type: "question", requestId, questions: toQuestions(input) });
       else chan.push({ type: "permission_request", requestId, tool: toolName, input, ...(opts.title ? { title: opts.title } : {}) });
@@ -308,7 +312,8 @@ export class ClaudeRuntime implements Runtime {
       settings: { ...(this.#disableHooks ? { disableAllHooks: true } : {}), disableSkillShellExecution: true, env: settingsEnv },
       settingsDelivery: "initialize",
       systemPrompt: { type: "preset", preset: "claude_code", append: this.#append },
-      hooks: { PreToolUse: [{ hooks: [preToolUse], onFailure: "block" }] },
+      // timeout は秒（SDK の型）。判定は同期なので短くてよい。切れたら onFailure で塞ぐ
+      hooks: { PreToolUse: [{ hooks: [preToolUse], timeout: 30, onFailure: "block" }] },
       canUseTool,
       abortController: t.abort,
       spawnClaudeCodeProcess: (o) => {

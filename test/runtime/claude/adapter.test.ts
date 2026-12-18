@@ -149,6 +149,30 @@ test("judge: (b) 通す物が Claude 側で通らず canUseTool に来たら、�
   assert.deepEqual(results, [{ behavior: "allow", updatedInput: { command: "ls" } }]);
 });
 
+test("judge: PreToolUse の後で入力が変わったら、覚えを使わず permission_request にする", async () => {
+  const results: unknown[] = [];
+  const h = harness(async function* (ctx) {
+    yield init;
+    const hook = ctx.options.hooks!.PreToolUse![0]!.hooks[0] as HookCallback;
+    await hook({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "u1", session_id: "c1", transcript_path: "", cwd: "/w" } as never, "u1", { signal: new AbortController().signal });
+    results.push(await ctx.options.canUseTool!("Bash", { command: "rm -rf x" }, { signal: new AbortController().signal, toolUseID: "u1", requestId: "req_u1" } as never));
+    yield success;
+  }, { judge: () => "pass" });
+  const events = await collect(h.rt.run(h.spec), (e) => {
+    if (e.type === "permission_request") h.rt.answer("t1", { requestId: e.requestId, behavior: "deny", message: "だめ" });
+  });
+  assert.deepEqual(events.filter((e) => e.type === "permission_request").map((e) => e.type === "permission_request" && e.input), [{ command: "rm -rf x" }]);
+  assert.deepEqual(results, [{ behavior: "deny", message: "だめ" }]);
+});
+
+test("judge: PreToolUse の matcher に timeout（秒）と onFailure=block が在る", async () => {
+  const h = harness(async function* () { yield init; yield success; });
+  await collect(h.rt.run(h.spec));
+  const m = h.seen[0]!.hooks!.PreToolUse![0]!;
+  assert.equal(m.timeout, 30);
+  assert.equal(m.onFailure, "block");
+});
+
 test("judge: 質問（AskUserQuestion）は判定が通すでも canUseTool で question にする", async () => {
   const h = harness(async function* (ctx) {
     yield init;
