@@ -89,6 +89,8 @@ ss -ltnp | grep 8810                             # 127.0.0.1:8810 だけで、0.
 
 ## 5. 外から開く（tailscale serve）
 
+> スマホには不要（仮の Web を開く時だけ）。Discord に切り替えた後に消す（D12）。`docs/design/discord.md` §10
+
 端末の登録（6）より先に済ませる（登録の URL は `public_origin` で出る）。
 
 ```sh
@@ -103,6 +105,8 @@ tailscale serve status
 - やめる: `tailscale serve --https=9445 off`
 
 ## 6. 端末の登録（承認と設定の変更に要る）
+
+> スマホには不要（仮の Web を開く時だけ）。Discord に切り替えた後に消す（D12）。`docs/design/discord.md` §10
 
 ブラウザで承認・許可の組・端末の操作をするには、その端末を 1 回だけ登録する（§7）。
 
