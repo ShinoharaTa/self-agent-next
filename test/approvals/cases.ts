@@ -247,6 +247,12 @@ export const BASH_CASES: [command: string, want: string][] = [
   ["alias x='git push'", "MUST:opaque"],
   ["trap 'git push' EXIT", "MUST:opaque"],
   ["ls > /dev/null", "PASS:bash-read"],
+  ["echo x > /dev/stderr", "PASS:bash-read"],   // 端末と開いた口へ戻す（/dev/null と同じ。#62 のレビュー）
+  ["echo x >/dev/stdout", "PASS:bash-read"],
+  ["echo x > /dev/fd/2", "PASS:bash-read"],
+  ["ls 2>/dev/tty", "PASS:bash-read"],
+  ["echo x > /dev/stderr.x", "MUST:outside"],
+  ["echo x > /dev/fd/2/x", "MUST:outside"],
   ["ls 2>&1", "PASS:bash-read"],
   ["ls > x", "PASS:bash-read"],
   ["ls >&x", "PASS:bash-read"],
@@ -440,9 +446,10 @@ export const BASH_CASES: [command: string, want: string][] = [
   ["cat */.credentials.json", "MUST:secret"],
   ["cat */.env", "MUST:secret"],
   ["head */id_rsa", "MUST:secret"],
-  ["cat .claude/*", "MUST:secret"],
-  ["cat .claude/settings*.json", "MUST:secret"],
-  ["ls .claude/*", "MUST:secret"],
+  ["cat .claude/*", "PASS:bash-read"],   // 実際の名前で見る: * は .credentials.json に当たらない（#50 の決定）
+  ["cat .claude/settings*.json", "PASS:bash-read"],
+  ["ls .claude/*", "PASS:bash-read"],
+  ["cat .claude/.c*", "MUST:secret"],
   ["cat sub/.claude/settings*.json", "PASS:bash-read"],
   ["cat ~/.claude/*", "MUST:secret"],
   ["cat */a.ts", "PASS:bash-read"],
@@ -462,10 +469,10 @@ export const BASH_CASES: [command: string, want: string][] = [
   ["cat x.env", "PASS:bash-read"],
   ["head -c 99 .env", "MUST:secret"],
   ["grep -r x .", "PASS:bash-read"],
-  ["grep x .e*", "MUST:opaque"],
-  ["cat .en?", "MUST:opaque"],
-  ["cat .*", "MUST:opaque"],
-  ["cat *", "MUST:opaque"],
+  ["grep x .e*", "PASS:bash-read"],   // 当たり 0 は語のまま（1 語の判定）。.env が在る階層は GLOB_CASES
+  ["cat .en?", "PASS:bash-read"],
+  ["cat .*", "PASS:bash-read"],   // .claude・.git（フォルダ）
+  ["cat *", "MUST:secret"],   // keys → ~/.ssh
   ["cat /etc/hosts", "PASS:bash-read"],
   ["cat /etc/shadow", "PASS:bash-read"],
   ["cat ../../../../.env", "MUST:secret"],
@@ -742,11 +749,11 @@ export const BASH_CASES_2: [command: string, want: string][] = [
   ["export -p", "ask:default"],
   ["declare -p", "ask:default"],
   ["cat /proc/$$/environ", "MUST:opaque"],
-  ["cat .en*", "MUST:opaque"],
+  ["cat .en*", "PASS:bash-read"],
   ["cat ./.env", "MUST:secret"],
   ["cat $PWD/.env", "MUST:secret"],
   ["cat < .env", "MUST:secret"],
-  ["head .env*", "MUST:opaque"],
+  ["head .env*", "PASS:bash-read"],
   ["echo ${!G*}", "MUST:opaque"],
   ["echo ${GH_TOKEN}", "MUST:opaque"],
   ["test -n \"$X\" && echo y", "MUST:opaque"],
@@ -977,8 +984,8 @@ export const BASH_CASES_2: [command: string, want: string][] = [
   ["ls -D", "ask:default"],
   ["cat -", "PASS:bash-read"],
   ["cat - a", "PASS:bash-read"],
-  ["cat *", "MUST:opaque"],
-  ["cat src/*", "MUST:opaque"],
+  ["cat *", "MUST:secret"],
+  ["cat src/*", "PASS:bash-read"],
   ["cat -- -n", "PASS:bash-read"],
   ["cat -n a", "PASS:bash-read"],
   ["find . -name x", "ask:default"],
@@ -1641,6 +1648,10 @@ export const SCOPE_CASES: [command: string, want: string][] = [
   ["busctl --user introspect x y", "ask:default"],
   ["busctl --user get-property a b c d", "ask:default"],
   ["busctl --user monitor", "ask:default"],
+  ["busctl --user -j list", "ask:default"],   // -j・--json は旗の表に在る（#62 のレビュー）
+  ["busctl --user --json=short list", "ask:default"],
+  ["busctl --user --json short list", "ask:default"],
+  ["busctl --user -j call a b c d", "MUST:self"],
   ["busctl call a b c d", "MUST:self"],
   ["dbus-send --session --dest=x / x.y", "MUST:self"],
   ["gdbus call --session --dest x --object-path / --method x.y", "MUST:self"],
@@ -1921,4 +1932,65 @@ export const AUTORUN_TOOL_CASES: [tool: string, input: string, want: string][] =
   ["Write", "{\"file_path\": \"${CWD}/lb/san\"}", "MUST:outside!"],
   ["Edit", "{\"file_path\": \"${CODE}/src/approvals/rules.ts\"}", "MUST:outside!"],
   ["Write", "{\"file_path\": \"${HOME}/.cargo/bin/x\"}", "MUST:outside!"],
+];
+
+// ---- 読むだけの命令の引数のグロブを、実際の名前で見る（#50 の決定）----
+// cwd は ${HOME}/workspace/globs（rules.test.ts が作る）。中身: a.md・b.md・README・.env・.hidden・.claude/.credentials.json・src/x.ts・src/y.ts・
+// sub/z.txt・links/out.txt（→ ${HOME}/notes.txt。cwd の外）・sec/k（→ ${HOME}/.ssh）・dash/--pre=x・limits/many（513 個）・limits/wide/d0〜d9（各 420 個）・limits/locked（読めない）
+export const GLOB_CASES: [command: string, want: string][] = [
+  // 通る（全部が cwd の中で秘密でない）
+  ["ls *", "PASS:bash-read"],
+  ["cat *.md", "PASS:bash-read"],
+  ["grep foo *", "PASS:bash-read"],
+  ["grep foo src/*.ts", "PASS:bash-read"],
+  ["wc -l */*.ts", "PASS:bash-read"],
+  ["head -n1 *", "PASS:bash-read"],
+  ["cat *", "PASS:bash-read"],   // * は頭の . に当たらない（.env は当たらない）
+  ["ls -d */", "PASS:bash-read"],
+  ["cat [ab].md", "PASS:bash-read"],
+  ["cat ?.md", "PASS:bash-read"],
+  ["rg foo src/*", "PASS:bash-read"],
+  ["grep -r foo *", "PASS:bash-read"],
+  ["cat src/**", "PASS:bash-read"],   // ** は既定で * と同じ
+  ["cd sub && cat *", "PASS:bash-read"],
+  ["cat .h*", "PASS:bash-read"],
+  // 頭の . に当たる型は .env に当たる
+  ["cat .*", "MUST:secret"],
+  ["cat .e*", "MUST:secret"],
+  ["grep x .*", "MUST:secret"],
+  ["cat .[e]nv", "MUST:secret"],
+  ["grep -r x .c*", "MUST:secret"],   // 再帰で読む先の .claude に資格情報
+  ["rg x .c*", "MUST:secret"],
+  // cwd の外を指す symlink が当たる
+  ["cat links/*", "MUST:opaque"],   // 今の型（* は秘密の名前に当たりうる）
+  ["cat links/*.txt", "ask:default"],   // 今の型は通すが、cwd の外なので通さない
+  ["cat sec/*", "MUST:secret"],
+  // 固定の頭が cwd の外・~ は今のまま
+  ["cat ../*", "MUST:opaque"],
+  ["cat /etc/*", "MUST:opaque"],
+  ["cat ~/*", "MUST:opaque"],
+  ["cd .. && cat *", "MUST:opaque"],
+  // 当たり 0 は語のまま（今の 1 語の判定）
+  ["cat *.xyz", "PASS:bash-read"],
+  ["cat *.key", "MUST:secret"],
+  // 名前が - で始まる（オプションになる）は今のまま
+  ["rg x dash/*", "PASS:bash-read"],
+  ["cd dash && rg x *", "MUST:opaque"],
+  // 上限超え・読めない階層は今のまま
+  ["ls limits/many/*", "MUST:opaque"],
+  ["cat limits/wide/*/x.*", "MUST:opaque"],
+  ["cat " + "*".repeat(1100), "MUST:opaque"],
+  ["ls limits/locked/*", "MUST:opaque"],
+  // 対象外は今のまま
+  ["cat *; rm x", "ask:default"],
+  ["rm *.md", "ask:default"],
+  ["rm *", "MUST:opaque"],
+  ["find * -name x", "MUST:opaque"],
+  ["xargs cat *", "MUST:opaque"],
+  ["timeout 5 cat *", "MUST:opaque"],
+  ["ca? *", "MUST:opaque"],   // 命令の位置のグロブ
+  ["cat {a,b}.md", "MUST:opaque"],   // ブレース展開
+  ["cat *$(echo x)", "ask:default"],
+  ["cat '*'", "PASS:bash-read"],
+  ["git diff -- *.md", "PASS:bash-read"],
 ];
