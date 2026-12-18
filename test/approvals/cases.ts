@@ -250,7 +250,9 @@ export const BASH_CASES: [command: string, want: string][] = [
   ["echo x > /dev/stderr", "PASS:bash-read"],   // 端末と開いた口へ戻す（/dev/null と同じ。#62 のレビュー）
   ["echo x >/dev/stdout", "PASS:bash-read"],
   ["echo x > /dev/fd/2", "PASS:bash-read"],
-  ["ls 2>/dev/tty", "PASS:bash-read"],
+  ["ls 2>/dev/tty", "MUST:outside"],   // 端末へ生の出力（#64 のレビュー。main のまま）
+  ["cat < /dev/fd/3", "MUST:secret"],   // 読むのは今のまま（/dev/fd → /proc の下）
+  ["echo x > /dev/fd/3", "PASS:bash-read"],
   ["echo x > /dev/stderr.x", "MUST:outside"],
   ["echo x > /dev/fd/2/x", "MUST:outside"],
   ["ls 2>&1", "PASS:bash-read"],
@@ -1936,7 +1938,7 @@ export const AUTORUN_TOOL_CASES: [tool: string, input: string, want: string][] =
 
 // ---- 読むだけの命令の引数のグロブを、実際の名前で見る（#50 の決定）----
 // cwd は ${HOME}/workspace/globs（rules.test.ts が作る）。中身: a.md・b.md・README・.env・.hidden・.claude/.credentials.json・src/x.ts・src/y.ts・
-// sub/z.txt・links/out.txt（→ ${HOME}/notes.txt。cwd の外）・sec/k（→ ${HOME}/.ssh）・dash/--pre=x・limits/many（513 個）・limits/wide/d0〜d9（各 420 個）・limits/locked（読めない）
+// sub/z.txt・pub/id_rsa・pub/cert.pem・pub/x.key・.a/config・.git/config・.git/hooks/x・links/out.txt（→ ${HOME}/notes.txt。cwd の外）・sec/k（→ ${HOME}/.ssh）・dash/--pre=x・limits/many（513 個）・limits/wide/d0〜d9（各 420 個）・limits/locked（読めない）
 export const GLOB_CASES: [command: string, want: string][] = [
   // 通る（全部が cwd の中で秘密でない）
   ["ls *", "PASS:bash-read"],
@@ -1993,4 +1995,42 @@ export const GLOB_CASES: [command: string, want: string][] = [
   ["cat *$(echo x)", "ask:default"],
   ["cat '*'", "PASS:bash-read"],
   ["git diff -- *.md", "PASS:bash-read"],
+  // #64 のレビュー 1: 決まった位置（uniq の 2 つ目は出力先・diff）は展開しない
+  ["uniq .[ag]*/config", "MUST:opaque"],
+  ["uniq .git/hooks/*", "MUST:opaque"],
+  ["uniq src/*", "MUST:opaque"],
+  ["uniq a.md src/*", "MUST:opaque"],
+  ["diff src/*", "MUST:opaque"],
+  ["sort src/*", "PASS:bash-read"],
+  ["sort -o x src/*", "MUST:opaque"],   // -o は表に無いので展開しない（今のまま）
+  ["cut -f1 src/*", "PASS:bash-read"],
+  ["sed -n p src/*", "PASS:bash-read"],
+  // 2: 引用した / で階層がずれる形は opaque
+  ["cat \"pub/\"*", "MUST:opaque"],
+  ["cat pub\"/\"*", "MUST:opaque"],
+  ["cat pub\\/*", "MUST:opaque"],
+  ["cat p\"ub/i\"*", "MUST:opaque"],
+  ["cat \"pub\"/*.pem", "MUST:secret"],
+  // 3: 読み違えうる […] は opaque
+  ["cat pub/[[:alpha:]]d_rsa", "MUST:opaque"],
+  ["cat .en[[:alpha:]]", "MUST:opaque"],
+  ["cat pub/[!]]d_rsa", "MUST:opaque"],
+  ["cat pub/[^]]d_rsa", "MUST:opaque"],
+  ["cat pub/[[=i=]]d_rsa", "MUST:opaque"],
+  ["cat pub/[[:alpha:]]*", "MUST:opaque"],
+  ["cat pub/cert.pe[[:alpha:]]", "MUST:opaque"],
+  ["cat pub/[i\\]]d_rsa", "MUST:opaque"],
+  ["cat pub/[id_rsa", "MUST:opaque"],
+  ["echo x[2K && git push --force", "MUST:vcs!"],   // 読めない [ は opaque に当てるが、後ろの型を隠さない
+  ["cat pub/[i]d_rsa", "MUST:secret"],
+  ["cat pub/[!x]d_rsa", "MUST:secret"],
+  ["cat pub/*", "MUST:secret"],
+  ["[ -f a.md ]", "PASS:bash-read"],
+  // 4: 展開の規則を変える列は展開しない（今の扱い）
+  ["shopt -s dotglob; cat *.md", "ask:default"],
+  ["shopt -s dotglob; cat *", "MUST:opaque"],
+  ["GLOBIGNORE=; cat *.md", "ask:default"],
+  ["GLOBIGNORE=x cat *", "MUST:opaque"],
+  ["set -o noglob; cat *.md", "ask:default"],
+  ["set -f; cat *.md", "ask:default"],
 ];

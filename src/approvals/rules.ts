@@ -733,6 +733,23 @@ function globMatch(pattern: string, uq: string, name: string): boolean {
 
 const isGlob = (uq: string): boolean => /[*?[]/.test(uq);
 
+// グロブの語の形が読めないなら、その理由（#64 のレビュー）。引用した / で階層の数が text と uq で食い違う・
+// 読み違えうる […]（[[ で始まる・[!] [^] []…]・中に引用や \ や / や [ ・閉じない [）。globMatch は最初の ] で閉じる簡単な形だけを読む
+function globUnreadable(text: string, uq: string): string | null {
+  if (text.split("/").length !== uq.split("/").length) return "引用した / とグロブ";
+  for (let i = 0; i < uq.length; i++) {
+    if (uq[i] !== "[") continue;
+    let j = i + 1;
+    if (uq[j] === "!" || uq[j] === "^") j++;
+    if (uq[j] === "]" || uq[j] === "[") return "[…] の形";
+    const end = uq.indexOf("]", j);
+    if (end < 0) return "閉じない [";
+    if (/[\0[\\/]/.test(uq.slice(j, end))) return "[…] の中に引用や \\";
+    i = end;
+  }
+  return null;
+}
+
 // ブレース展開（{a,b}・{1..3}）が在るか。1 回の走査で見る。
 function hasBrace(uq: string): boolean {
   let open = -1;
@@ -778,6 +795,8 @@ function checkPath(text: string, uq: string, st: State, write: boolean, mark = w
   let lastGlob: { pattern: string; uq: string } | null = null;   // 最後の階層だけがグロブなら、その型
   if (isGlob(uq)) {
     glob = true;
+    // [ だけの語は test の [。読めない形は opaque に当てるが、投げずに続ける（後ろの区切りの git push などの型を隠さない）
+    if (uq !== "[" && globUnreadable(text, uq)) hit(st.acc, "opaque");
     const parts = text.split("/");
     const uqParts = uq.split("/");
     while (parts.length > 1 && parts[parts.length - 1] === "") { parts.pop(); uqParts.pop(); }
@@ -842,8 +861,12 @@ function globReadArgs(ws: Word[]): Set<Word> {
   if (!w0 || !w0.lit || isAssign(w0) || isGlob(w0.uq)) return out;
   const spec = SPECS[nameOf(w0)];
   const args = ws.slice(1);
-  if (!spec || spec.any || args.some((w) => !w.lit)) return out;
-  for (const p of readArgs(spec, args)?.pos ?? []) if (p.kind === "read" && isGlob(p.w.uq) && !hasBrace(p.w.uq)) out.add(p.w);
+  if (!spec || spec.any || spec.rest !== "read" || args.some((w) => !w.lit)) return out;
+  const r = readArgs(spec, args);
+  if (!r) return out;
+  // 決まった位置（pos）は展開しない。名前が増えると後ろの位置がずれる（uniq の 2 つ目は出力先）。rest の読む位置だけ
+  const fixed = (spec.pos?.length ?? 0) - (spec.script?.some((o) => r.opts.includes(o)) ? 1 : 0);
+  r.pos.forEach((p, k) => { if (k >= fixed && isGlob(p.w.uq) && !hasBrace(p.w.uq)) out.add(p.w); });
   return out;
 }
 
@@ -852,7 +875,7 @@ function globReadArgs(ws: Word[]): Set<Word> {
 // 固定の頭が cwd の外・symlink の階層を辿る・頭が - の名前（オプションになる）・上限を超える・読めない階層が在るときは null（今の扱いに戻す）。
 // 型が指す階層だけを readdir する（node_modules などを歩かない）。
 function expandGlob(text: string, uq: string, st: State): string[] | null {
-  if (text.length > MAX_GLOB_LEN || uq.startsWith("~") || text.includes("=")) return null;
+  if (text.length > MAX_GLOB_LEN || uq.startsWith("~") || text.includes("=") || globUnreadable(text, uq)) return null;
   const parts = text.split("/");
   const uqParts = uq.split("/");
   while (parts.length > 1 && parts[parts.length - 1] === "") { parts.pop(); uqParts.pop(); }   // 末尾の / は名前の全部で見る（フォルダに限るより広い）
@@ -1332,7 +1355,8 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   if (st.cdSeen && ws.some((w) => w.pwd)) opaque("cd の後の $PWD");
   // 読む命令の引数のグロブは実際の名前に展開し、全部が cwd の中なら名前ごとの判定だけにする（#50 の決定）。
   // cwd の外の名前が在れば、今の扱い（当たりうる範囲）でも見て、通さない
-  const globWords = globReadArgs(ws);
+  // 前の区切りで shopt・set・GLOBIGNORE= などを変えた列は、展開の規則が bash の既定と違いうるので展開しない
+  const globWords = st.acc.taint ? new Set<Word>() : globReadArgs(ws);
   const globNames: string[] = [];
   let globAsk = false;
   for (const w of ws) {
@@ -1355,7 +1379,8 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     const t = r.target.text;
     if (r.op === "<<" || r.op === "<<-" || r.op === "<<<") continue;   // 中身は切る時に見た
     if ((r.op === ">&" || r.op === "<&") && /^(\d+|-)$/.test(t)) continue;
-    if (t === "/dev/null" || t === "/dev/stdout" || t === "/dev/stderr" || t === "/dev/tty" || /^\/dev\/fd\/\d+$/.test(t)) continue;   // 捨てる・端末と開いた口へ戻す（>&2 と同じ）
+    if (t === "/dev/null") continue;
+    if (r.op !== "<" && (t === "/dev/stdout" || t === "/dev/stderr" || /^\/dev\/fd\/\d+$/.test(t))) continue;   // 開いた口へ書く（>&2 と同じ）
     if (r.op === "<") { checkPath(t, r.target.uq, st, false); continue; }
     // 出力の付け替えは Edit と同じ規則（cwd の中・guard でない）
     const infos = checkPath(t, r.target.uq, st, true);

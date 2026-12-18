@@ -131,8 +131,8 @@ test(`scope の外へ出る命令（${SCOPE_CASES.length + SCOPE_TOOL_CASES.leng
 
 test(`読むだけの命令の引数のグロブ（${GLOB_CASES.length} 件。#50 の決定）: 実際の名前の全部が cwd の中で秘密でなければ通す`, () => {
   const g = join(home, "workspace", "globs");
-  for (const d of ["src", "sub", "links", "sec", "dash", ".claude", "limits/many", "limits/locked"]) mkdirSync(join(g, d), { recursive: true });
-  for (const f of ["a.md", "b.md", "README", ".env", ".hidden", ".claude/.credentials.json", "src/x.ts", "src/y.ts", "sub/z.txt", "dash/--pre=x"]) writeFileSync(join(g, f), "");
+  for (const d of ["src", "sub", "links", "sec", "dash", ".claude", "limits/many", "limits/locked", "pub", ".a", ".git/hooks"]) mkdirSync(join(g, d), { recursive: true });
+  for (const f of ["a.md", "b.md", "README", ".env", ".hidden", ".claude/.credentials.json", "src/x.ts", "src/y.ts", "sub/z.txt", "dash/--pre=x", "pub/id_rsa", "pub/cert.pem", "pub/x.key", ".a/config", ".git/config", ".git/hooks/x"]) writeFileSync(join(g, f), "");
   writeFileSync(join(home, "notes.txt"), "");
   symlinkSync(join(home, "notes.txt"), join(g, "links", "out.txt"));
   symlinkSync(join(home, ".ssh"), join(g, "sec", "k"));
