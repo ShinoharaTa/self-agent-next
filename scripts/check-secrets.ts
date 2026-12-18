@@ -6,7 +6,9 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // 当たっても良い値（当たった文字列そのもの）。増やすときは理由を横に書く。
-const ALLOW: string[] = [];
+const ALLOW: string[] = [
+  "probe@example.invalid", // scripts/probe/claude-auto-mode.ts: 一時の git のリポジトリに置く偽のメール（.invalid はどこにも届かない）
+];
 
 // 検査しないファイル（root からの相対パス）。
 const SKIP_FILES: string[] = [
