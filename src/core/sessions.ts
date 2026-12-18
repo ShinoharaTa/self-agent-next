@@ -436,7 +436,9 @@ export class Sessions implements TurnControl {
       if (!this.#live(turnId)) return;   // 止めた・終わった後に来た物は写さない（止めると終わりの競合は先に書いた方が勝つ）
       switch (ev.type) {
         case "started":
-          this.#mcpLast.set(session.id, mcpNow);   // 起きた = MCP を読み終えた。理由が無ければ直ったとみなす
+          // 起きた = MCP を読み終えた。理由が無ければ直ったとみなし、覚えを消す（溜めない）
+          if (mcpNow.size > 0) this.#mcpLast.set(session.id, mcpNow);
+          else this.#mcpLast.delete(session.id);
           this.ctx.tx(() => {
             this.ctx.db.prepare("UPDATE sessions SET conversation_id = ? WHERE id = ?").run(ev.conversationId, session.id);
             this.ctx.emit({ type: "session", sessionId: session.id });
@@ -464,6 +466,7 @@ export class Sessions implements TurnControl {
           if (!mcpPrev.has(ev.reason)) appendLine(this.ctx, session.id, turnId, "system", { text: mcpLine(ev) });
           if (!this.#mcpNotified.has(ev.reason)) {
             this.#mcpNotified.add(ev.reason);
+            console.error(`core: MCP の設定の知らせ（理由: ${ev.reason}・セッション ${session.id}）`);   // journal に残す。値は出さない
             this.ctx.emit({ type: "mcp_degraded", reason: ev.reason, sessionId: session.id, turnId });
           }
           break;
