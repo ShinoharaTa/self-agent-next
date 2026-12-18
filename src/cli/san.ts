@@ -8,6 +8,7 @@ import { Aborted, ApiError, Client, Unreachable } from "./client.ts";
 import { approval, approve, answer, deny } from "./commands/approval.ts";
 import { clip, NotFound, UsageError, type Cmd, type Io } from "./commands/common.ts";
 import { device } from "./commands/device.ts";
+import { discord } from "./commands/discord.ts";
 import { ack, inbox } from "./commands/inbox.ts";
 import { project } from "./commands/project.ts";
 import { read } from "./commands/read.ts";
@@ -19,7 +20,7 @@ type Env = Record<string, string | undefined>;
 export const EXIT = { ok: 0, fail: 1, usage: 2, marked: 3, interrupted: 130 } as const;
 
 const COMMANDS: Record<string, (c: Cmd, args: string[]) => Promise<void>> = {
-  status, inbox, ack, project, session, send, read, stop, continue: cont, retry, approval, approve, deny, answer, device, "cache-check": cacheCheck,
+  status, inbox, ack, project, session, send, read, stop, continue: cont, retry, approval, approve, deny, answer, device, discord, "cache-check": cacheCheck,
 };
 
 export const USAGE = [
@@ -38,13 +39,14 @@ export const USAGE = [
   "  deny <id> [-m 理由]",
   "  answer <id> <答え…>",
   "  device pair|list|revoke <id>",
+  "  discord off|on",
   "  cache-check",
   "- で始まる値は --message=-x の形で",
 ].join("\n");
 
 // 印の在る所から使えない命令（承認系・設定系。§5.5 の 5）。
 export function isMarkedCommand(name: string, args: string[]): boolean {
-  if (name === "approve" || name === "deny" || name === "answer" || name === "device") return true;
+  if (name === "approve" || name === "deny" || name === "answer" || name === "device" || name === "discord") return true;
   return name === "project" && (args[0] === "add" || args[0] === "set");
 }
 

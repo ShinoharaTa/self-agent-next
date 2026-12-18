@@ -5,16 +5,17 @@ import { createServer, connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { coalesce, createPeerCheck, defaultPeerCheck, originOf, parseSs, realPeerIo, scopeOf, type PeerIo } from "../../src/os/peer.ts";
+import { coalesce, createPeerCheck, defaultPeerCheck, doorOf, lastUnitOf, originOf, parseSs, parseUnitProps, realPeerIo, scopeOf, type PeerIo, type PeerOrigin, type UnitProps } from "../../src/os/peer.ts";
 
 const SERVER = "u_str ESTAB 0      0      /run/user/1000/san/api.sock 500 * 600 users:((\"MainThread\",pid=10,fd=22))";
 const CLIENT = "u_str ESTAB 0      0                            * 600 * 500 users:((\"node\",pid=20,fd=5))";
 const OUTSIDE = "0::/user.slice/user-1000.slice/app.slice/tmux-spawn-x.scope\n";
 const TURN = "0::/user.slice/user-1000.slice/app.slice/san-sv1-t1.scope\n";
 
-function fakeIo(o: { ss: string | Error; fds?: Record<string, string>; cgroups?: Record<number, string> }): PeerIo & { calls: string[] } {
+function fakeIo(o: { ss: string | Error; fds?: Record<string, string>; cgroups?: Record<number, string>; stats?: Record<number, string>; unit?: (name: string) => Promise<UnitProps> }): PeerIo & { calls: string[] } {
   const calls: string[] = [];
   return {
+    ...(o.unit ? { unit: (name: string) => (calls.push(`unit ${name}`), o.unit!(name)) } : {}),
     calls,
     ss: async () => {
       calls.push("ss");
@@ -27,6 +28,12 @@ function fakeIo(o: { ss: string | Error; fds?: Record<string, string>; cgroups?:
       return v;
     },
     readFile: (p) => {
+      const st = /^\/proc\/(\d+)\/stat$/.exec(p);
+      if (st) {
+        const v = o.stats?.[Number(st[1])];
+        if (v === undefined) throw new Error("ENOENT");
+        return v;
+      }
       const pid = Number(/^\/proc\/(\d+)\/cgroup$/.exec(p)?.[1]);
       const v = o.cgroups?.[pid];
       if (v === undefined) throw new Error("ENOENT");
@@ -138,4 +145,76 @@ test("本物: 一時のソケットに繋いだ相手（このプロセス）を
     await new Promise<void>((r) => server.close(() => r()));
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- 口の unit（D2a。docs/design/discord.md §3.4）----
+const UNIT_DIR = "/home/u/.config/systemd/user";
+const DISCORD_CG = "0::/user.slice/user-1000.slice/app.slice/self-agent-next-discord.service\n";
+const HAND_CG = "0::/user.slice/user-1000.slice/app.slice/self-agent-next-hand.service\n";
+const OK_UNIT = async (name: string): Promise<UnitProps> => ({ transient: "no", fragmentPath: `${UNIT_DIR}/${name}` });
+const STAT = "20 (node a) S 1 20 20 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 11 0 123456 1 1";
+const FDS = { "/proc/20/fd/5": "socket:[600]" };
+
+test("lastUnitOf・doorOf: 最後の単位が口の名前に完全一致だけ door。前方一致・下の cgroup・別の型は suspect。ほかは null", () => {
+  assert.equal(lastUnitOf(DISCORD_CG), "self-agent-next-discord.service");
+  assert.equal(lastUnitOf("12:pids:/x\n"), null);
+  assert.deepEqual(doorOf(DISCORD_CG), { door: "discord", unit: "self-agent-next-discord.service" });
+  assert.deepEqual(doorOf(HAND_CG), { door: "hand", unit: "self-agent-next-hand.service" });
+  for (const unit of ["self-agent-next-discord-x.service", "self-agent-next-discordx.service", "self-agent-next-discord.scope", "self-agent-next-hand.service.bak", "self-agent-next-handx.service"]) {
+    assert.deepEqual(doorOf(`0::/user.slice/app.slice/${unit}\n`), { suspect: unit }, unit);
+  }
+  assert.deepEqual(doorOf("0::/user.slice/app.slice/self-agent-next-discord.service/sub\n"), { suspect: "self-agent-next-discord.service" });
+  assert.equal(doorOf("0::/user.slice/app.slice/self-agent-next.service\n"), null);   // Server 自身
+  assert.equal(doorOf(OUTSIDE), null);
+  assert.equal(doorOf(""), null);
+});
+
+test("parseUnitProps: Transient・FragmentPath を読む。無ければ投げる", () => {
+  assert.deepEqual(parseUnitProps("Transient=no\nFragmentPath=/a/b.service\n"), { transient: "no", fragmentPath: "/a/b.service" });
+  assert.throws(() => parseUnitProps("Transient=no\n"));
+});
+
+test("originOf（口）: 入れた unit（Transient=no・置き場の直下）だけ door。一時の unit・別の置き場・確かめられない・名前が前方一致だけは suspect", async () => {
+  const o = { unitDir: UNIT_DIR };
+  const ss = `${SERVER}\n${CLIENT}\n`;
+  const run = (cg: string, unit?: (n: string) => Promise<UnitProps>) => originOf("500", fakeIo({ ss, fds: FDS, cgroups: { 20: cg }, ...(unit ? { unit } : {}) }), o);
+  assert.deepEqual(await run(DISCORD_CG, OK_UNIT), { kind: "door", via: "discord", unit: "self-agent-next-discord.service" });
+  assert.deepEqual(await run(HAND_CG, OK_UNIT), { kind: "door", via: "hand", unit: "self-agent-next-hand.service" });
+  const reason = async (cg: string, unit?: (n: string) => Promise<UnitProps>) => {
+    const r = await run(cg, unit);
+    return r.kind === "suspect" ? r.reason : r.kind;
+  };
+  assert.equal(await reason(DISCORD_CG, async () => ({ transient: "yes", fragmentPath: "" })), "一時の unit");
+  assert.equal(await reason(DISCORD_CG, async (n) => ({ transient: "no", fragmentPath: `/etc/systemd/user/${n}` })), "入れた unit ファイルでない");
+  assert.equal(await reason(DISCORD_CG, async () => ({ transient: "no", fragmentPath: `${UNIT_DIR}/other.service` })), "入れた unit ファイルでない");
+  assert.equal(await reason(DISCORD_CG, async () => { throw new Error("時間切れ"); }), "unit を確かめられない");
+  assert.equal(await reason(DISCORD_CG), "unit を確かめられない");
+  assert.equal(await reason("0::/user.slice/app.slice/self-agent-next-discord-x.service\n", OK_UNIT), "unit 名が前方一致だけ");
+  // scope の中（基盤の子）が先: 口の名前を持っていても turn
+  assert.equal((await run("0::/user.slice/self-agent-next-discord.service/san-sv1-t1.scope\n", OK_UNIT)).kind, "turn");
+  assert.equal((await run(OUTSIDE, OK_UNIT)).kind, "outside");
+});
+
+test("originOf（口）: 持ち主が口とほかに混ざる → suspect。pid と開始時刻で覚え、確かめられなかった時は覚えない", async () => {
+  const twoHolders = `${SERVER}\n${CLIENT.replace("))", "),(\"bash\",pid=30,fd=3))")}\n`;
+  const fds = { ...FDS, "/proc/30/fd/3": "socket:[600]" };
+  const mixed = await originOf("500", fakeIo({ ss: twoHolders, fds, cgroups: { 20: DISCORD_CG, 30: OUTSIDE }, unit: OK_UNIT }), { unitDir: UNIT_DIR });
+  assert.equal(mixed.kind, "suspect");
+  const both = await originOf("500", fakeIo({ ss: twoHolders, fds, cgroups: { 20: DISCORD_CG, 30: HAND_CG }, unit: OK_UNIT }), { unitDir: UNIT_DIR });
+  assert.equal(both.kind, "suspect");
+
+  const memo = new Map<string, PeerOrigin>();
+  const o = { unitDir: UNIT_DIR, memo };
+  let fail = true;
+  const io = fakeIo({ ss: `${SERVER}\n${CLIENT}\n`, fds: FDS, cgroups: { 20: DISCORD_CG }, stats: { 20: STAT }, unit: async (n) => { if (fail) throw new Error("x"); return OK_UNIT(n); } });
+  assert.equal((await originOf("500", io, o)).kind, "suspect");
+  assert.equal(memo.size, 0, "確かめられなかった時は覚えない");
+  fail = false;
+  assert.equal((await originOf("500", io, o)).kind, "door");
+  assert.equal((await originOf("500", io, o)).kind, "door");
+  assert.equal(io.calls.filter((c) => c.startsWith("unit")).length, 2, "2 回目からは覚えた物を使う");
+  // 開始時刻が違えば（pid が使い回された）確かめ直す
+  const io2 = fakeIo({ ss: `${SERVER}\n${CLIENT}\n`, fds: FDS, cgroups: { 20: DISCORD_CG }, stats: { 20: STAT.replace("123456", "999999") }, unit: OK_UNIT });
+  assert.equal((await originOf("500", io2, o)).kind, "door");
+  assert.equal(io2.calls.filter((c) => c.startsWith("unit")).length, 1);
 });

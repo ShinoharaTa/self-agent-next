@@ -82,7 +82,8 @@ export function migrate(db: DatabaseSync, dbPath: string, opts: MigrateOptions =
         db.exec("COMMIT");
         continue;
       }
-      if (from > 0 && dbPath !== ":memory:") backup(dbPath, from, now());
+      // 新規（この回の始まりが版 0）は、途中の版でも控えを取らない
+      if (start > 0 && from > 0 && dbPath !== ":memory:") backup(dbPath, from, now());
       db.exec(readFileSync(m.file, "utf8"));
       db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").run(m.version, m.name, now());
       db.exec("COMMIT");

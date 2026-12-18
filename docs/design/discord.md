@@ -205,7 +205,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 ### 3.4 押した人の検査を Server でも
 | 事 | 決め |
 |---|---|
-| 承認の API（A18。`via=discord` の時） | 本文に `actor_user_id`・`message_id`・`input_sha256` が**必須**。Server が、(1) `actor_user_id` = 設定の `discord.owner_user_id` (2) `message_id` = その承認に登録済みのカードの投稿 (3) `input_sha256` = 台帳の `input` の SHA-256、を照合。1 つでも違えば 403 `discord_mismatch` + audit（id はハッシュの頭だけ残す） |
+| 承認の API（A18。`via=discord` の時） | 本文に `actor_user_id`・`message_id`・`input_sha256` が**必須**。Server が、(1) `actor_user_id` = 設定の `discord.owner_user_id` (2) `message_id` = その承認に登録済みのカードの投稿 (3) `input_sha256` = 台帳の `input` の SHA-256、を照合。1 つでも違えば 403 `discord_mismatch` + audit（外れた項目の種類だけを残し、id・ハッシュは残さない。D2a） |
 | カードの登録 | 口がカードを出した直後に `POST /api/approvals/:id/card {message_id, content_sha256}`。`via=discord` だけ・先勝ち・1 承認に 1 つ（分けた通は最後の通） |
 | 質問の答え・提案の［送る］・PIN | 同じ 3 項目を必須にする |
 | 口と右腕の見分け（`os/peer.ts`） | 今は `san-*.scope` の有無だけ【確】。足す: 相手の cgroup の最後の単位が `self-agent-next-discord.service` / `self-agent-next-hand.service` に**完全一致**し、その unit が `Transient=no` で `FragmentPath` が入れた unit ファイルの時だけ `via=discord` / `via=hand`（pid と開始時刻で覚える）。一致しない所からの `via` の申告は 403。`unknown` は承認系・設定系・右腕の道具の全部で 403 |
@@ -337,7 +337,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 | 分類器が枠に数えられるか | 【未】 |
 | MCP の注記が取れる時期 | 【未】D5a |
 | `hard_deny` の文がプロンプトキャッシュを外すか | D5b |
-| `Transient`・`FragmentPath` を引く遅れ（承認系 1 回に何 ms か） | D2a で測る |
+| `Transient`・`FragmentPath` を引く遅れ（承認系 1 回に何 ms か） | 【確: D2a】`systemctl --user show` 1 回 10〜15ms。pid と開始時刻で覚えるので、口の 1 プロセスに 1 回 |
 | 秘密らしい文字列の検査の誤検知の量（commit の id・ハッシュ・パスを伏せすぎないか） | D4 で例を集めて決める |
 | `.env` を読むたびのカードの数（多ければ後で絞る） | D5b の後 |
 | 札の期限（続きの送りの分） | D9b の前に決める |

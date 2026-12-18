@@ -1,10 +1,11 @@
 // http のテストの台: 一時の置き場に設定を書き、main.ts の boot で Server を組んで、空きポート（127.0.0.1）と一時のソケットで待ち受ける。
-// 基盤は偽（FakeRuntime を claude の名前で包む）、scope も偽。本物の claude・systemd は起こさない。
+// 基盤は偽（FakeRuntime を claude の名前で包む）、scope と口の unit も偽。本物の claude・systemd は起こさない。
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { request, type IncomingHttpHeaders } from "node:http";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { systemClock } from "../../src/lib/clock.ts";
+import type { DoorStop, Doors } from "../../src/os/doors.ts";
 import { boot, type BootOptions, type Parts, type Running } from "../../src/main.ts";
 import type { Clock } from "../../src/ports.ts";
 import { FakeRuntime, type FakeScript } from "../../src/runtime/fake.ts";
@@ -35,8 +36,18 @@ export type CallOpts = {
   cookie?: string | null;  // san_device の値（既定は app.cookie）
 };
 
+// 口の unit の偽（san discord off で呼ばれた回数を数える）。
+export class FakeDoors implements Doors {
+  calls = 0;
+  result: DoorStop = { stopped: [], failed: [] };
+  async stop(): Promise<DoorStop> {
+    this.calls++;
+    return this.result;
+  }
+}
+
 export type App = {
-  tmp: TmpDir; running: Running; clock: Clock; fake: FakeRuntime; scopes: FakeScopes; env: Record<string, string>;
+  tmp: TmpDir; running: Running; clock: Clock; fake: FakeRuntime; scopes: FakeScopes; doors: FakeDoors; env: Record<string, string>;
   port: number; sock: string; workDir: string;
   cookie: string | null;
   call(method: string, path: string, o?: CallOpts): Promise<Res>;
@@ -88,6 +99,7 @@ export async function startApp(script: FakeScript, opts: AppOptions = {}): Promi
   const clock: Clock = opts.clock === "real" ? systemClock : (opts.clock ?? createFakeClock(Date.UTC(2026, 11, 15, 7, 40)));
   const fake = new FakeRuntime(script, clock);
   const scopes = new FakeScopes();
+  const doors = new FakeDoors();
   const webDir = join(tmp.dir, "web");
   mkdirSync(webDir, { recursive: true });
   writeFileSync(join(webDir, "index.html"), "<!doctype html><title>仮</title>");
@@ -96,7 +108,7 @@ export async function startApp(script: FakeScript, opts: AppOptions = {}): Promi
   try {
     running = await boot({
       env, clock, port: 0, webDir, peer: async () => ({ kind: "outside" }),   // 既定は外から（実行する機械の cgroup に依らない）。boot で差し替える
-      parts: { scopes: () => scopes, runtimes: () => [asClaude(fake)], ...opts.parts },
+      parts: { scopes: () => scopes, doors: () => doors, runtimes: () => [asClaude(fake)], ...opts.parts },
       ...opts.boot,
     });
   } catch (e) {
@@ -107,7 +119,7 @@ export async function startApp(script: FakeScript, opts: AppOptions = {}): Promi
   const workDir = join(tmp.dir, "work");
   mkdirSync(workDir, { recursive: true });
   const app: App = {
-    tmp, running, clock, fake, scopes, env, port, sock: running.paths.socket, workDir, cookie: null,
+    tmp, running, clock, fake, scopes, doors, env, port, sock: running.paths.socket, workDir, cookie: null,
     async call(method, path, o = {}) {
       const via = o.via ?? "tcp";
       const h: Record<string, string | undefined> = {};

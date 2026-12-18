@@ -209,7 +209,7 @@ function fakePeer(o: { current: PeerOrigin }): { peer: PeerCheck; calls: () => n
   return { peer: async () => (n++, o.current), calls: () => n };
 }
 
-test("要求元（#50）: ソケットの相手が基盤の子（turn）なら、印が無くても承認・設定・端末の API は 403 marked_origin。読む・頼む API は調べない", async () => {
+test("要求元（#50）: ソケットの相手が基盤の子（turn）なら、印が無くても承認・設定・端末の API は 403 marked_origin。読む API は通る（D2a から全部の要求で調べる）", async () => {
   const o = { current: { kind: "outside" } as PeerOrigin };
   const f = fakePeer(o);
   app = await startApp({ turns: [askTurn] }, { boot: { peer: f.peer } });
@@ -217,7 +217,7 @@ test("要求元（#50）: ソケットの相手が基盤の子（turn）なら�
   o.current = { kind: "turn", unit: "san-sv1-t1.scope" };
   const before = f.calls();
   for (const path of ["/api/sessions", "/api/inbox", "/api/status", `/api/approvals/${id}`]) assert.equal((await app.call("GET", path, { via: "socket" })).status, 200, path);
-  assert.equal(f.calls(), before, "読む API で調べた");
+  assert.equal(f.calls(), before + 4, "入口を決めるので、読む API でも 1 回ずつ調べる");
   const r = await app.call("POST", `/api/approvals/${id}/decision`, { via: "socket", body: { behavior: "allow" } });
   assert.equal(r.status, 403);
   assert.equal(r.json.error.code, "marked_origin");
@@ -226,7 +226,7 @@ test("要求元（#50）: ソケットの相手が基盤の子（turn）なら�
     assert.equal(x.status, 403, `${m} ${path}`);
     assert.equal(x.json.error.code, "marked_origin");
   }
-  assert.equal(f.calls(), before + 6);
+  assert.equal(f.calls(), before + 10);
   assert.equal((await app.call("GET", `/api/approvals/${id}`)).json.status, "pending");
   const rows = app.running.ctx.db.prepare("SELECT detail FROM audit WHERE action = 'approval.refuse_marked'").all() as { detail: string }[];
   assert.deepEqual(rows.map((x) => JSON.parse(x.detail)), [{ reason: "peer", unit: "san-sv1-t1.scope" }]);
@@ -275,7 +275,9 @@ test("要求元（#50）: 起動時の自己診断。見分けが働かなけれ
   app = await startApp({ turns: [] }, { boot: { peer: async () => ({ kind: "unknown", reason: "fd が取れない" }) } });
   assert.equal((await app.call("GET", "/api/status")).json.peer_check, "broken");
   assert.equal(logged.filter((l) => l.includes("要求元の見分けが働いていない")).length, 1);
-  assert.equal((await app.call("GET", "/api/sessions", { via: "socket" })).status, 200);
+  // 右腕の道具に当たる API（一覧・読む・頼む）は、要求元が分からなければ 403（discord.md §3.4）。ほか（status）は通る
+  assert.equal((await app.call("GET", "/api/sessions", { via: "socket" })).json.error.code, "origin_unknown");
+  assert.equal((await app.call("GET", "/api/status", { via: "socket" })).status, 200);
   await app.close();
   app = await startApp({ turns: [] });
   assert.equal((await app.call("GET", "/api/status")).json.peer_check, "ok");

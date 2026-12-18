@@ -4,22 +4,50 @@
 // Linux だけ。ほかの OS では呼ばない（Mac は M7 で決める）。OS に依る所はこのファイルだけ。
 // 罠: 繋がりの fd は Node の内部の口（_handle.fd）から取る。Node を上げて取れなくなると、ソケット経由の承認系は全部 unknown = 403 になる。
 // Server は起動時に自分のソケットで 1 回試し、A3（san status）の peer_check に出す。Node を上げたら peer_check を見る。
+// 口の unit（docs/design/discord.md §3.4。D2a）: 相手の cgroup の最後の単位が Discord の口・右腕の unit の名前に完全一致し、
+// その unit が Transient=no で FragmentPath が入れた unit ファイル（user の unit の置き場の直下）の時だけ door（via=discord / hand）。
+// 名前が前方一致だけ・一時の unit・確かめられない・ほかの単位と混ざる → suspect（Server は全部の API を断る）。
 import { execFile } from "node:child_process";
 import { existsSync, fstatSync, readFileSync, readlinkSync } from "node:fs";
 import type { Socket } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
-export type PeerOrigin = { kind: "outside" } | { kind: "turn"; unit: string } | { kind: "unknown"; reason: string };
+export type DoorVia = "discord" | "hand";
+export type PeerOrigin =
+  | { kind: "outside" }
+  | { kind: "turn"; unit: string }
+  | { kind: "door"; via: DoorVia; unit: string }
+  | { kind: "suspect"; unit: string; reason: string }
+  | { kind: "unknown"; reason: string };
 export type PeerCheck = (socket: Socket) => Promise<PeerOrigin>;
+
+// 口の unit の名前（コードの定数）。完全一致だけを見る。
+export const DOOR_UNITS: Readonly<Record<string, DoorVia>> = {
+  "self-agent-next-discord.service": "discord",
+  "self-agent-next-hand.service": "hand",
+};
+// 名前の頭がこれなら、完全一致でない物は suspect（前方一致だけ・下の cgroup・別の型の unit）
+const DOOR_STEMS = ["self-agent-next-discord", "self-agent-next-hand"];
+
+// unit の性質（systemctl --user show の Transient・FragmentPath）。
+export type UnitProps = { transient: string; fragmentPath: string };
 
 // 差し替えられる口（テスト）。
 export type PeerIo = {
   ss(): Promise<string>;                       // `ss -H -x -p` の stdout。走らない・時間切れは投げる
   readlink(path: string): string;              // 投げてよい
   readFile(path: string): string;              // 投げてよい
+  unit?(name: string): Promise<UnitProps>;     // 無い・投げた → 口の unit を確かめられない（suspect）
 };
 
+// unitDir = 入れた unit ファイルの置き場（`${XDG_CONFIG_HOME:-~/.config}/systemd/user`）。FragmentPath はこの直下の同じ名前に限る。
+export type PeerOptions = { unitDir: string; memo?: Map<string, PeerOrigin> };
+
 const SS_PATHS = ["/usr/bin/ss", "/usr/sbin/ss", "/bin/ss", "/sbin/ss"];
+const SYSTEMCTL_PATHS = ["/usr/bin/systemctl", "/bin/systemctl"];
 const SS_TIMEOUT_MS = 2000;
+const MEMO_MAX = 64;   // pid と開始時刻で覚える数（超えたら忘れる）
 const SCOPE = /^san-.+\.scope$/;
 // 1 行: …<自分の inode> <相手の名前> <相手の inode> users:((…))。名前に空白が入り得るので、右から読む
 const LINE = /(?:^|\s)(\d+)\s+(\S+)\s+(\d+)\s+users:\(\((.*)\)\)\s*$/;
@@ -50,8 +78,73 @@ export function scopeOf(cgroup: string): string | null {
   return unit;
 }
 
+// cgroup v2 の行（0::）の最後の単位。無ければ null。
+export function lastUnitOf(cgroup: string): string | null {
+  for (const line of cgroup.split("\n")) {
+    if (!line.startsWith("0::")) continue;
+    const segs = line.slice(3).split("/").filter((x) => x !== "");
+    return segs.at(-1) ?? null;
+  }
+  return null;
+}
+
+// 口の unit の名前で見る。完全一致 → { door }、口の名前の頭を持つ単位がどこかに在る → { suspect }、無い → null。
+export function doorOf(cgroup: string): { door: DoorVia; unit: string } | { suspect: string } | null {
+  const last = lastUnitOf(cgroup);
+  if (last !== null && Object.hasOwn(DOOR_UNITS, last)) return { door: DOOR_UNITS[last]!, unit: last };
+  for (const line of cgroup.split("\n")) {
+    const i = line.indexOf(":", line.indexOf(":") + 1);
+    if (i < 0) continue;
+    for (const seg of line.slice(i + 1).split("/")) if (DOOR_STEMS.some((st) => seg.startsWith(st))) return { suspect: seg };
+  }
+  return null;
+}
+
+// /proc/<pid>/stat の開始時刻（22 番目。名前の ) の後ろから数える）。読めなければ null。
+function startTimeOf(pid: number, io: PeerIo): string | null {
+  try {
+    const stat = io.readFile(`/proc/${pid}/stat`);
+    const rest = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const v = rest[19];
+    return v && /^\d+$/.test(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+// 口の unit を確かめる（Transient=no・FragmentPath が置き場の直下の同じ名前）。pid と開始時刻と unit で覚える（m1 §5.5 の 5）。
+async function checkDoor(pid: number, door: DoorVia, unit: string, io: PeerIo, o: PeerOptions): Promise<PeerOrigin> {
+  const start = startTimeOf(pid, io);
+  const key = start === null ? null : `${pid}:${start}:${unit}`;
+  const hit = key === null ? undefined : o.memo?.get(key);
+  if (hit) return hit;
+  let out: PeerOrigin;
+  if (!io.unit) {
+    out = { kind: "suspect", unit, reason: "unit を確かめられない" };
+  } else {
+    try {
+      const p = await io.unit(unit);
+      if (p.transient !== "no") out = { kind: "suspect", unit, reason: "一時の unit" };
+      else if (p.fragmentPath !== join(o.unitDir, unit)) out = { kind: "suspect", unit, reason: "入れた unit ファイルでない" };
+      else out = { kind: "door", via: door, unit };
+    } catch {
+      out = { kind: "suspect", unit, reason: "unit を確かめられない" };
+    }
+  }
+  // 確かめられなかった（systemctl が走らない・時間切れ）時は覚えない（次の要求で確かめ直す）
+  if (key !== null && o.memo && !(out.kind === "suspect" && out.reason === "unit を確かめられない")) {
+    if (o.memo.size >= MEMO_MAX) o.memo.clear();
+    o.memo.set(key, out);
+  }
+  return out;
+}
+
+export function defaultUnitDir(env: Record<string, string | undefined> = process.env): string {
+  return join(env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config"), "systemd", "user");
+}
+
 // 自分の側（Server が受けた繋がり）の inode から、相手を判定する。
-export async function originOf(ino: string, io: PeerIo): Promise<PeerOrigin> {
+export async function originOf(ino: string, io: PeerIo, o: PeerOptions = { unitDir: defaultUnitDir() }): Promise<PeerOrigin> {
   let out: string;
   try {
     out = await io.ss();
@@ -79,6 +172,7 @@ export async function originOf(ino: string, io: PeerIo): Promise<PeerOrigin> {
   if (pids.size === 0) return { kind: "unknown", reason: "相手のプロセスを確かめられない" };
   // どれか 1 つでも基盤の子の scope に居れば turn。読めない物が在れば unknown
   let unreadable = false;
+  const cgroups: [number, string][] = [];
   for (const pid of pids) {
     let cg: string;
     try {
@@ -89,17 +183,59 @@ export async function originOf(ino: string, io: PeerIo): Promise<PeerOrigin> {
     }
     const unit = scopeOf(cg);
     if (unit) return { kind: "turn", unit };
+    cgroups.push([pid, cg]);
   }
-  return unreadable ? { kind: "unknown", reason: "相手の cgroup を読めない" } : { kind: "outside" };
+  if (unreadable) return { kind: "unknown", reason: "相手の cgroup を読めない" };
+  // 口の unit: 持ち主の全部が同じ口の unit で、確かめられた時だけ door。1 つでも疑わしい・混ざる → suspect
+  const found: PeerOrigin[] = [];
+  for (const [pid, cg] of cgroups) {
+    const d = doorOf(cg);
+    if (d === null) found.push({ kind: "outside" });
+    else if ("suspect" in d) found.push({ kind: "suspect", unit: d.suspect, reason: "unit 名が前方一致だけ" });
+    else found.push(await checkDoor(pid, d.door, d.unit, io, o));
+  }
+  const bad = found.find((f) => f.kind === "suspect");
+  if (bad) return bad;
+  const doors = found.filter((f): f is Extract<PeerOrigin, { kind: "door" }> => f.kind === "door");
+  if (doors.length === 0) return { kind: "outside" };
+  if (doors.length !== found.length || new Set(doors.map((d) => d.unit)).size !== 1) return { kind: "suspect", unit: doors[0]!.unit, reason: "相手が口の unit とほかに混ざる" };
+  return doors[0]!;
 }
 
 function findSs(): string | null {
   return SS_PATHS.find((p) => existsSync(p)) ?? null;
 }
 
-// 本物の io。ss は絶対パスで、引数は固定、シェルを通さず、2 秒で切る。
-export function realPeerIo(ssPath: string | null = findSs()): PeerIo {
+function findSystemctl(): string | null {
+  return SYSTEMCTL_PATHS.find((p) => existsSync(p)) ?? null;
+}
+
+// `systemctl --user show` の出力（鍵=値 の行）から Transient・FragmentPath を読む。
+export function parseUnitProps(out: string): UnitProps {
+  const v: Record<string, string> = {};
+  for (const line of out.split("\n")) {
+    const i = line.indexOf("=");
+    if (i > 0) v[line.slice(0, i)] = line.slice(i + 1);
+  }
+  if (v.Transient === undefined || v.FragmentPath === undefined) throw new Error("unit の性質が読めない");
+  return { transient: v.Transient, fragmentPath: v.FragmentPath };
+}
+
+// 本物の io。ss・systemctl は絶対パスで、引数は固定、シェルを通さず、2 秒で切る。
+export function realPeerIo(ssPath: string | null = findSs(), systemctlPath: string | null = findSystemctl()): PeerIo {
   return {
+    unit: (name) =>
+      new Promise((resolve, reject) => {
+        if (!systemctlPath) return reject(new Error("systemctl が無い"));
+        execFile(systemctlPath, ["--user", "show", "-p", "Transient", "-p", "FragmentPath", "--", name], { encoding: "utf8", timeout: SS_TIMEOUT_MS }, (err, stdout) => {
+          if (err) return reject(err);
+          try {
+            resolve(parseUnitProps(stdout));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }),
     ss: () =>
       new Promise((resolve, reject) => {
         if (!ssPath) return reject(new Error("ss が無い"));
@@ -147,13 +283,14 @@ export function coalesce(run: () => Promise<string>): () => Promise<string> {
   };
 }
 
-export function createPeerCheck(io: PeerIo = realPeerIo()): PeerCheck {
+export function createPeerCheck(io: PeerIo = realPeerIo(), unitDir: string = defaultUnitDir()): PeerCheck {
   const ss = coalesce(() => io.ss());
   const shared: PeerIo = { ...io, ss };
+  const o: PeerOptions = { unitDir, memo: new Map() };
   return async (socket) => {
     const ino = socketIno(socket);
     if (ino === null) return { kind: "unknown", reason: "繋がりの fd が取れない" };
-    return originOf(ino, shared);
+    return originOf(ino, shared, o);
   };
 }
 

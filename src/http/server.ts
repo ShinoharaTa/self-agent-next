@@ -2,19 +2,24 @@
 // TCP: Host の検査 → 段（Tailscale のヘッダ・端末の Cookie）→ 書き込みは Origin と Content-Type。ソケット: 繋げた時点で段 2・via='cli'。
 // どちらも印のヘッダ（X-San-Turn）が在れば、承認系・設定系を断る（§5.5 の 5）。ソケットでは、相手の cgroup が基盤の子の scope か、
 // 確かめられない時も断る（src/os/peer.ts。Linux だけ）。全応答に X-Server-Now。
+// 入口（D2a。docs/design/discord.md §3.4・§6）: ソケットは全部の要求で相手を調べ、口の unit なら via=discord / hand。
+// 疑わしい unit・申告（X-San-Via）が合わない → 403。旗 discord_enabled が 0 なら discord・hand は全部 403。右腕は右腕の道具だけ。
 // 誤りの本文は {error:{code,message}} で、内部のパス・スタックは出さない（stderr にだけ残す）。
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { connect, type AddressInfo, type Socket } from "node:net";
 import { dirname } from "node:path";
+import { discordEnabled } from "../core/discord-flag.ts";
 import { CoreError } from "../core/store.ts";
 import { defaultPeerCheck, type PeerCheck, type PeerOrigin } from "../os/peer.ts";
 import { allowedOrigins, COOKIE, Devices, hostOk, originOk, ownerOk, OWNER_HEADER, Pairing, parseCookies, TURN_HEADER, type Device } from "./auth.ts";
-import { buildRoutes, hubViews, type AppDeps, type Level, type Reply, type Route } from "./routes.ts";
+import { buildRoutes, hubViews, type AppDeps, type Level, type Reply, type Route, type Via } from "./routes.ts";
 import { EventHub } from "./sse.ts";
 
 export const HOST = "127.0.0.1";
 export const BODY_MAX = 1024 * 1024;   // 本文の上限（設計に無いので 1MB）
+// 入口の申告（口・右腕が付ける。在れば要求元の見分けと一致しなければ 403）。設計に名前が無いので此処で決める
+export const VIA_HEADER = "x-san-via";
 
 export type HttpOptions = {
   port: number;                // 0 なら空きを OS に任せる（テスト）
@@ -224,9 +229,22 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
     // 印（§5.5 の 5）。鍵が在れば空文字でも印あり
     const turnHeader = req.headers[TURN_HEADER];
     const turn = turnHeader === undefined ? undefined : Array.isArray(turnHeader) ? turnHeader.join(",") : turnHeader;
-    // 要求元（#50）: ソケットの承認系・設定系だけ調べる（ほかの API は遅くしない）。A18 は gate が断る（audit に残す）
+    // 要求元（#50・D2a）: ソケットは全部の要求で調べる（入口を決める）。A18 は gate が断る（audit に残す）
     let origin: PeerOrigin | undefined;
-    if (route.marked && kind === "socket" && peer) origin = await peer(req.socket);
+    if (kind === "socket" && peer) origin = await peer(req.socket);
+    if (origin?.kind === "suspect") return fail(403, "origin_suspect", "口の unit を名乗るが確かめられない（名前が前方一致だけ・一時の unit など）");
+    const via: Via = kind === "tcp" ? "web" : origin?.kind === "door" ? origin.via : "cli";
+    const declaredRaw = req.headers[VIA_HEADER];
+    const declared = declaredRaw === undefined ? undefined : Array.isArray(declaredRaw) ? declaredRaw.join(",") : declaredRaw;
+    if (declared !== undefined && declared !== via) return fail(403, "via_mismatch", "申告した入口が要求元と合わない");
+    if ((via === "discord" || via === "hand") && !discordEnabled(ctx)) return fail(403, "discord_off", "Discord と右腕は止めてある（san discord on で開ける）");
+    if (route.door && via !== "discord") return fail(403, "discord_only", "Discord の口だけが使う");
+    if (via === "hand") {
+      if (!route.hand) return fail(403, "hand_forbidden", "右腕からは使えない");
+      if (route.hand === "grant") return fail(403, "grant_required", "右腕の送りには札が要る（まだ出せない）");
+    }
+    if (via === "discord" && route.marked === true) return fail(403, "discord_forbidden", "Discord からは使えない（設定系は CLI で）");
+    if (route.hand && origin?.kind === "unknown") return fail(403, "origin_unknown", "要求元を確かめられなかった（右腕でないと分からないので断った）");
     if (route.marked === true) {
       if (turn !== undefined) return fail(403, "marked_origin", "基盤の子（SAN_TURN の在る所）からは使えない");
       if (origin?.kind === "turn") return fail(403, "marked_origin", "基盤の子（作業セッションの scope の中）からは使えない");
@@ -234,7 +252,7 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
     }
 
     const body = method === "POST" || method === "PATCH" || method === "DELETE" ? await readBody(req) : {};
-    return route.handle({ raw: req, res, via: kind === "tcp" ? "web" : "cli", level, device, turn, origin, query: url.searchParams, body, headers }, params);
+    return route.handle({ raw: req, res, via, level, device, turn, origin, query: url.searchParams, body, headers }, params);
   }
 
   const make = (kind: Kind): Server => createServer({ requestTimeout: 60_000 }, (req, res) => void handle(kind, req, res));
