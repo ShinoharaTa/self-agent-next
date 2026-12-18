@@ -6,6 +6,7 @@ import { connect } from "node:net";
 import { dirname } from "node:path";
 import { afterEach, test } from "node:test";
 import { PAIR_MAX_MISSES, PAIR_TTL_MS } from "../../src/http/auth.ts";
+import type { PeerCheck, PeerOrigin } from "../../src/os/peer.ts";
 import type { FakeStep } from "../../src/runtime/fake.ts";
 import { USAGE } from "../helpers/harness.ts";
 import { fakeClockOf, PUBLIC_ORIGIN, startApp, until, type App } from "./app.ts";
@@ -200,6 +201,87 @@ test("印（X-San-Turn）: 在れば空文字でも、承認・設定・端末�
   assert.equal((await app.call("GET", `/api/approvals/${id}`)).json.status, "pending");
   const refused = app.running.ctx.db.prepare("SELECT COUNT(*) AS n FROM audit WHERE action = 'approval.refuse_marked'").get() as { n: number };
   assert.equal(refused.n, 3);
+});
+
+// 要求元（#50）: ソケットの相手の見分けを偽で入れる。調べた回数も数える
+function fakePeer(o: { current: PeerOrigin }): { peer: PeerCheck; calls: () => number } {
+  let n = 0;
+  return { peer: async () => (n++, o.current), calls: () => n };
+}
+
+test("要求元（#50）: ソケットの相手が基盤の子（turn）なら、印が無くても承認・設定・端末の API は 403 marked_origin。読む・頼む API は調べない", async () => {
+  const o = { current: { kind: "outside" } as PeerOrigin };
+  const f = fakePeer(o);
+  app = await startApp({ turns: [askTurn] }, { boot: { peer: f.peer } });
+  const id = await pendingApproval(app);
+  o.current = { kind: "turn", unit: "san-sv1-t1.scope" };
+  const before = f.calls();
+  for (const path of ["/api/sessions", "/api/inbox", "/api/status", `/api/approvals/${id}`]) assert.equal((await app.call("GET", path, { via: "socket" })).status, 200, path);
+  assert.equal(f.calls(), before, "読む API で調べた");
+  const r = await app.call("POST", `/api/approvals/${id}/decision`, { via: "socket", body: { behavior: "allow" } });
+  assert.equal(r.status, 403);
+  assert.equal(r.json.error.code, "marked_origin");
+  for (const [m, path, body] of [["POST", "/api/projects", { name: "x", path: app.workDir }], ["PATCH", "/api/projects/p1", { name: "y" }], ["POST", "/api/devices/pair-code", undefined], ["GET", "/api/devices", undefined], ["DELETE", "/api/devices/d1", undefined]] as const) {
+    const x = await app.call(m, path, { via: "socket", ...(body ? { body } : {}) });
+    assert.equal(x.status, 403, `${m} ${path}`);
+    assert.equal(x.json.error.code, "marked_origin");
+  }
+  assert.equal(f.calls(), before + 6);
+  assert.equal((await app.call("GET", `/api/approvals/${id}`)).json.status, "pending");
+  const rows = app.running.ctx.db.prepare("SELECT detail FROM audit WHERE action = 'approval.refuse_marked'").all() as { detail: string }[];
+  assert.deepEqual(rows.map((x) => JSON.parse(x.detail)), [{ reason: "peer", unit: "san-sv1-t1.scope" }]);
+});
+
+test("要求元（#50）: 確かめられない（unknown）なら 403 origin_unknown。外（outside）なら今までどおり通る", async () => {
+  const o = { current: { kind: "outside" } as PeerOrigin };
+  app = await startApp({ turns: [askTurn] }, { boot: { peer: fakePeer(o).peer } });
+  const id = await pendingApproval(app);
+  o.current = { kind: "unknown", reason: "相手が見つからない（もう切れた）" };
+  const r = await app.call("POST", `/api/approvals/${id}/decision`, { via: "socket", body: { behavior: "allow" } });
+  assert.equal(r.status, 403);
+  assert.equal(r.json.error.code, "origin_unknown");
+  const p = await app.call("POST", "/api/devices/pair-code", { via: "socket" });
+  assert.equal(p.status, 403);
+  assert.equal(p.json.error.code, "origin_unknown");
+  assert.equal((await app.call("GET", `/api/approvals/${id}`)).json.status, "pending");
+  const rows = app.running.ctx.db.prepare("SELECT detail FROM audit WHERE action = 'approval.refuse_marked'").all() as { detail: string }[];
+  assert.deepEqual(rows.map((x) => JSON.parse(x.detail)), [{ reason: "unknown", detail: "相手が見つからない（もう切れた）" }]);
+  o.current = { kind: "outside" };
+  assert.equal((await app.call("POST", "/api/devices/pair-code", { via: "socket" })).status, 200);
+  assert.equal((await app.call("POST", `/api/approvals/${id}/decision`, { via: "socket", body: { behavior: "allow" } })).status, 200);
+});
+
+test("要求元（#50）: 印（X-San-Turn）だけでも 403 のまま（相手が外でも）。理由は header。TCP では相手を調べない", async () => {
+  const o = { current: { kind: "outside" } as PeerOrigin };
+  const f = fakePeer(o);
+  app = await startApp({ turns: [askTurn] }, { boot: { peer: f.peer } });
+  const id = await pendingApproval(app);
+  const r = await app.call("POST", `/api/approvals/${id}/decision`, { via: "socket", body: { behavior: "allow" }, headers: { "X-San-Turn": "t1" } });
+  assert.equal(r.json.error.code, "marked_origin");
+  assert.equal((await app.call("GET", "/api/devices", { via: "socket", headers: { "X-San-Turn": "t1" } })).status, 403);
+  const rows = app.running.ctx.db.prepare("SELECT detail FROM audit WHERE action = 'approval.refuse_marked'").all() as { detail: string }[];
+  assert.deepEqual(rows.map((x) => JSON.parse(x.detail)), [{ reason: "header", turn: "t1" }]);
+  await app.pair();
+  o.current = { kind: "turn", unit: "san-sv1-t1.scope" };
+  const n = f.calls();
+  assert.equal((await app.call("GET", "/api/devices")).status, 200);
+  assert.equal((await app.call("POST", `/api/approvals/${id}/decision`, { body: { behavior: "allow" } })).status, 200);
+  assert.equal(f.calls(), n);
+});
+
+test("要求元（#50）: 起動時の自己診断。見分けが働かなければ stderr に 1 行・A3 の peer_check は broken（待ち受けは止めない）。働けば ok、調べない OS は skipped", async (t) => {
+  const logged: string[] = [];
+  t.mock.method(console, "error", (...a: unknown[]) => { logged.push(a.map(String).join(" ")); });
+  app = await startApp({ turns: [] }, { boot: { peer: async () => ({ kind: "unknown", reason: "fd が取れない" }) } });
+  assert.equal((await app.call("GET", "/api/status")).json.peer_check, "broken");
+  assert.equal(logged.filter((l) => l.includes("要求元の見分けが働いていない")).length, 1);
+  assert.equal((await app.call("GET", "/api/sessions", { via: "socket" })).status, 200);
+  await app.close();
+  app = await startApp({ turns: [] });
+  assert.equal((await app.call("GET", "/api/status")).json.peer_check, "ok");
+  await app.close();
+  app = await startApp({ turns: [] }, { boot: { peer: null } });
+  assert.equal((await app.call("GET", "/api/status")).json.peer_check, "skipped");
 });
 
 test("本文の途中で切られた要求は、500 の行を stderr に出さない", async (t) => {
