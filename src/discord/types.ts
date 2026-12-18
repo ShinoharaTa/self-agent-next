@@ -1,0 +1,159 @@
+// Discord の口の境界の型（docs/design/discord.md §1・§4・§8 の D3）。口の中身が使う物だけを、要る分の欄だけで書く。
+// id（snowflake）は文字列のまま扱う。Discord の API の版は v10、Gateway は JSON（圧縮なし）。
+
+export type Snowflake = string;
+
+// ---- Gateway ----
+
+// op の番号（Gateway の opcodes のうち使う物）
+export const Op = {
+  Dispatch: 0,
+  Heartbeat: 1,
+  Identify: 2,
+  Resume: 6,
+  Reconnect: 7,
+  InvalidSession: 9,
+  Hello: 10,
+  HeartbeatAck: 11,
+} as const;
+export type OpCode = (typeof Op)[keyof typeof Op];
+
+// intents（§0.4・§1.1）: サーバーの channel と、その発言（本文は特権の MESSAGE_CONTENT。Developer Portal で点ける）。
+// DM は受けないので DIRECT_MESSAGES は入れない。押下（INTERACTION_CREATE）は intents が無くても届く。
+export const Intent = {
+  Guilds: 1 << 0,
+  GuildMessages: 1 << 9,
+  MessageContent: 1 << 15,
+} as const;
+export const INTENTS = Intent.Guilds | Intent.GuildMessages | Intent.MessageContent;
+
+// Gateway の 1 通
+export type GatewayPayload = { op: number; d: unknown; s?: number | null; t?: string | null };
+
+export type Hello = { heartbeat_interval: number };
+
+export type Identify = {
+  token: string;
+  intents: number;
+  properties: { os: string; browser: string; device: string };
+};
+
+export type Resume = { token: string; session_id: string; seq: number };
+
+// dispatch の事象のうち使う物（名前 → d の型）
+export type User = { id: Snowflake; username: string; bot?: boolean };
+export type Ready = { v: number; user: User; session_id: string; resume_gateway_url: string; guilds: { id: Snowflake; unavailable?: boolean }[] };
+export type GuildCreate = { id: Snowflake; name?: string; channels?: Channel[]; threads?: Channel[] };
+export type MessageCreate = Message & { guild_id?: Snowflake };
+
+export type DispatchMap = {
+  READY: Ready;
+  RESUMED: Record<string, never> | null;
+  GUILD_CREATE: GuildCreate;
+  MESSAGE_CREATE: MessageCreate;
+  INTERACTION_CREATE: Interaction;
+};
+export type DispatchName = keyof DispatchMap;
+
+// 口が受け取る事象。使わない事象も t と d のまま渡る（読み手が捨てる）
+export type Dispatch = { [K in DispatchName]: { t: K; d: DispatchMap[K] } }[DispatchName] | { t: string; d: unknown };
+
+// close の番号（Gateway の close codes）。やり直せない物は止まって誤りを出す
+export const Close = {
+  UnknownError: 4000,
+  UnknownOpcode: 4001,
+  DecodeError: 4002,
+  NotAuthenticated: 4003,
+  AuthenticationFailed: 4004,
+  AlreadyAuthenticated: 4005,
+  InvalidSeq: 4007,
+  RateLimited: 4008,
+  SessionTimedOut: 4009,
+  InvalidShard: 4010,
+  ShardingRequired: 4011,
+  InvalidApiVersion: 4012,
+  InvalidIntents: 4013,
+  DisallowedIntents: 4014,
+} as const;
+
+// GET /gateway/bot
+export type GatewayBot = { url: string; shards: number; session_start_limit: { total: number; remaining: number; reset_after: number; max_concurrency: number } };
+
+// ---- REST の物 ----
+
+export const ChannelType = { GuildText: 0, GuildCategory: 4, PublicThread: 11, PrivateThread: 12 } as const;
+
+export type Channel = { id: Snowflake; type: number; guild_id?: Snowflake; name?: string; parent_id?: Snowflake | null };
+
+export type AllowedMentions = { parse?: ("users" | "roles" | "everyone")[]; users?: Snowflake[]; roles?: Snowflake[]; replied_user?: boolean };
+
+// 投稿の flags のうち使う物
+export const MessageFlag = { SuppressEmbeds: 1 << 2, Ephemeral: 1 << 6, SuppressNotifications: 1 << 12 } as const;
+
+export type Message = {
+  id: Snowflake;
+  channel_id: Snowflake;
+  author: User;
+  content: string;
+  webhook_id?: Snowflake;
+  components?: ActionRow[];
+  flags?: number;
+};
+
+// 投稿・編集・webhook の実行・interaction の応答の本文（使う欄だけ）
+export type MessageBody = {
+  content?: string;
+  components?: ActionRow[];
+  allowed_mentions?: AllowedMentions;
+  flags?: number;
+};
+export type WebhookBody = MessageBody & { username?: string; avatar_url?: string };
+
+export type CreateChannelBody = { name: string; type?: number; parent_id?: Snowflake; topic?: string };
+export type StartThreadBody = { name: string; type?: number; auto_archive_duration?: 60 | 1440 | 4320 | 10080 };
+export type Webhook = { id: Snowflake; token?: string; channel_id: Snowflake | null; name: string | null };
+
+// ---- 部品（行・ボタン・modal） ----
+
+export const ComponentType = { ActionRow: 1, Button: 2, TextInput: 4 } as const;
+export const ButtonStyle = { Primary: 1, Secondary: 2, Success: 3, Danger: 4, Link: 5 } as const;
+export const TextInputStyle = { Short: 1, Paragraph: 2 } as const;
+
+export type Button = { type: 2; style: number; label?: string; custom_id?: string; url?: string; disabled?: boolean };
+export type TextInput = { type: 4; custom_id: string; style: number; label: string; min_length?: number; max_length?: number; required?: boolean; value?: string; placeholder?: string };
+export type ActionRow = { type: 1; components: (Button | TextInput)[] };
+export type Modal = { custom_id: string; title: string; components: ActionRow[] };
+
+// ---- interaction ----
+
+export const InteractionType = { Ping: 1, ApplicationCommand: 2, MessageComponent: 3, ModalSubmit: 5 } as const;
+
+export type Interaction = {
+  id: Snowflake;
+  application_id: Snowflake;
+  type: number;
+  token: string;
+  guild_id?: Snowflake;
+  channel_id?: Snowflake;
+  member?: { user: User };
+  user?: User;
+  message?: Message;
+  data?: { custom_id?: string; component_type?: number; components?: ActionRow[] };
+};
+
+// 応答の type（§3.3 の 5: 押したら type 6 で即応答）
+export const CallbackType = {
+  ChannelMessageWithSource: 4,
+  DeferredChannelMessageWithSource: 5,
+  DeferredUpdateMessage: 6,
+  UpdateMessage: 7,
+  Modal: 9,
+} as const;
+
+export type InteractionResponse =
+  | { type: 4 | 7; data: MessageBody }
+  | { type: 5 | 6; data?: { flags?: number } }
+  | { type: 9; data: Modal };
+
+// REST の誤りの本文（JSON の誤り）
+export type ApiErrorBody = { code?: number; message?: string; retry_after?: number; global?: boolean };

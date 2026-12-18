@@ -260,6 +260,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 - **受け付ける相手**: 作者 = オーナーの ID・Bot でない・webhook でない・今のサーバー・category `san` の中。ほかは捨てる。他人の押下は ephemeral の定型文。Server でも照合する（§3.4）
 - **PIN**（K8。危険の印・見えない所の在るカードだけ）: Server の台帳に scrypt のハッシュ。設定は CLI だけ（`san pin set`）。入力は modal、口は値を A18 に渡すだけで持たない。検査は Server（`via=discord` の危険の許可は PIN が合わなければ 403）。カード 1 枚で 3 回・続けて 5 回違えば閉じ、開けるのは CLI。未設定なら Discord から危険は通らない
 - **ID を書かない**: トークンは口の置き場（`~/.config/self-agent-next/discord.json`。0600）。オーナーの ID・サーバーの ID は Server の設定（§3.4）。channel・投稿・webhook は口の DB。リポジトリには `<…>` の見本だけ
+- **同じ uid から読める**: 口のトークンと設定は、同じ uid のプロセスから読める（`/proc/<pid>/environ`・設定ファイル）。守りは判定の `secret`・`self` の型と、要求元の見分け（§3.4）だけ
 
 ## 7. 今の Bot を右腕にする（K6・K13・K14）
 - **旧 self-agent はもう止めた**（2026-12-18。オーナーの指示「古い self agent はいま稼働してないので停めてしまってもいいよ」）。`~/.claude/settings.json` の旧宛てのフック 5 つを外してから、旧の user unit を止め、自動起動を無効にした。控えと戻し方は残してある
@@ -344,7 +345,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 | category の上書きだけで Bot が channel と webhook を作れるか・今の Bot の役割が今持っている権限 | D6 の最初・試験 1 |
 | webhook の rate limit の枠・text channel のスレッドに webhook が書ける事の実物 | 試験 1 |
 | 一度に来る右腕への発言の順・右腕の 1 日の文脈の量 | D9a・D9b |
-| Node の `WebSocket` の close の番号 | D3 |
+| ~~Node の `WebSocket` の close の番号~~ | 【確: D3】偽の Discord で、相手の close の番号（4004・4014・4000・1000）と理由が `CloseEvent` の `code`・`reason` で取れる。TCP だけ切れた時は 1006。口から送った番号（4900・1000）も相手に届く |
 | 旧の人格の文と設定の値（読んでいない） | D9a |
 
 ## 10. Web の後始末（K9）
