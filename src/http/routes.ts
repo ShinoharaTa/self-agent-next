@@ -5,7 +5,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { checkPolicy } from "../approvals/policy.ts";
 import type { ApprovalGate, ApprovalRow } from "../approvals/gate.ts";
-import { getApproval } from "../approvals/gate.ts";
+import { getApproval, inputSha256, type DiscordProof } from "../approvals/gate.ts";
 import type { RuleEnv } from "../approvals/rules.ts";
 import type { Config } from "../config.ts";
 import { audit, type Actor } from "../core/audit.ts";
@@ -54,6 +54,7 @@ export type Route = {
   hand?: "free" | "grant";          // 右腕（via=hand）に許す物（右腕の道具。discord.md §2）。無い物は 403 hand_forbidden。
                                     // "grant" は札が要る（D2b。まだ出せないので 403 grant_required）。在る物は要求元が分からない時も 403
   door?: true;                      // Discord の口（via=discord）だけが使う（カードの登録・設定の読み出し）
+  unknownOk?: true;                 // 要求元が分からない（unknown）時も受ける（A1・A3・A28。中身はハンドラが絞る）
   handle(req: Req, params: string[]): Reply | Promise<Reply>;
 };
 
@@ -167,6 +168,7 @@ export function approvalView(a: ApprovalRow): Record<string, unknown> {
     id: a.id, kind: a.kind, session_id: a.session_id, tool: a.tool, summary: a.summary, input,
     ...(a.kind === "question" ? { questions: input.questions ?? [] } : {}),
     rule: a.rule, danger: a.danger === 1, status: a.status, expires_at: a.expires_at, decided_at: a.decided_at, via: a.via,
+    input_sha256: inputSha256(a),   // 口はこれをカードに持たせて A18 に返すだけ（自分で正規化しない。discord.md §3.4）
   };
 }
 
@@ -240,13 +242,15 @@ export function buildRoutes(d: RouteDeps): Route[] {
   };
 
   return [
-    { id: "A1", method: "GET", path: /^\/api\/health$/, level: 0, handle: () => ok({ ok: true }) },
+    { id: "A1", method: "GET", path: /^\/api\/health$/, level: 0, unknownOk: true, handle: () => ok({ ok: true }) },
 
     { id: "A2", method: "GET", path: /^\/api\/me$/, level: 1, handle: (req) => ok({ level: req.level, ...(req.device ? { device: req.device } : {}) }) },
 
     {
-      id: "A3", method: "GET", path: /^\/api\/status$/, level: 1,
-      handle: () => {
+      id: "A3", method: "GET", path: /^\/api\/status$/, level: 1, unknownOk: true,
+      handle: (req) => {
+        // 要求元が分からない時は、秘密でない最小の物だけ（見分けの状態と旗）
+        if (req.origin?.kind === "unknown") return ok({ peer_check: d.peerCheck(), discord: { enabled: discordEnabled(ctx) } });
         const server = db.prepare("SELECT id, name FROM servers WHERE id = ?").get(ctx.serverId) as { id: string; name: string };
         const quotas = db.prepare(
           "SELECT runtime, account, window, status, resets_at, seen_at FROM quotas WHERE server_id = ? ORDER BY runtime, account, window",
@@ -441,11 +445,11 @@ export function buildRoutes(d: RouteDeps): Route[] {
         const PROOF = ["actor_user_id", "message_id", "input_sha256"];
         keys(req.body, ["behavior", "confirm", "answers", "message", ...(req.via === "discord" ? PROOF : [])]);
         const b = req.body;
-        // via=discord は押した人・カードの投稿・input のハッシュが必須（discord.md §3.4。照合は gate）
-        let discord: { actorUserId: string; messageId: string; inputSha256: string } | undefined;
+        // via=discord は押した人・カードの投稿・input のハッシュが必須（discord.md §3.4）。欠け・形違いも gate が 403 にして audit に残す
+        let discord: DiscordProof | undefined;
         if (req.via === "discord") {
-          for (const k of PROOF) if (typeof b[k] !== "string" || b[k] === "" || (b[k] as string).length > 64) bad(`via=discord では ${PROOF.join("・")} が要る（64 字までの文字列）`);
-          discord = { actorUserId: b.actor_user_id as string, messageId: b.message_id as string, inputSha256: b.input_sha256 as string };
+          const field = (k: string): string | undefined => (typeof b[k] === "string" && b[k] !== "" && (b[k] as string).length <= 64 ? b[k] as string : undefined);
+          discord = { actorUserId: field("actor_user_id"), messageId: field("message_id"), inputSha256: field("input_sha256") };
         }
         if (b.confirm !== undefined && typeof b.confirm !== "boolean") bad("confirm は真偽値");
         if (b.message !== undefined && (typeof b.message !== "string" || b.message.length > MESSAGE_MAX)) bad(`message は ${MESSAGE_MAX} 字までの文字列`);
@@ -481,11 +485,13 @@ export function buildRoutes(d: RouteDeps): Route[] {
 
     {
       // 止め手（discord.md §6）: san discord off|on。ソケットの普通のシェルからだけ（turn・discord・hand・分からない → 403）
-      id: "A28", method: "POST", path: /^\/api\/discord$/, level: 2, only: "socket", marked: true,
+      // 要求元が分からない時も止める側（enabled:false）だけは受ける（見分けが壊れた時の退き先）
+      id: "A28", method: "POST", path: /^\/api\/discord$/, level: 2, only: "socket", marked: true, unknownOk: true,
       handle: async (req) => {
         keys(req.body, ["enabled"]);
         if (typeof req.body.enabled !== "boolean") bad("enabled は真偽値");
         const enabled = req.body.enabled;
+        if (enabled && req.origin?.kind === "unknown") throw new CoreError(403, "origin_unknown", "要求元を確かめられなかったので、開ける側は受けない（止める側は受ける）");
         setDiscordEnabled(ctx, enabled, actorOf(req));
         const units = enabled ? { stopped: [], failed: [] } : await d.doors.stop();
         return ok({ enabled, stopped: units.stopped, failed: units.failed });

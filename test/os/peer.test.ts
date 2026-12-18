@@ -5,16 +5,21 @@ import { createServer, connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { coalesce, createPeerCheck, defaultPeerCheck, doorOf, lastUnitOf, originOf, parseSs, parseUnitProps, realPeerIo, scopeOf, type PeerIo, type PeerOrigin, type UnitProps } from "../../src/os/peer.ts";
+import { coalesce, createPeerCheck, defaultPeerCheck, doorOf, lastUnitOf, originOf, parseSs, parseUnitProps, realPeerIo, scopeOf, type FileInfo, type PeerIo, type PeerOrigin, type UnitProps } from "../../src/os/peer.ts";
 
 const SERVER = "u_str ESTAB 0      0      /run/user/1000/san/api.sock 500 * 600 users:((\"MainThread\",pid=10,fd=22))";
 const CLIENT = "u_str ESTAB 0      0                            * 600 * 500 users:((\"node\",pid=20,fd=5))";
 const OUTSIDE = "0::/user.slice/user-1000.slice/app.slice/tmux-spawn-x.scope\n";
 const TURN = "0::/user.slice/user-1000.slice/app.slice/san-sv1-t1.scope\n";
 
-function fakeIo(o: { ss: string | Error; fds?: Record<string, string>; cgroups?: Record<number, string>; stats?: Record<number, string>; unit?: (name: string) => Promise<UnitProps> }): PeerIo & { calls: string[] } {
+function fakeIo(o: { ss: string | Error; fds?: Record<string, string>; cgroups?: Record<number, string>; stats?: Record<number, string>; unit?: (name: string) => Promise<UnitProps>; files?: Record<string, FileInfo> }): PeerIo & { calls: string[] } {
   const calls: string[] = [];
   return {
+    lstat: (p: string) => {
+      const f = (o.files ?? DEFAULT_FILES)[p];
+      if (!f) throw new Error("ENOENT");
+      return f;
+    },
     ...(o.unit ? { unit: (name: string) => (calls.push(`unit ${name}`), o.unit!(name)) } : {}),
     calls,
     ss: async () => {
@@ -149,9 +154,14 @@ test("本物: 一時のソケットに繋いだ相手（このプロセス）を
 
 // ---- 口の unit（D2a。docs/design/discord.md §3.4）----
 const UNIT_DIR = "/home/u/.config/systemd/user";
+const ME = process.getuid?.() ?? 0;
+const DEFAULT_FILES: Record<string, FileInfo> = {
+  [`${UNIT_DIR}/self-agent-next-discord.service`]: { regular: true, uid: ME },
+  [`${UNIT_DIR}/self-agent-next-hand.service`]: { regular: true, uid: ME },
+};
 const DISCORD_CG = "0::/user.slice/user-1000.slice/app.slice/self-agent-next-discord.service\n";
 const HAND_CG = "0::/user.slice/user-1000.slice/app.slice/self-agent-next-hand.service\n";
-const OK_UNIT = async (name: string): Promise<UnitProps> => ({ transient: "no", fragmentPath: `${UNIT_DIR}/${name}` });
+const OK_UNIT = async (name: string): Promise<UnitProps> => ({ transient: "no", fragmentPath: `${UNIT_DIR}/${name}`, dropInPaths: "" });
 const STAT = "20 (node a) S 1 20 20 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 11 0 123456 1 1";
 const FDS = { "/proc/20/fd/5": "socket:[600]" };
 
@@ -170,7 +180,7 @@ test("lastUnitOf・doorOf: 最後の単位が口の名前に完全一致だけ d
 });
 
 test("parseUnitProps: Transient・FragmentPath を読む。無ければ投げる", () => {
-  assert.deepEqual(parseUnitProps("Transient=no\nFragmentPath=/a/b.service\n"), { transient: "no", fragmentPath: "/a/b.service" });
+  assert.deepEqual(parseUnitProps("Transient=no\nFragmentPath=/a/b.service\nDropInPaths=\n"), { transient: "no", fragmentPath: "/a/b.service", dropInPaths: "" });
   assert.throws(() => parseUnitProps("Transient=no\n"));
 });
 
@@ -184,11 +194,22 @@ test("originOf（口）: 入れた unit（Transient=no・置き場の直下）�
     const r = await run(cg, unit);
     return r.kind === "suspect" ? r.reason : r.kind;
   };
-  assert.equal(await reason(DISCORD_CG, async () => ({ transient: "yes", fragmentPath: "" })), "一時の unit");
-  assert.equal(await reason(DISCORD_CG, async (n) => ({ transient: "no", fragmentPath: `/etc/systemd/user/${n}` })), "入れた unit ファイルでない");
-  assert.equal(await reason(DISCORD_CG, async () => ({ transient: "no", fragmentPath: `${UNIT_DIR}/other.service` })), "入れた unit ファイルでない");
+  assert.equal(await reason(DISCORD_CG, async () => ({ transient: "yes", fragmentPath: "", dropInPaths: "" })), "一時の unit");
+  assert.equal(await reason(DISCORD_CG, async (n) => ({ transient: "no", fragmentPath: `/etc/systemd/user/${n}`, dropInPaths: "" })), "入れた unit ファイルでない");
+  assert.equal(await reason(DISCORD_CG, async () => ({ transient: "no", fragmentPath: `${UNIT_DIR}/other.service`, dropInPaths: "" })), "入れた unit ファイルでない");
   assert.equal(await reason(DISCORD_CG, async () => { throw new Error("時間切れ"); }), "unit を確かめられない");
   assert.equal(await reason(DISCORD_CG), "unit を確かめられない");
+  assert.equal(await reason(DISCORD_CG, async (n) => ({ ...(await OK_UNIT(n)), dropInPaths: `${UNIT_DIR}/self-agent-next-discord.service.d/x.conf` })), "drop-in が在る");
+  // unit ファイルが symlink・持ち主が別・lstat できない
+  const withFile = async (f: FileInfo | null) => {
+    const files: Record<string, FileInfo> = f ? { [`${UNIT_DIR}/self-agent-next-discord.service`]: f } : {};
+    const r = await originOf("500", fakeIo({ ss, fds: FDS, cgroups: { 20: DISCORD_CG }, unit: OK_UNIT, files }), o);
+    return r.kind === "suspect" ? r.reason : r.kind;
+  };
+  assert.equal(await withFile({ regular: false, uid: ME }), "unit ファイルが通常のファイルでない（symlink など）");
+  assert.equal(await withFile({ regular: true, uid: ME + 1 }), "unit ファイルの持ち主が自分でない");
+  assert.equal(await withFile(null), "unit を確かめられない");
+  assert.equal(await withFile({ regular: true, uid: ME }), "door");
   assert.equal(await reason("0::/user.slice/app.slice/self-agent-next-discord-x.service\n", OK_UNIT), "unit 名が前方一致だけ");
   // scope の中（基盤の子）が先: 口の名前を持っていても turn
   assert.equal((await run("0::/user.slice/self-agent-next-discord.service/san-sv1-t1.scope\n", OK_UNIT)).kind, "turn");

@@ -87,6 +87,7 @@ ss -ltnp | grep 8810                             # 127.0.0.1:8810 だけで、0.
 ```
 
 - 止めても、実行中のターンの子（`san-<server_id>-<turn_id>.scope`）は止まらない。次の起動でそのターンは「中断」になり、scope は止められる。［続ける］で続きから頼める
+- **要求元の見分けが壊れた時**（`san status` に「要求元の見分けが働いていない」）: Server はソケットの要求を health・status・`san discord off` のほかは断り、Discord の口と右腕も断る。CLI で直せない間の退き先は `systemctl --user stop self-agent-next-discord.service`（Discord の口を止める）か、上の `stop` で Server を止める（`docs/design/discord.md` §6）
 - SIGTERM でも SIGKILL でも 5 秒後に上がり直す（`Restart=always`）。5 分に 5 回より多く起こし直すと `start-limit-hit` で上がらなくなる（落ちた回も、手で打った `restart` も数に入る）。そのときは `journalctl` を見て直し、`systemctl --user reset-failed self-agent-next` の後に `systemctl --user start self-agent-next`
 
 ## 5. 外から開く（tailscale serve）

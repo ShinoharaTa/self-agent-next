@@ -33,7 +33,8 @@ export type Decision = { behavior: "allow" | "deny"; confirm?: boolean; answers?
 // 決める人。turn は要求元の SAN_TURN（基盤の子の印。自己申告）。鍵が在れば（空文字でも）断る（§5.5 の 5）。
 // origin はソケットの相手の見分け（src/os/peer.ts）。turn・unknown なら断る。無い（TCP・調べない OS）なら印だけ。
 // discord は via=discord の時の必須 3 項目（A18 の本文の actor_user_id・message_id・input_sha256）。
-export type DiscordProof = { actorUserId: string; messageId: string; inputSha256: string };
+// 欠けた項目は undefined（gate が 403 にして audit に残す）。
+export type DiscordProof = { actorUserId?: string | undefined; messageId?: string | undefined; inputSha256?: string | undefined };
 export type Decider = Actor & { turn?: string | null; origin?: PeerOrigin; discord?: DiscordProof };
 // カードの登録（口がカードを出した直後）。message_id = 投稿の id、content_sha256 = 投稿の本文の SHA-256（16 進）。
 export type Card = { messageId: string; contentSha256: string };
@@ -67,6 +68,7 @@ function same(a: string, b: string): boolean {
   return x.length === y.length && timingSafeEqual(x, y);
 }
 
+// 台帳の approvals.input（JSON の文字列のまま。正規化しない）の UTF-8 の SHA-256 の 16 進。A17 などの view に出し、口はそれを持ち回るだけ。
 export function inputSha256(row: Pick<ApprovalRow, "input">): string {
   return createHash("sha256").update(row.input, "utf8").digest("hex");
 }
@@ -74,7 +76,7 @@ export function inputSha256(row: Pick<ApprovalRow, "input">): string {
 // via=discord の照合で外れた項目（値は返さない）。空なら合っている。
 function discordMismatch(row: ApprovalRow, proof: DiscordProof | undefined, owner: string): string[] {
   if (owner === "") return ["owner_unset"];
-  if (!proof) return ["actor", "message", "input"];
+  if (!proof || proof.actorUserId === undefined || proof.messageId === undefined || proof.inputSha256 === undefined) return ["missing"];
   const out: string[] = [];
   if (!same(proof.actorUserId, owner)) out.push("actor");
   if (row.card_message_id === null) out.push("card_unregistered");
@@ -219,10 +221,13 @@ export class ApprovalGate implements Gate {
         return { refused: "hand_forbidden" as const };
       }
       if (by.via === "discord") {
-        // 値（id・ハッシュ）は残さない。外れた項目の種類だけ
+        // 値（id・ハッシュ）は残さない。外れた項目の種類と、押した人の id の SHA-256 の頭 8 字（誰が押したかを後で追う）
         const reasons = discordMismatch(row, by.discord, this.#discordOwner);
         if (reasons.length > 0) {
-          audit(ctx, { via: by.via }, "approval.refuse_discord", approvalId, { reasons });
+          const actor = by.discord?.actorUserId;
+          audit(ctx, { via: by.via }, "approval.refuse_discord", approvalId, {
+            reasons, ...(actor === undefined ? {} : { actor: createHash("sha256").update(actor, "utf8").digest("hex").slice(0, 8) }),
+          });
           return { refused: reasons[0] === "owner_unset" ? "discord_owner_unset" as const : "discord_mismatch" as const };
         }
       }

@@ -5,10 +5,11 @@
 // 罠: 繋がりの fd は Node の内部の口（_handle.fd）から取る。Node を上げて取れなくなると、ソケット経由の承認系は全部 unknown = 403 になる。
 // Server は起動時に自分のソケットで 1 回試し、A3（san status）の peer_check に出す。Node を上げたら peer_check を見る。
 // 口の unit（docs/design/discord.md §3.4。D2a）: 相手の cgroup の最後の単位が Discord の口・右腕の unit の名前に完全一致し、
-// その unit が Transient=no で FragmentPath が入れた unit ファイル（user の unit の置き場の直下）の時だけ door（via=discord / hand）。
+// その unit が Transient=no・drop-in 無しで、FragmentPath が入れた unit ファイル（user の unit の置き場の直下。symlink でない通常のファイルで、
+// 持ち主が自分）の時だけ door（via=discord / hand）。
 // 名前が前方一致だけ・一時の unit・確かめられない・ほかの単位と混ざる → suspect（Server は全部の API を断る）。
 import { execFile } from "node:child_process";
-import { existsSync, fstatSync, readFileSync, readlinkSync } from "node:fs";
+import { existsSync, fstatSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
 import type { Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -30,8 +31,10 @@ export const DOOR_UNITS: Readonly<Record<string, DoorVia>> = {
 // 名前の頭がこれなら、完全一致でない物は suspect（前方一致だけ・下の cgroup・別の型の unit）
 const DOOR_STEMS = ["self-agent-next-discord", "self-agent-next-hand"];
 
-// unit の性質（systemctl --user show の Transient・FragmentPath）。
-export type UnitProps = { transient: string; fragmentPath: string };
+// unit の性質（systemctl --user show の Transient・FragmentPath・DropInPaths）。
+export type UnitProps = { transient: string; fragmentPath: string; dropInPaths: string };
+// unit ファイルの lstat の要る所だけ。
+export type FileInfo = { regular: boolean; uid: number };
 
 // 差し替えられる口（テスト）。
 export type PeerIo = {
@@ -39,10 +42,12 @@ export type PeerIo = {
   readlink(path: string): string;              // 投げてよい
   readFile(path: string): string;              // 投げてよい
   unit?(name: string): Promise<UnitProps>;     // 無い・投げた → 口の unit を確かめられない（suspect）
+  lstat?(path: string): FileInfo;              // unit ファイル（symlink を辿らない）。無い・投げた → suspect
 };
 
 // unitDir = 入れた unit ファイルの置き場（`${XDG_CONFIG_HOME:-~/.config}/systemd/user`）。FragmentPath はこの直下の同じ名前に限る。
-export type PeerOptions = { unitDir: string; memo?: Map<string, PeerOrigin> };
+// uid = unit ファイルの持ち主として認める uid（既定は自分）。
+export type PeerOptions = { unitDir: string; uid?: number; memo?: Map<string, PeerOrigin> };
 
 const SS_PATHS = ["/usr/bin/ss", "/usr/sbin/ss", "/bin/ss", "/sbin/ss"];
 const SYSTEMCTL_PATHS = ["/usr/bin/systemctl", "/bin/systemctl"];
@@ -126,7 +131,14 @@ async function checkDoor(pid: number, door: DoorVia, unit: string, io: PeerIo, o
       const p = await io.unit(unit);
       if (p.transient !== "no") out = { kind: "suspect", unit, reason: "一時の unit" };
       else if (p.fragmentPath !== join(o.unitDir, unit)) out = { kind: "suspect", unit, reason: "入れた unit ファイルでない" };
-      else out = { kind: "door", via: door, unit };
+      else if (p.dropInPaths.trim() !== "") out = { kind: "suspect", unit, reason: "drop-in が在る" };
+      else {
+        if (!io.lstat) throw new Error("lstat が無い");
+        const f = io.lstat(p.fragmentPath);
+        if (!f.regular) out = { kind: "suspect", unit, reason: "unit ファイルが通常のファイルでない（symlink など）" };
+        else if (f.uid !== (o.uid ?? process.getuid?.() ?? -1)) out = { kind: "suspect", unit, reason: "unit ファイルの持ち主が自分でない" };
+        else out = { kind: "door", via: door, unit };
+      }
     } catch {
       out = { kind: "suspect", unit, reason: "unit を確かめられない" };
     }
@@ -206,7 +218,7 @@ function findSs(): string | null {
   return SS_PATHS.find((p) => existsSync(p)) ?? null;
 }
 
-function findSystemctl(): string | null {
+export function findSystemctl(): string | null {
   return SYSTEMCTL_PATHS.find((p) => existsSync(p)) ?? null;
 }
 
@@ -217,8 +229,8 @@ export function parseUnitProps(out: string): UnitProps {
     const i = line.indexOf("=");
     if (i > 0) v[line.slice(0, i)] = line.slice(i + 1);
   }
-  if (v.Transient === undefined || v.FragmentPath === undefined) throw new Error("unit の性質が読めない");
-  return { transient: v.Transient, fragmentPath: v.FragmentPath };
+  if (v.Transient === undefined || v.FragmentPath === undefined || v.DropInPaths === undefined) throw new Error("unit の性質が読めない");
+  return { transient: v.Transient, fragmentPath: v.FragmentPath, dropInPaths: v.DropInPaths };
 }
 
 // 本物の io。ss・systemctl は絶対パスで、引数は固定、シェルを通さず、2 秒で切る。
@@ -227,7 +239,7 @@ export function realPeerIo(ssPath: string | null = findSs(), systemctlPath: stri
     unit: (name) =>
       new Promise((resolve, reject) => {
         if (!systemctlPath) return reject(new Error("systemctl が無い"));
-        execFile(systemctlPath, ["--user", "show", "-p", "Transient", "-p", "FragmentPath", "--", name], { encoding: "utf8", timeout: SS_TIMEOUT_MS }, (err, stdout) => {
+        execFile(systemctlPath, ["--user", "show", "-p", "Transient", "-p", "FragmentPath", "-p", "DropInPaths", "--", name], { encoding: "utf8", timeout: SS_TIMEOUT_MS }, (err, stdout) => {
           if (err) return reject(err);
           try {
             resolve(parseUnitProps(stdout));
@@ -245,6 +257,10 @@ export function realPeerIo(ssPath: string | null = findSs(), systemctlPath: stri
         });
       }),
     readlink: (p) => readlinkSync(p),
+    lstat: (p) => {
+      const st = lstatSync(p);
+      return { regular: st.isFile(), uid: st.uid };
+    },
     readFile: (p) => readFileSync(p, "utf8"),
   };
 }

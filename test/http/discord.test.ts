@@ -68,6 +68,18 @@ async function pendingApproval(a: App): Promise<string> {
   return (await a.call("GET", "/api/inbox", { via: "socket" })).json.waiting[0].approval.id;
 }
 
+// 押した人の id の SHA-256 の頭 8 字（audit に残る形）
+function head8(v: string): string {
+  return createHash("sha256").update(v, "utf8").digest("hex").slice(0, 8);
+}
+
+// 口は A17 の input_sha256 を持ち回るだけ。台帳の生の文字列の SHA-256 と同じ事も確かめる
+async function viewHash(a: App, id: string): Promise<string> {
+  const h = (await a.call("GET", `/api/approvals/${id}`, { via: "socket" })).json.input_sha256 as string;
+  assert.equal(h, inputHash(a, id));
+  return h;
+}
+
 function inputHash(a: App, id: string): string {
   const row = a.running.ctx.db.prepare("SELECT input FROM approvals WHERE id = ?").get(id) as { input: string };
   return createHash("sha256").update(row.input, "utf8").digest("hex");
@@ -82,7 +94,7 @@ test("via=discord: 押した人・登録したカード・input のハッシュ�
   const id = await pendingApproval(app);
   assert.equal((await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/card`, { body: CARD })).status, 204);
   const r = await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/decision`, {
-    body: { behavior: "allow", actor_user_id: OWNER_ID, message_id: MESSAGE_ID, input_sha256: inputHash(app, id) },
+    body: { behavior: "allow", actor_user_id: OWNER_ID, message_id: MESSAGE_ID, input_sha256: await viewHash(app, id) },
   });
   assert.equal(r.status, 200, r.text);
   assert.equal(r.json.status, "allowed");
@@ -117,7 +129,7 @@ test("via=discord の 403（§3.4 の 4 通り）: 別人の id・別の投稿�
   }
   assert.equal((await app.call("GET", `/api/approvals/${id}`, { via: "socket" })).json.status, "pending");
   const rows = app.running.ctx.db.prepare("SELECT via, detail FROM audit WHERE action = 'approval.refuse_discord' ORDER BY seq").all() as { via: string; detail: string }[];
-  assert.deepEqual(rows.map((x) => [x.via, JSON.parse(x.detail)]), cases.map(([, why]) => ["discord", { reasons: [why] }]));
+  assert.deepEqual(rows.map((x) => [x.via, JSON.parse(x.detail)]), cases.map(([body, why]) => ["discord", { reasons: [why], actor: head8(body.actor_user_id as string) }]));
   // 値（id・ハッシュ）は audit のどこにも残らない
   const all = JSON.stringify(app.running.ctx.db.prepare("SELECT action, detail FROM audit").all());
   for (const v of [OWNER_ID, OTHER_ID, MESSAGE_ID, "90005", "b".repeat(64), "a".repeat(64)]) assert.ok(!all.includes(v), v);
@@ -125,19 +137,28 @@ test("via=discord の 403（§3.4 の 4 通り）: 別人の id・別の投稿�
   assert.equal((await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/decision`, { body: good })).status, 200);
 });
 
-test("via=discord: 3 項目が無ければ 422・カードが未登録なら 403（card_unregistered）・ほかの入口は 3 項目を付けられない", async () => {
+test("via=discord: 3 項目が欠ければ 403（missing。audit に残る）・カードが未登録なら 403（card_unregistered）・ほかの入口は 3 項目を付けられない", async () => {
   const s = await start();
   app = s.app;
   await setEnabled(app, true);
   const id = await pendingApproval(app);
   const hash = inputHash(app, id);
   const missing = await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/decision`, { body: { behavior: "allow", actor_user_id: OWNER_ID, message_id: MESSAGE_ID } });
-  assert.equal(missing.status, 422);
+  assert.equal(missing.status, 403);
+  assert.equal(missing.json.error.code, "discord_mismatch");
+  const none = await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/decision`, { body: { behavior: "allow" } });
+  assert.equal(none.json.error.code, "discord_mismatch");
+  const bad = await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/decision`, { body: { behavior: "allow", actor_user_id: 1, message_id: MESSAGE_ID, input_sha256: hash } });
+  assert.equal(bad.json.error.code, "discord_mismatch");
   const unreg = await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/decision`, { body: { behavior: "allow", actor_user_id: OWNER_ID, message_id: MESSAGE_ID, input_sha256: hash } });
   assert.equal(unreg.status, 403);
   assert.equal(unreg.json.error.code, "discord_mismatch");
-  const row = app.running.ctx.db.prepare("SELECT detail FROM audit WHERE action = 'approval.refuse_discord'").get() as { detail: string };
-  assert.deepEqual(JSON.parse(row.detail), { reasons: ["card_unregistered"] });
+  const rows = app.running.ctx.db.prepare("SELECT detail FROM audit WHERE action = 'approval.refuse_discord' ORDER BY seq").all() as { detail: string }[];
+  assert.deepEqual(rows.map((x) => JSON.parse(x.detail)), [
+    { reasons: ["missing"], actor: head8(OWNER_ID) }, { reasons: ["missing"] }, { reasons: ["missing"] },
+    { reasons: ["card_unregistered"], actor: head8(OWNER_ID) },
+  ]);
+  assert.equal((await app.call("GET", `/api/approvals/${id}`, { via: "socket" })).json.status, "pending");
   const cli = await app.call("POST", `/api/approvals/${id}/decision`, { via: "socket", body: { behavior: "allow", actor_user_id: OWNER_ID, message_id: MESSAGE_ID, input_sha256: hash } });
   assert.equal(cli.status, 422);
 });
@@ -342,4 +363,57 @@ test("san discord off|on: 印（SAN_TURN）が在れば 3 で届かない。Serv
   // TCP からは無い（ソケットだけ）
   assert.equal((await app.call("POST", "/api/discord", { body: { enabled: true } })).status, 404);
   assert.equal((await app.call("POST", "/api/discord", { via: "socket", body: { enabled: "yes" } })).status, 422);
+});
+
+// 見分けが確かめられない（unknown）ソケットの要求: A1・A3（最小）・A28 の止める側のほかは全部 403（PR #76 のレビューの Blocker）
+test("要求元が unknown: health・status（最小）・discord off のほかは全部 403。discord on も受けない", async () => {
+  const s = await start();
+  app = s.app;
+  await setEnabled(app, true);
+  const id = await pendingApproval(app);
+  const p = (await app.call("GET", "/api/projects", { via: "socket" })).json[0];
+  const sid = (await app.call("GET", "/api/sessions", { via: "socket" })).json[0].id;
+  const notice = (await app.call("GET", "/api/inbox", { via: "socket" })).json.waiting[0].id;
+  const UNKNOWN: PeerOrigin = { kind: "unknown", reason: "相手が定まらない" };
+  const all: [string, string, unknown?][] = [
+    ["GET", "/api/inbox"], ["POST", `/api/notices/${notice}/ack`], ["GET", "/api/projects"],
+    ["POST", "/api/projects", { name: "x", path: app.workDir }], ["PATCH", `/api/projects/${p.id}`, { policy: {} }],
+    ["GET", "/api/sessions"], ["POST", "/api/sessions", { project_id: p.id, text: "x" }], ["GET", `/api/sessions/${sid}`],
+    ["GET", `/api/sessions/${sid}/lines`], ["POST", `/api/sessions/${sid}/messages`, { text: "x" }], ["POST", `/api/sessions/${sid}/stop`],
+    ["POST", `/api/sessions/${sid}/continue`], ["POST", `/api/sessions/${sid}/cancel-retry`], ["GET", `/api/approvals/${id}`],
+    ["POST", `/api/approvals/${id}/decision`, { behavior: "allow" }], ["GET", "/api/events"], ["GET", "/api/cache-check"],
+    ["GET", "/api/devices"], ["DELETE", "/api/devices/d1"], ["POST", "/api/devices/pair-code"],
+    ["POST", `/api/approvals/${id}/card`, CARD], ["GET", "/api/discord/config"], ["POST", "/api/discord", { enabled: true }],
+  ];
+  for (const [m, path, body] of all) {
+    const r = await as(app, s.peer, UNKNOWN, m, path, body === undefined ? {} : { body });
+    assert.equal(r.status, 403, `${m} ${path}`);
+    assert.equal(r.json.error.code, "origin_unknown", `${m} ${path}`);
+  }
+  assert.equal((await as(app, s.peer, UNKNOWN, "GET", "/api/health")).status, 200);
+  const st = await as(app, s.peer, UNKNOWN, "GET", "/api/status");
+  assert.equal(st.status, 200);
+  assert.deepEqual(st.json, { peer_check: "ok", discord: { enabled: true } });
+  assert.equal((await app.call("GET", `/api/approvals/${id}`, { via: "socket" })).json.status, "pending");
+  // 止める側は通る（見分けが壊れた時の退き先）
+  s.peer.current = UNKNOWN;
+  assert.equal((await san(app, ["discord", "off"])).code, 0);
+  assert.equal((await san(app, ["discord", "on"])).code, 3);
+  s.peer.current = OUTSIDE;
+  assert.equal((await app.call("GET", "/api/status", { via: "socket" })).json.discord.enabled, false);
+});
+
+test("見分けが壊れている（自己診断が broken）間は、旗が on でも discord・hand を断る", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const peer: Peer = { current: { kind: "unknown", reason: "fd が取れない" } };
+  app = await startApp({ turns: [] }, { boot: { peer: async () => peer.current } });
+  peer.current = OUTSIDE;
+  assert.equal((await app.call("GET", "/api/status", { via: "socket" })).json.peer_check, "broken");
+  await setEnabled(app, true);
+  for (const who of [DISCORD, HAND]) {
+    peer.current = who;
+    const r = await app.call("GET", "/api/sessions", { via: "socket" });
+    assert.equal(r.status, 403);
+    assert.equal(r.json.error.code, "peer_broken");
+  }
 });
