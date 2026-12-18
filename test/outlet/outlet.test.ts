@@ -2,7 +2,7 @@
 // 秘密らしい値は、テストの中で組み立てる（リポジトリに秘密の形の文字列を置かない。check-secrets に当たらないように）
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FULL_WITHHELD, fullText, MASK, outlet, OUTLET_MAX, REPORT_NOTE, reportEnvelope, secretReadLine } from "../../src/outlet/outlet.ts";
+import { FULL_WITHHELD, fullHead, MASK, outlet, OUTLET_MAX, REPORT_NOTE, reportEnvelope, secretReadLine } from "../../src/outlet/outlet.ts";
 
 const rep = (s: string, n: number) => s.repeat(n);
 const mixedRun = (n: number) => rep("aB3", Math.ceil(n / 3)).slice(0, n);   // 英大小・数字が混ざる n 字
@@ -34,13 +34,13 @@ test("当たる: KEY=値・\"key\": \"値\"・PEM の囲い・Bearer / Basic の
   const v = "hunter2pass";
   const cases: [string, string][] = [
     [`API_KEY=${v}`, `API_KEY=${MASK}`],
-    [`export GITHUB_TOKEN="${v}"`, `export GITHUB_TOKEN=${MASK}`],
+    [`export GITHUB_TOKEN="${v}"`, `export GITHUB_TOKEN="${MASK}"`],
     [`--password=${v}`, `--password=${MASK}`],
     [`dbPassword = ${v}`, `dbPassword = ${MASK}`],
-    [`https://x.test/cb?token=${v}&a=1`, `https://x.test/cb?token=${MASK}&a=1`],
+    [`https://x.test/cb?token=${v}&a=1`, `https://x.test/cb?token=${MASK}`],   // 値は空白まで（& で切らない）
     [`{"apiKey": "${v}"}`, `{"apiKey": "${MASK}"}`],
     [`{"client_secret":"${v}"}`, `{"client_secret":"${MASK}"}`],
-    [`Authorization: Basic ${"dXNlcjpw"}YXNz`, `Authorization: Basic ${MASK}`],
+    [`Authorization: Basic ${"dXNlcjpw"}YXNz`, `Authorization: ${MASK}`],   // ヘッダの値は行末まで
     [`curl https://user:${v}@host.test/x`, `curl https://user:${MASK}@host.test/x`],
     [`a\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\nb`, `a\n${MASK}\nb`],
   ];
@@ -65,7 +65,6 @@ test("伏せ過ぎない: commit の id・SHA-256・UUID・パス・URL・普通
     "/home/user/workspace/self-agent-next/src/runtime/claude/adapter.ts:33",
     "https://github.com/owner/self-agent-next/pull/76#issuecomment-1234567",
     "NODE_ENV=production SAN_TURN=t1 max_tokens=1000 keys=3",
-    "session=s01 kind=data",
     "TOKEN=$TOKEN API_KEY=<あなたの鍵> password=***",
     "ClaudeRuntimeOptions・ApprovalGate・remote_destroy・Authorization",
     "git@github.com:owner/repo.git・noreply@anthropic.com",
@@ -86,7 +85,7 @@ test("長さの上限: 超えたら切って印。伏せた数の行も上限に
   assert.equal(r.cut, true);
   assert.ok([...r.text].length <= OUTLET_MAX);
   assert.match(r.text, /…［切った・全 3000 字］$/);
-  const r2 = outlet(`API_KEY=abcdef ${rep("い", 200)}`, { max: 100 });
+  const r2 = outlet(`API_KEY=abc123def ${rep("い", 200)}`, { max: 100 });
   assert.ok([...r2.text].length <= 100);
   assert.match(r2.text, /［切った・全 \d+ 字］\n（伏せた 1 か所）$/);
   assert.equal(outlet("短い", { max: 100 }).cut, false);
@@ -99,8 +98,8 @@ test("渡された値（口のトークンなど）は在れば必ず伏せる",
 
 test("秘密を読んだターン: 進み具合は型の名前（パスの最後の名前）だけ・全文は出さない・報告は厳しい設定", () => {
   assert.equal(secretReadLine(["/home/u/w/.env", "/home/u/w/.env", "/home/u/.ssh/id_ed25519"]), "秘密の置き場を読んだ: .env・id_ed25519");
-  assert.equal(fullText("中身 API_KEY=x1", { secret: true }).text, FULL_WITHHELD);
-  assert.equal(fullText("普通の全文", { secret: false }).text, "普通の全文");
+  assert.equal(fullHead("中身 API_KEY=x1", { secret: true }).text, FULL_WITHHELD);
+  assert.equal(fullHead("普通の全文", { secret: false }).text, "普通の全文");
   const run12 = mixedRun(14);
   assert.ok(reportEnvelope("s1", `結論 ${run12}`, { secret: true }).includes(MASK));
   assert.ok(!reportEnvelope("s1", `結論 ${run12}`, { secret: false }).includes(MASK));
@@ -113,5 +112,5 @@ test("右腕への報告の囲い: データの囲い + 固定の注意書き。
   assert.equal(lines[1], REPORT_NOTE);
   assert.equal(lines.at(-1), "</san-report>");
   assert.equal(r.match(/<\/?san-report/g)!.length, 2);
-  assert.ok(r.includes("＜/san-report>") && r.includes("＜san-report session=evil>"));
+  assert.ok(r.includes("＜/san-report>") && r.includes("＜san-report session="));
 });

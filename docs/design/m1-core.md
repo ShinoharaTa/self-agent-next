@@ -24,8 +24,8 @@ lines(seq int PK AUTOINCREMENT, session_id ! →sessions, turn_id →turns, kind
   -- INDEX(session_id,seq)。追記だけ。user = 発言（ターンを作った時）／assistant = text／tool = tool の Event／system = 停止・中断・枠待ち・承認の結果・MCP の設定の知らせ（§5.7）。body は {text}、tool だけ {call_id,name,summary,ok}
 approvals(id PK, server_id ! →servers, session_id ! →sessions, turn_id ! →turns, request_id !, kind ! in('permission','question'),
   tool !, input !, summary !, rule !, danger int ! DEFAULT 0, status ! DEFAULT 'pending' in('pending','allowed','denied','expired','cancelled'),
-  answer, expires_at int !, decided_at int, via, device_id →devices, created_at int !, card_message_id, card_content_sha256)
-  -- INDEX(status,expires_at)／INDEX(session_id)。rule = 当たった型の名前（§5.3）。via（決めた入口）: 'web'|'cli'|'discord'|'timer'|'system'。card_* は A26（D2a の 002-discord）
+  answer, expires_at int !, decided_at int, via, device_id →devices, created_at int !, card_message_id, card_content_sha256, kinds)
+  -- INDEX(status,expires_at)／INDEX(session_id)。rule = 当たった型の名前（§5.3）。kinds = 当たった型の全部の JSON の配列（D4 の 003-digest。質問と古い行は NULL）。via（決めた入口）: 'web'|'cli'|'discord'|'timer'|'system'。card_* は A26（D2a の 002-discord）
 quotas(server_id ! →servers, runtime !, account !, window ! DEFAULT '', status ! in('allowed','warning','rejected'), resets_at int, seen_at int !, raw,
   PRIMARY KEY(server_id,runtime,account,window))                  -- account = 設定に書いた名前（メールは持たない）。window = 'five_hour' など（無い基盤は ''）
 notices(id PK, server_id ! →servers, kind ! in('approval','question','failed','interrupted','done','signin_expiry'),

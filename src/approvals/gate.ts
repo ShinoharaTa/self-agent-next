@@ -164,10 +164,10 @@ export class ApprovalGate implements Gate {
     const summary = summaryOf(req);
     ctx.tx(() => {
       ctx.db.prepare(
-        `INSERT INTO approvals (id, server_id, session_id, turn_id, request_id, kind, tool, input, summary, rule, danger, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO approvals (id, server_id, session_id, turn_id, request_id, kind, tool, input, summary, rule, kinds, danger, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(id, ctx.serverId, req.sessionId, req.turnId, req.requestId, req.kind, req.tool, JSON.stringify(req.input ?? {}), summary,
-        verdict.rule, verdict.danger ? 1 : 0, expiresAt, now);
+        verdict.rule, "kinds" in verdict ? JSON.stringify(verdict.kinds) : null, verdict.danger ? 1 : 0, expiresAt, now);
       createNotice(ctx, { kind: req.kind === "question" ? "question" : "approval", dedupeKey: `approval:${id}`, body: summary,
         sessionId: req.sessionId, turnId: req.turnId, approvalId: id, dueAt: expiresAt });
       audit(ctx, { via: "system" }, "approval.ask", id, { session_id: req.sessionId, turn_id: req.turnId, tool: req.tool, rule: verdict.rule, danger: verdict.danger });

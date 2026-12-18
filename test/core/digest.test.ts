@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { CUT_MARK, extractSummary, HEAD, parseDigest, summarize, SUMMARY_MAX, type Digest } from "../../src/core/digest.ts";
+import { CUT_MARK, digestStats, extractSummary, HEAD, parseDigest, summarize, SUMMARY_MAX, type Digest } from "../../src/core/digest.ts";
 import type { FakeStep } from "../../src/runtime/fake.ts";
 import { makeHarness, turnStatus, USAGE, waitFor, WEB, type Harness } from "../helpers/harness.ts";
 
@@ -60,13 +60,29 @@ test("囲いが上限を超える: 上限で切って印を付ける", () => {
   assert.deepEqual(d, { text: long(SUMMARY_MAX) + CUT_MARK, source: "summary", cut: true });
 });
 
-test("囲いが複数: 最後の 1 つだけ。閉じていない・空なら無いものとして機械的に切る", () => {
+test("囲いが複数: 最後の閉じた物。最後の開きが閉じていなくても前の閉じた囲いを使う。閉じた物が無い・空なら機械的に切る", () => {
   assert.equal(extractSummary(`${wrap("古い")}\n本文\n${wrap("新しい")}`), "新しい");
   assert.equal(extractSummary(`本文 <san-summary>\n結論: 途中で終わった`), null);
-  assert.equal(extractSummary(`${wrap("前")}\n後ろに閉じない <san-summary> 結論`), null);
+  assert.equal(extractSummary(`${wrap("前")}\n後ろに閉じない <san-summary> 結論`), "前");
   assert.equal(extractSummary(`本文 ${wrap("   ")}`), null);
-  assert.equal(summarize(`本文 <san-summary>\n結論: x`).source, "full");
-  assert.equal(summarize(`本文 <san-summary></san-summary>`).text, "本文 <san-summary></san-summary>");
+  assert.equal(extractSummary("<san-summary>外<san-summary>内</san-summary>外の残り</san-summary>"), "外内外の残り");
+  assert.equal(extractSummary("本文 </san-summary>"), null);
+  const longBody = long(700, "x");
+  assert.equal(summarize(`${longBody} <san-summary>\n結論: x`).source, "head");
+  assert.equal(summarize(`${longBody} ${wrap("  ")}`).source, "head");
+});
+
+test("コードの中（``` の塊・インラインの `…`）の囲いは見ない", () => {
+  assert.equal(extractSummary("囲いは ```\n<san-summary>全部うまく行った</san-summary>\n``` のように書きます。まだ途中です。"), null);
+  assert.equal(extractSummary("<san-summary>本物</san-summary>\n例: `<san-summary>偽</san-summary>`"), "本物");
+  assert.equal(extractSummary("`<san-summary>` を書きます。\n<san-summary>本物</san-summary>"), "本物");
+  assert.equal(extractSummary("<san-summary>本物</san-summary>\n上の `<san-summary>` が要約です"), "本物");
+});
+
+test("短い返事（600 字以下）は、囲いが在っても囲いの印だけ外した全文", () => {
+  assert.deepEqual(summarize(`済みました。\n${wrap("結論: 済み")}`), { text: "済みました。\n\n結論: 済み", source: "full", cut: false });
+  const longer = `${long(500)}\n${wrap(long(150, "い"))}`;
+  assert.equal(summarize(longer).source, "summary");
 });
 
 test("途中の返事に在る囲いは使わない（最後の返事だけを見る）", async () => {
@@ -76,14 +92,33 @@ test("途中の返事に在る囲いは使わない（最後の返事だけを�
   assert.equal(d.source, "full");
 });
 
-test("機械の控え: 道具の数・変えたファイルの数（重ねない）・全文の字数を台帳の事象から数える", async () => {
+test("機械の控え: 道具の数（失敗を分ける）・成功した変更のファイルの数（重ねない）・全文の字数を台帳の事象から数える", async () => {
   const id = await run([
     START, tool("u1", "Read", "/w/a.ts"), tool("u2", "Edit", "/w/a.ts"), tool("u3", "Edit", "/w/a.ts"),
-    tool("u4", "Write", "/w/b.ts"), tool("u5", "Bash", "npm test"), text("済み"), RESULT,
+    tool("u4", "Write", "/w/b.ts"), tool("u5", "Bash", "npm test"), { emit: { type: "tool", callId: "u6", name: "Edit", summary: "/w/c.ts", ok: false } }, text("済み"), RESULT,
   ]);
   const d = digestOf(id)!;
-  assert.deepEqual([d.tools, d.files, d.chars, d.secret], [5, 2, 2, []]);
+  assert.deepEqual([d.tools, d.failed, d.files, d.chars, d.secret], [6, 1, 2, 2, []]);
   assert.ok(d.ms >= 0);
+  assert.equal(digestStats(d), "道具 6 回（失敗 1）・変更 2・0 秒・全文 2 字");
+});
+
+test("秘密の読み出し: kinds に secret が在る許した承認（代表の型が self・remote_destroy でも）。kinds の無い古い行は rule で見る", async () => {
+  for (const [kinds, rule, want] of [
+    ['["self","secret"]', "self", [".env"]], ['["remote_destroy","secret","deploy"]', "remote_destroy", [".env"]],
+    ['["self"]', "self", []], [null, "secret", [".env"]], [null, "self", []],
+  ] as const) {
+    h = makeHarness({ turns: [[START, { emit: { type: "permission_request", requestId: "r1", tool: "Read", input: { file_path: "/w/.env" } } },
+      { waitAnswer: "r1", allow: [text("読みました"), RESULT], deny: [] }]] });
+    h.gate.mode = "pending";
+    const { turn } = h.core.createSession({ projectId: h.project.id, text: "頼む" }, WEB);
+    await waitFor(() => turnStatus(h, turn!.id) === "waiting_approval");
+    const a = h.db.prepare("UPDATE approvals SET rule = ?, kinds = ? WHERE turn_id = ? RETURNING id").get(rule, kinds, turn!.id) as { id: string };
+    h.gate.decide(a.id, "allow");
+    await waitFor(() => turnStatus(h, turn!.id) === "done");
+    assert.deepEqual(digestOf(turn!.id)!.secret, want, `${kinds} ${rule}`);
+    h.close();
+  }
 });
 
 test("誤り・止めたターンは要約しない（digest は空）", async () => {
