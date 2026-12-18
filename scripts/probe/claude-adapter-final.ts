@@ -51,7 +51,7 @@ function procsInCwd(): number {
 function spec(turnId: string, prompt: string, conversationId: string | null): TurnSpec {
   return {
     turnId, sessionId: "s-probe", cwd, model: null, effort: null, conversationId, prompt,
-    env: { SAN_TURN: turnId }, unit: `${PREFIX}${turnId}.scope`, forceAsk: (tool) => tool === "Bash",
+    env: { SAN_TURN: turnId }, unit: `${PREFIX}${turnId}.scope`, judge: (tool) => (tool === "Bash" ? "ask" : "pass"),
   };
 }
 

@@ -25,7 +25,7 @@ type Ctx = {
 };
 type Script = (ctx: Ctx) => AsyncGenerator<unknown>;
 
-function harness(script: Script, o: { forceAsk?: TurnSpec["forceAsk"]; parentEnv?: Record<string, string>; lateSpawn?: boolean; cwd?: string; envAllow?: string[]; staleWaitMs?: number } = {}) {
+function harness(script: Script, o: { judge?: TurnSpec["judge"]; parentEnv?: Record<string, string>; lateSpawn?: boolean; cwd?: string; envAllow?: string[]; staleWaitMs?: number } = {}) {
   const stops: string[] = [];
   const logs: string[] = [];
   const abortedAtStop: boolean[] = [];   // scope を止めた時に、abort が先に済んでいたか
@@ -61,7 +61,7 @@ function harness(script: Script, o: { forceAsk?: TurnSpec["forceAsk"]; parentEnv
   });
   const spec: TurnSpec = {
     turnId: "t1", sessionId: "s1", cwd: o.cwd ?? "/w", model: null, effort: null, conversationId: null,
-    prompt: "やって", env: { SAN_TURN: "t1" }, unit: "san-sv1-t1.scope", forceAsk: o.forceAsk ?? (() => false),
+    prompt: "やって", env: { SAN_TURN: "t1" }, unit: "san-sv1-t1.scope", judge: o.judge ?? (() => "pass"),
   };
   return { rt, spec, stops, spawns, seen, logs, abortedAtStop };
 }
@@ -97,32 +97,90 @@ test("R4: 親の環境の API キー等は spawn が受ける env に入らず�
 
 // ---- §5.5 ----
 
-test("forceAsk: allow の設定で通る呼び出しも、true なら permission_request になる。false なら設定どおり通る", async () => {
+// PreToolUse の呼び戻しを直に呼んで、返した物を見る
+async function preToolUse(h: ReturnType<typeof harness>, name: string, input: Record<string, unknown>, id = `toolu_${name}`): Promise<unknown> {
+  const hook = h.seen[0]!.hooks!.PreToolUse![0]!.hooks[0] as HookCallback;
+  return hook({ hook_event_name: "PreToolUse", tool_name: name, tool_input: input, tool_use_id: id, session_id: "c1", transcript_path: "", cwd: "/w" } as never, id, { signal: new AbortController().signal });
+}
+const ASK = { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "self-agent-next の判定で訊く" } };
+
+test("judge: 判定が訊く物は、allow の設定で通る呼び出しも permission_request になる。通す物は設定どおり通る", async () => {
   const results: unknown[] = [];
   const h = harness(async function* (ctx) {
     yield init;
-    results.push(await ctx.tool("Bash", { command: "gh pr merge --help" }, { allowedBySettings: true, id: "u1" }));
-    results.push(await ctx.tool("Bash", { command: "gh pr merge -h" }, { allowedBySettings: true, id: "u2" }));
+    results.push(await ctx.tool("Bash", { command: "node -e 1" }, { allowedBySettings: true, id: "u1" }));   // skill の allowed-tools・settings の allow の模し
+    results.push(await ctx.tool("Bash", { command: "ls" }, { allowedBySettings: true, id: "u2" }));
     yield success;
-  }, { forceAsk: (tool, input) => tool === "Bash" && String(input.command).includes("--help") });
+  }, { judge: (tool, input) => (tool === "Bash" && String(input.command).startsWith("node") ? "ask" : "pass") });
   const events = await collect(h.rt.run(h.spec), (e) => {
     if (e.type === "permission_request") h.rt.answer("t1", { requestId: e.requestId, behavior: "allow" });
   });
   const asks = events.filter((e) => e.type === "permission_request");
-  assert.deepEqual(asks, [{ type: "permission_request", requestId: "u1", tool: "Bash", input: { command: "gh pr merge --help" } }]);
-  assert.deepEqual(results, [{ behavior: "allow", updatedInput: { command: "gh pr merge --help" } }, "allowed-by-settings"]);
+  assert.deepEqual(asks, [{ type: "permission_request", requestId: "u1", tool: "Bash", input: { command: "node -e 1" } }]);
+  assert.deepEqual(results, [{ behavior: "allow", updatedInput: { command: "node -e 1" } }, "allowed-by-settings"]);
 });
 
-test("forceAsk が投げたら訊く側に倒す", async () => {
+test("judge: (a) 訊く → ask (b) 通す → 何も返さない（Claude 側の deny を上書きしない）(c) 必ず訊く型 → ask", async () => {
+  const seen: string[] = [];
+  const h = harness(async function* () { yield init; yield success; }, {
+    judge: (tool, input) => {
+      seen.push(`${tool} ${String(input.command)}`);
+      return input.command === "ls" ? "pass" : "ask";
+    },
+  });
+  await collect(h.rt.run(h.spec));
+  assert.deepEqual(await preToolUse(h, "Bash", { command: "node -e 1" }), ASK);   // 既定で訊く
+  assert.deepEqual(await preToolUse(h, "Bash", { command: "ls" }), {});
+  assert.deepEqual(await preToolUse(h, "Bash", { command: "git push" }), ASK);    // 必ず訊く型
+  assert.deepEqual(seen, ["Bash node -e 1", "Bash ls", "Bash git push"]);
+});
+
+test("judge: (b) 通す物が Claude 側で通らず canUseTool に来たら、その判定の結果で allow する（判定し直さず、permission_request を出さない）", async () => {
+  let calls = 0;
+  const results: unknown[] = [];
+  const h = harness(async function* (ctx) {
+    yield init;
+    results.push(await ctx.tool("Bash", { command: "ls" }, { id: "u1" }));
+    yield success;
+  }, { judge: () => (calls++, "pass") });
+  const events = await collect(h.rt.run(h.spec));
+  assert.equal(calls, 1);
+  assert.equal(events.filter((e) => e.type === "permission_request").length, 0);
+  assert.deepEqual(results, [{ behavior: "allow", updatedInput: { command: "ls" } }]);
+});
+
+test("judge: 質問（AskUserQuestion）は判定が通すでも canUseTool で question にする", async () => {
+  const h = harness(async function* (ctx) {
+    yield init;
+    await ctx.tool("AskUserQuestion", { questions: [] }, { id: "q1" });
+    yield success;
+  }, { judge: () => "pass" });
+  const events = await collect(h.rt.run(h.spec), (e) => {
+    if (e.type === "question") h.rt.answer("t1", { requestId: e.requestId, behavior: "allow", answers: {} });
+  });
+  assert.equal(events.filter((e) => e.type === "question").length, 1);
+});
+
+test("judge: (d) 未知の道具・MCP の道具・Skill・Task・Agent・Edit・Read・WebFetch も、全部判定に掛かる", async () => {
+  const seen: string[] = [];
+  const h = harness(async function* () { yield init; yield success; }, { judge: (tool) => (seen.push(tool), "ask") });
+  await collect(h.rt.run(h.spec));
+  const tools = ["Skill", "mcp__x__y", "SomeNewTool", "Task", "Agent", "Edit", "Write", "Read", "Grep", "Glob", "WebFetch"];
+  for (const tool of tools) assert.deepEqual(await preToolUse(h, tool, { x: 1 }), ASK, tool);
+  assert.deepEqual(seen, tools);
+});
+
+test("judge: (e) 判定が投げたら訊く側に倒す", async () => {
   const h = harness(async function* (ctx) {
     yield init;
     await ctx.tool("Bash", { command: "ls" }, { allowedBySettings: true });
     yield success;
-  }, { forceAsk: () => { throw new Error("x"); } });
+  }, { judge: () => { throw new Error("x"); } });
   const events = await collect(h.rt.run(h.spec), (e) => {
     if (e.type === "permission_request") h.rt.answer("t1", { requestId: e.requestId, behavior: "deny", message: "だめ" });
   });
   assert.equal(events.filter((e) => e.type === "permission_request").length, 1);
+  assert.deepEqual(await preToolUse(h, "Bash", { command: "ls" }), ASK);
 });
 
 test("起こし方: permissionMode=default・disableAllHooks・固定の追記・settingSources を渡さない・resume・model・effort", async () => {
@@ -154,7 +212,7 @@ function mcpPlace(name: string, claudeJson: string | null, o: { fifo?: boolean }
 
 test("skill のシェル: どの TurnSpec でも settings に disableSkillShellExecution と disableAllHooks が在る（§5.5 の 7）", async () => {
   const specs: Partial<TurnSpec>[] = [
-    {}, { conversationId: "c0", model: "m1", effort: "high" }, { env: { SAN_TURN: "t1", SAN_X: "1" } }, { forceAsk: () => false },
+    {}, { conversationId: "c0", model: "m1", effort: "high" }, { env: { SAN_TURN: "t1", SAN_X: "1" } }, { judge: () => "pass" },
   ];
   for (const r of specs) {
     const h = harness(async function* () { yield init; yield success; });
@@ -326,7 +384,7 @@ test("許可: allow で canUseTool は allow（入力そのまま）、deny は�
     results.push(await ctx.tool("Write", { file_path: "/w/a" }, { id: "u1" }));
     results.push(await ctx.tool("Write", { file_path: "/w/b" }, { id: "u2" }));
     yield success;
-  });
+  }, { judge: () => "ask" });
   await collect(h.rt.run(h.spec), (e) => {
     if (e.type !== "permission_request") return;
     h.rt.answer("t1", e.requestId === "u1" ? { requestId: "u1", behavior: "allow" } : { requestId: "u2", behavior: "deny", message: "だめ" });
@@ -381,7 +439,7 @@ test("取り消し: 許可待ちの途中で cancel すると、待ちは deny �
     toolResult = await ctx.tool("Bash", { command: "sleep 100" });
     await ctx.killed;
     throw new Error("Claude Code process exited with code 143");
-  });
+  }, { judge: () => "ask" });
   let cancelled: Promise<void> | undefined;
   const events = await collect(h.rt.run(h.spec), (e) => {
     if (e.type === "permission_request") cancelled = h.rt.cancel("t1");

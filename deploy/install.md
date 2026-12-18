@@ -112,6 +112,9 @@ tailscale serve status
 
 合言葉と URL はログ・チャットに貼らない（10 分の間は、それを開いた人が端末になれる）。
 
+作業セッションでは、Claude の設定（`~/.claude/settings.json`・プロジェクトの `.claude/settings*.json`）の `permissions.allow` と skill の `allowed-tools` は効かない（san の判定だけで決まる。deny は効く）。
+よく使う命令は、プロジェクトの許可の組（`bash_allow`・`tools_allow`）に入れる。
+
 ## 7. 戻し方（常駐をやめて、跡を消す）
 
 ```sh

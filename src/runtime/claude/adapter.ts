@@ -4,8 +4,9 @@
 // - 設定ファイルの env は flag 層の settings.env で戻し、プロジェクトの helper が在れば起こさない（§5.5 の 6。settings-guard.ts）
 // - skill・slash command の本文の !`cmd` は窓口（PreToolUse・canUseTool）を通らずに走るので、常に止める（§5.5 の 7。外す口なし。m0-results.md「#50」）
 // - MCP は常に strictMcpConfig: true で、渡すのは user 範囲の物だけ（§5.7。mcp-user.ts。プロジェクトの .mcp.json などは起きない）
-// - forceAsk が true の呼び出しは、PreToolUse の呼び戻しで ask に倒し、canUseTool で permission_request にする
-//   （user の設定の allow に当たる物でも。§5.5 の a。m0-results.md「#18 の最初の確認」）
+// - PreToolUse に来た呼び出しは道具の種類を問わず全部 san の判定（TurnSpec.judge）に掛け、ask の物は ask に倒して canUseTool で
+//   permission_request にする（user・プロジェクトの設定の allow や skill の allowed-tools に当たる物でも。§5.5 の 8。m0-results.md「#18 の最初の確認」「#50 の 2」）。
+//   pass の物は何も返さない（Claude 側の deny を allow で上書きしない）。canUseTool に来たら、その判定の結果で allow する（判定し直さない）
 // - resume のターンでは、前のターンの残り（止めた裏の仕事の知らせ）に対する result がこちらの発言の処理より先に届く事がある。
 //   それは読み飛ばして次を待ち、来なければ failed にする（#51。m0-results.md「#51」）
 // - query と spawn は差し替えられる（テストでは偽物を渡す）
@@ -115,6 +116,7 @@ type Turn = {
   finished: Promise<void>;                   // query の流れが終わった
   finish: () => void;
   staleTimer?: ReturnType<typeof setTimeout>;  // #51: 前のターンの残りの result の後に、次を待つ見張り
+  passed: Set<string>;                       // PreToolUse の呼び戻しで san の判定が pass だった tool_use_id（canUseTool で使う）
 };
 
 // 見張りを外す（こちらの発言の処理が進んでいる）。
@@ -208,7 +210,7 @@ export class ClaudeRuntime implements Runtime {
     const { promise: finished, resolve: finish } = Promise.withResolvers<void>();
     let stopping: Promise<void> | null = null;
     const turn: Turn = {
-      cancelled: false, started: false, abort: new AbortController(), waits: new Map(), finished, finish,
+      cancelled: false, started: false, abort: new AbortController(), waits: new Map(), finished, finish, passed: new Set(),
       stopScope: () => (stopping ??= this.#scopes.stop(spec.unit).catch(() => {})),   // 止められなくても、起動時の掃除（core/recover）が拾う
     };
     this.#turns.set(spec.turnId, turn);
@@ -267,22 +269,28 @@ export class ClaudeRuntime implements Runtime {
   }
 
   #options(spec: TurnSpec, t: Turn, chan: Channel<Event>, env: Record<string, string>, settingsEnv: Record<string, string>, mcp: UserMcp): Options {
-    // §5.5 の a: forceAsk が true の物は ask に倒す（allow の設定に勝ち、canUseTool に来る）。判定が投げたら訊く側に倒す。
+    // §5.5 の 8: 全部の呼び出しを san の判定に掛ける。ask の物は ask に倒す（allow の設定に勝ち、canUseTool に来る）。判定が投げたら訊く側に倒す。
+    // pass の物は何も返さない（allow を返すと Claude 側の deny を上書きしうる）。Claude 側で通れば来ず、通らなければ canUseTool に来る。
     const preToolUse: HookCallback = async (input) => {
       if (input.hook_event_name !== "PreToolUse") return {};
-      let force: boolean;
+      let verdict: "ask" | "pass";
       try {
-        force = spec.forceAsk(input.tool_name, asRecord(input.tool_input));
+        verdict = spec.judge(input.tool_name, asRecord(input.tool_input)) === "pass" ? "pass" : "ask";
       } catch {
-        force = true;
+        verdict = "ask";
       }
-      if (!force) return {};
-      return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "self-agent-next が必ず訊く型" } };
+      if (verdict === "pass") {
+        if (input.tool_use_id) t.passed.add(input.tool_use_id);
+        return {};
+      }
+      return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "self-agent-next の判定で訊く" } };
     };
     const canUseTool: Options["canUseTool"] = async (toolName, input, opts) => {
       const requestId = opts.toolUseID || randomUUID();
       unwatch(t);   // 承認待ちに入った = 生きている
       if (t.cancelled) return { behavior: "deny", message: "ターンが止められた" };
+      // PreToolUse の呼び戻しで pass だった物は、その結果で通す（判定し直さない。質問は答えが要るので必ず訊く）
+      if (toolName !== "AskUserQuestion" && opts.toolUseID && t.passed.delete(opts.toolUseID)) return { behavior: "allow", updatedInput: input };
       const answer = this.#wait(t, requestId, opts.signal);
       if (toolName === "AskUserQuestion") chan.push({ type: "question", requestId, questions: toQuestions(input) });
       else chan.push({ type: "permission_request", requestId, tool: toolName, input, ...(opts.title ? { title: opts.title } : {}) });

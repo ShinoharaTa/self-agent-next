@@ -14,3 +14,4 @@
 | 2026-12-15 | Webhook の知らせはセッションの題を送る（題なしのセッションは最初の発言の 1 行目 40 字が題になる）。宛先はオーナー自身の Discord。メンションは鳴らさない | 宛先がオーナー自身の Webhook なので、どのセッションかが分かる方を取る | #22 |
 | 2026-12-15 | 設定ファイル（user・project・local）の env は既定で子に渡さず、flag 層の `settings.env` で戻す。user の env で渡してよい名前は設定 `claude.env_allow` で足せる（認証と行き先の名前は足せない）。プロジェクトの helper は在れば子を起こさない | user の設定の別プロジェクト用の秘密と、登録したリポジトリの設定による宛先・認証の差し替えを、子に届かせない（オーナーの決定） | #38 |
 | 2026-12-15 | 起きる MCP サーバーは Server が渡した user 範囲（`~/.claude.json` の直下の `mcpServers`）だけ（常に `strictMcpConfig:true`）。プロジェクトの `.mcp.json`・プラグインの MCP は M1 では起きない（失ってよい）。claude.ai のコネクタも strict で消えるが、M1 は無しで進める | 登録したリポジトリの `.mcp.json` のサーバーが承認なしで起きる経路を塞ぐ（オーナーの決定） | #43 |
+| 2026-12-18 | 作業セッションでは道具の許可を san の判定（通す型・許可の組）だけで決める。Claude 側の allow（user・プロジェクトの設定の `permissions.allow`・skill の `allowed-tools`）は効かない。判定が訊く物は PreToolUse で ask に倒す。Claude 側の deny は効く | skill の `allowed-tools` や設定の allow に当たる命令が、承認カードなしに走った（PR #55 の実測）。オーナーの決定 | #50 |
