@@ -269,6 +269,21 @@ test("要求元（#50）: 印（X-San-Turn）だけでも 403 のまま（相手
   assert.equal(f.calls(), n);
 });
 
+test("要求元（#50）: 起動時の自己診断。見分けが働かなければ stderr に 1 行・A3 の peer_check は broken（待ち受けは止めない）。働けば ok、調べない OS は skipped", async (t) => {
+  const logged: string[] = [];
+  t.mock.method(console, "error", (...a: unknown[]) => { logged.push(a.map(String).join(" ")); });
+  app = await startApp({ turns: [] }, { boot: { peer: async () => ({ kind: "unknown", reason: "fd が取れない" }) } });
+  assert.equal((await app.call("GET", "/api/status")).json.peer_check, "broken");
+  assert.equal(logged.filter((l) => l.includes("要求元の見分けが働いていない")).length, 1);
+  assert.equal((await app.call("GET", "/api/sessions", { via: "socket" })).status, 200);
+  await app.close();
+  app = await startApp({ turns: [] });
+  assert.equal((await app.call("GET", "/api/status")).json.peer_check, "ok");
+  await app.close();
+  app = await startApp({ turns: [] }, { boot: { peer: null } });
+  assert.equal((await app.call("GET", "/api/status")).json.peer_check, "skipped");
+});
+
 test("本文の途中で切られた要求は、500 の行を stderr に出さない", async (t) => {
   app = await startApp({ turns: [askTurn] });
   const logged: string[] = [];

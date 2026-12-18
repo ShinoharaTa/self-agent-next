@@ -63,7 +63,7 @@ export type AppDeps = {
   webDir: string;
 };
 
-export type RouteDeps = AppDeps & { devices: Devices; pairing: Pairing; hub: EventHub; port: () => number };
+export type RouteDeps = AppDeps & { devices: Devices; pairing: Pairing; hub: EventHub; port: () => number; peerCheck: () => "ok" | "broken" | "skipped" };
 
 const EFFORTS: Effort[] = ["low", "medium", "high", "xhigh", "max"];
 const DISPLAYS: Display[] = ["your_turn", "running", "quota_wait", "failed", "idle", "offline"];
@@ -244,6 +244,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
           server: { id: server.id, name: server.name, version: d.version, boot_at: d.bootAt },
           quotas,
           signin: d.signin(),
+          peer_check: d.peerCheck(),   // 要求元の見分けの起動時の自己診断（#50。Linux 以外は skipped）
           counts: {
             inbox: count("SELECT COUNT(*) AS n FROM notices WHERE server_id = ? AND handled_at IS NULL"),
             running: count("SELECT COUNT(*) AS n FROM sessions WHERE server_id = ? AND status IN ('running', 'waiting_approval')"),

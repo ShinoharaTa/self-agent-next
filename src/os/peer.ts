@@ -2,6 +2,8 @@
 // Node に SO_PEERCRED の口は無いので、ss -x -p の出力から相手を探す。ss は名前（プロセス名・ソケットのパス）を逃がさずに出すので、
 // 行は作られ得る前提で読む: 相手の inode は自分の側の行だけから取り（定まらなければ unknown）、相手の pid は /proc/<pid>/fd で確かめた物だけ使う。
 // Linux だけ。ほかの OS では呼ばない（Mac は M7 で決める）。OS に依る所はこのファイルだけ。
+// 罠: 繋がりの fd は Node の内部の口（_handle.fd）から取る。Node を上げて取れなくなると、ソケット経由の承認系は全部 unknown = 403 になる。
+// Server は起動時に自分のソケットで 1 回試し、A3（san status）の peer_check に出す。Node を上げたら peer_check を見る。
 import { execFile } from "node:child_process";
 import { existsSync, fstatSync, readFileSync, readlinkSync } from "node:fs";
 import type { Socket } from "node:net";
@@ -122,11 +124,36 @@ export function socketIno(socket: Socket): string | null {
   }
 }
 
+// 同時に来た要求の ss を 1 本にまとめる。走っている間に来た要求は、その次の 1 本（今の 1 本が終わってから起こす）を一緒に待つ。
+// 走っている途中の 1 本の出力には、後から繋いだ相手が載っていないかもしれないので使わない。結果は使い回さない。
+export function coalesce(run: () => Promise<string>): () => Promise<string> {
+  let running: Promise<string> | null = null;
+  let next: Promise<string> | null = null;
+  const start = (): Promise<string> => {
+    const p = run().finally(() => {
+      if (running === p) running = null;
+    });
+    running = p;
+    return p;
+  };
+  return () => {
+    if (next) return next;
+    if (!running) return start();
+    next = running.then(() => undefined, () => undefined).then(() => {
+      next = null;
+      return start();
+    });
+    return next;
+  };
+}
+
 export function createPeerCheck(io: PeerIo = realPeerIo()): PeerCheck {
+  const ss = coalesce(() => io.ss());
+  const shared: PeerIo = { ...io, ss };
   return async (socket) => {
     const ino = socketIno(socket);
     if (ino === null) return { kind: "unknown", reason: "繋がりの fd が取れない" };
-    return originOf(ino, io);
+    return originOf(ino, shared);
   };
 }
 

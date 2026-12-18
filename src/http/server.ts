@@ -5,7 +5,7 @@
 // 誤りの本文は {error:{code,message}} で、内部のパス・スタックは出さない（stderr にだけ残す）。
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { connect, type AddressInfo } from "node:net";
+import { connect, type AddressInfo, type Socket } from "node:net";
 import { dirname } from "node:path";
 import { CoreError } from "../core/store.ts";
 import { defaultPeerCheck, type PeerCheck, type PeerOrigin } from "../os/peer.ts";
@@ -116,6 +116,29 @@ function listen(server: Server, arg: { port: number; host: string } | { path: st
   });
 }
 
+export type PeerState = "ok" | "broken" | "skipped";
+const SELF_CHECK_MS = 3000;
+
+// 起動時の自己診断: 自分のソケットに繋ぎ、受けた繋がりの相手を調べる。unknown・時間切れ・投げた → broken。
+async function selfCheck(server: Server, path: string, peer: PeerCheck): Promise<PeerState> {
+  let onConn: ((s: Socket) => void) | undefined;
+  const got = new Promise<Socket>((resolve) => server.once("connection", (onConn = resolve)));
+  const c = connect(path);
+  c.on("error", () => {});
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const s = await Promise.race([got, new Promise<null>((r) => (timer = setTimeout(() => r(null), SELF_CHECK_MS)))]);
+    if (!s) return "broken";
+    return (await peer(s)).kind === "unknown" ? "broken" : "ok";
+  } catch {
+    return "broken";
+  } finally {
+    clearTimeout(timer);
+    if (onConn) server.off("connection", onConn);
+    c.destroy();
+  }
+}
+
 function closeServer(server: Server): Promise<void> {
   return new Promise((resolve) => {
     if (!server.listening) return resolve();
@@ -130,7 +153,8 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
   const pairing = new Pairing(ctx.clock);
   const hub = new EventHub({ ctx, bus: deps.bus, bootId: deps.bootId, views: hubViews(ctx, deps.core), ...(o.pingMs ? { pingMs: o.pingMs } : {}) });
   let port = o.port;
-  const routes = buildRoutes({ ...deps, devices, pairing, hub, port: () => port });
+  let peerState: PeerState = "skipped";
+  const routes = buildRoutes({ ...deps, devices, pairing, hub, port: () => port, peerCheck: () => peerState });
   let origins = allowedOrigins(deps.config.public_origin, port);
   const peer = o.peer === undefined ? defaultPeerCheck() : o.peer;
 
@@ -226,6 +250,10 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
     await clearStaleSocket(o.socketPath);
     await listen(unix, { path: o.socketPath });
     chmodSync(o.socketPath, 0o600);
+    if (peer) {
+      peerState = await selfCheck(unix, o.socketPath, peer);
+      if (peerState === "broken") console.error("http: 要求元の見分けが働いていない。ソケット経由の承認は全部断る。スマホからは承認できる");
+    }
   } catch (e) {
     hub.close();
     await closeServer(tcp);

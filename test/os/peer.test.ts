@@ -5,7 +5,7 @@ import { createServer, connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createPeerCheck, defaultPeerCheck, originOf, parseSs, realPeerIo, scopeOf, type PeerIo } from "../../src/os/peer.ts";
+import { coalesce, createPeerCheck, defaultPeerCheck, originOf, parseSs, realPeerIo, scopeOf, type PeerIo } from "../../src/os/peer.ts";
 
 const SERVER = "u_str ESTAB 0      0      /run/user/1000/san/api.sock 500 * 600 users:((\"MainThread\",pid=10,fd=22))";
 const CLIENT = "u_str ESTAB 0      0                            * 600 * 500 users:((\"node\",pid=20,fd=5))";
@@ -82,6 +82,32 @@ test("originOf: 名前に改行を入れて作った行は、確かめられな�
   // 確かめられた持ち主のどれかが scope の中なら turn（外の pid を足しても外にならない）
   const io3 = fakeIo({ ss: [SERVER, `${CLIENT.replace("))", "),(\"bash\",pid=30,fd=3))")}`].join("\n"), fds: { "/proc/20/fd/5": "socket:[600]", "/proc/30/fd/3": "socket:[600]" }, cgroups: { 20: TURN, 30: OUTSIDE } });
   assert.equal((await originOf("500", io3)).kind, "turn");
+});
+
+test("coalesce: 走っている間に来た要求は次の 1 本にまとまる。結果は使い回さない", async () => {
+  const runs: PromiseWithResolvers<string>[] = [];
+  const ss = coalesce(() => {
+    const r = Promise.withResolvers<string>();
+    runs.push(r);
+    return r.promise;
+  });
+  const first = ss();
+  const rest = [ss(), ss(), ss(), ss()];
+  assert.equal(runs.length, 1);
+  runs[0]!.resolve("1");
+  assert.equal(await first, "1");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(runs.length, 2);                     // 走っている間に来た 4 つで 1 本
+  runs[1]!.resolve("2");
+  assert.deepEqual(await Promise.all(rest), ["2", "2", "2", "2"]);
+  const later = ss();                                // 終わった後の要求はまた走る
+  assert.equal(runs.length, 3);
+  runs[2]!.reject(new Error("x"));
+  await assert.rejects(later);
+  const again = ss();
+  assert.equal(runs.length, 4);
+  runs[3]!.resolve("4");
+  assert.equal(await again, "4");
 });
 
 test("defaultPeerCheck: Linux は本物、ほかは null で 1 行残す", () => {
