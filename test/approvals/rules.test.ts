@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { Policy } from "../../src/ports.ts";
 import { judge, mustAsk, parseBash, type RuleEnv, type Verdict } from "../../src/approvals/rules.ts";
 import { makeTmpDir } from "../helpers/tmp-db.ts";
 import { bashItemProblem, effectivePolicy, toolItemProblem } from "../../src/approvals/policy.ts";
-import { AUTORUN_CASES, AUTORUN_TOOL_CASES, BASH_CASES, BASH_CASES_2, ITEM_422, ITEM_OK, POLICY_CASES, POLICY_CASES_2, POLICY_ITEMS_2, SCOPE_CASES, SCOPE_ITEM_422, SCOPE_ITEM_OK, SCOPE_TOOL_CASES,
+import { AUTORUN_CASES, AUTORUN_TOOL_CASES, BASH_CASES, BASH_CASES_2, GLOB_CASES, ITEM_422, ITEM_OK, POLICY_CASES, POLICY_CASES_2, POLICY_ITEMS_2, SCOPE_CASES, SCOPE_ITEM_422, SCOPE_ITEM_OK, SCOPE_TOOL_CASES,
   TOOL_CASES, TOOL_CASES_2, TOOL_ITEM_422, TOOL_ITEM_OK } from "./cases.ts";
 
 const tmp = makeTmpDir();
@@ -125,6 +125,31 @@ test(`scope の外へ出る命令（${SCOPE_CASES.length + SCOPE_TOOL_CASES.leng
   if (JSON.stringify(eff.bash_allow) !== JSON.stringify(SCOPE_ITEM_OK)) bad.push(`effectivePolicy: ${JSON.stringify(eff.bash_allow)}`);
   for (const cmd of ["busctl --user call a b c d", "gdbus call --session x", "dbus-send x", "cgexec -g x y", "run0 x"]) {
     if (!bash(cmd, { bash_allow: [...SCOPE_ITEM_422, ...SCOPE_ITEM_OK] }).must) bad.push(`policy で通った: ${cmd}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test(`読むだけの命令の引数のグロブ（${GLOB_CASES.length} 件。#50 の決定）: 実際の名前の全部が cwd の中で秘密でなければ通す`, () => {
+  const g = join(home, "workspace", "globs");
+  for (const d of ["src", "sub", "links", "sec", "dash", ".claude", "limits/many", "limits/locked", "pub", ".a", ".git/hooks"]) mkdirSync(join(g, d), { recursive: true });
+  for (const f of ["a.md", "b.md", "README", ".env", ".hidden", ".claude/.credentials.json", "src/x.ts", "src/y.ts", "sub/z.txt", "dash/--pre=x", "pub/id_rsa", "pub/cert.pem", "pub/x.key", ".a/config", ".git/config", ".git/hooks/x"]) writeFileSync(join(g, f), "");
+  writeFileSync(join(home, "notes.txt"), "");
+  symlinkSync(join(home, "notes.txt"), join(g, "links", "out.txt"));
+  symlinkSync(join(home, ".ssh"), join(g, "sec", "k"));
+  for (let i = 0; i < 513; i++) writeFileSync(join(g, "limits", "many", `f${i}`), "");
+  for (let d = 0; d < 10; d++) {
+    mkdirSync(join(g, "limits", "wide", `d${d}`), { recursive: true });
+    for (let i = 0; i < 420; i++) writeFileSync(join(g, "limits", "wide", `d${d}`, `f${i}`), "");
+  }
+  chmodSync(join(g, "limits", "locked"), 0o000);
+  const bad: string[] = [];
+  try {
+    for (const [cmd, want] of GLOB_CASES) {
+      const got = fmt(judge({ cwd: g, policy: {}, tool: "Bash", input: { command: place(cmd) } }, env));
+      if (got !== want) bad.push(`${JSON.stringify(cmd.slice(0, 80))}: ${got}（期待 ${want}）`);
+    }
+  } finally {
+    chmodSync(join(g, "limits", "locked"), 0o755);
   }
   assert.deepEqual(bad, []);
 });

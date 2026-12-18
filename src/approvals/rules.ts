@@ -2,7 +2,7 @@
 // 順: (1) 必ず訊く型 → 訊く (2) 許可の組（policy）→ 通す (3) 通す型 → 通す (4) ほか → 訊く。
 // Bash は文字列の一致で見ず、§5.2 の手順（切る → 包みを剥がす → 大域オプションを飛ばす → 読めない形は opaque）で読む。
 // 迷ったら訊く側に倒す: 読めない・知らない形は opaque（必ず訊く）にする。
-import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { type Dirent, existsSync, lstatSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { Policy } from "../ports.ts";
 
@@ -46,6 +46,9 @@ const MAX_PATH_DEPTH = 64;         // パスの階層
 const MAX_INPUT_DEPTH = 32;        // 道具の入力の入れ子
 const MAX_FS = 1000;               // 1 判定の realpath の回数
 const MAX_LINKS = 40;              // 先の無い symlink を辿る回数
+const MAX_GLOB_NAMES = 512;        // 読む命令の引数のグロブを展開した名前の数（#50）
+const MAX_GLOB_WALK = 4096;        // その展開で readdir から見る項目の数
+const MAX_GLOB_LEN = 1024;         // その型の字数
 
 // 開き括弧 src[open] に対応する閉じ括弧の位置。クォート・\・バッククォートを跨ぐ。見つからなければ opaque。
 function matchClose(src: string, open: number, o: string, c: string): number {
@@ -730,6 +733,23 @@ function globMatch(pattern: string, uq: string, name: string): boolean {
 
 const isGlob = (uq: string): boolean => /[*?[]/.test(uq);
 
+// グロブの語の形が読めないなら、その理由（#64 のレビュー）。引用した / で階層の数が text と uq で食い違う・
+// 読み違えうる […]（[[ で始まる・[!] [^] []…]・中に引用や \ や / や [ ・閉じない [）。globMatch は最初の ] で閉じる簡単な形だけを読む
+function globUnreadable(text: string, uq: string): string | null {
+  if (text.split("/").length !== uq.split("/").length) return "引用した / とグロブ";
+  for (let i = 0; i < uq.length; i++) {
+    if (uq[i] !== "[") continue;
+    let j = i + 1;
+    if (uq[j] === "!" || uq[j] === "^") j++;
+    if (uq[j] === "]" || uq[j] === "[") return "[…] の形";
+    const end = uq.indexOf("]", j);
+    if (end < 0) return "閉じない [";
+    if (/[\0[\\/]/.test(uq.slice(j, end))) return "[…] の中に引用や \\";
+    i = end;
+  }
+  return null;
+}
+
 // ブレース展開（{a,b}・{1..3}）が在るか。1 回の走査で見る。
 function hasBrace(uq: string): boolean {
   let open = -1;
@@ -775,6 +795,8 @@ function checkPath(text: string, uq: string, st: State, write: boolean, mark = w
   let lastGlob: { pattern: string; uq: string } | null = null;   // 最後の階層だけがグロブなら、その型
   if (isGlob(uq)) {
     glob = true;
+    // [ だけの語は test の [。読めない形は opaque に当てるが、投げずに続ける（後ろの区切りの git push などの型を隠さない）
+    if (uq !== "[" && globUnreadable(text, uq)) hit(st.acc, "opaque");
     const parts = text.split("/");
     const uqParts = uq.split("/");
     while (parts.length > 1 && parts[parts.length - 1] === "") { parts.pop(); uqParts.pop(); }
@@ -831,6 +853,85 @@ function secretByGlob(fixed: string, g: { pattern: string; uq: string } | null, 
   }
 }
 
+// 読むだけの命令（通す引数の表を持つ物）の、読む位置の語のうちグロブの物（#50 の決定）。
+// 包み・前に置いた代入・展開の在る形、命令の位置のグロブ、ブレース展開は見ない（今のまま）
+function globReadArgs(ws: Word[]): Set<Word> {
+  const out = new Set<Word>();
+  const w0 = ws[0];
+  if (!w0 || !w0.lit || isAssign(w0) || isGlob(w0.uq)) return out;
+  const spec = SPECS[nameOf(w0)];
+  const args = ws.slice(1);
+  if (!spec || spec.any || spec.rest !== "read" || args.some((w) => !w.lit)) return out;
+  const r = readArgs(spec, args);
+  if (!r) return out;
+  // 決まった位置（pos）は展開しない。名前が増えると後ろの位置がずれる（uniq の 2 つ目は出力先）。rest の読む位置だけ
+  const fixed = (spec.pos?.length ?? 0) - (spec.script?.some((o) => r.opts.includes(o)) ? 1 : 0);
+  r.pos.forEach((p, k) => { if (k >= fixed && isGlob(p.w.uq) && !hasBrace(p.w.uq)) out.add(p.w); });
+  return out;
+}
+
+// グロブを実際の名前（絶対の道）に展開する。bash の既定: 頭の . は型の頭が . の時だけ当たる・/ をまたがない・. と .. は当てない・当たり 0 なら語のまま。
+// 基準の場所（st.dirs）の全部で展開し、全部の名前を返す。[…] は当たりうる側に広く見るので、語のままの名前も足す。
+// 固定の頭が cwd の外・symlink の階層を辿る・頭が - の名前（オプションになる）・上限を超える・読めない階層が在るときは null（今の扱いに戻す）。
+// 型が指す階層だけを readdir する（node_modules などを歩かない）。
+function expandGlob(text: string, uq: string, st: State): string[] | null {
+  if (text.length > MAX_GLOB_LEN || uq.startsWith("~") || text.includes("=") || globUnreadable(text, uq)) return null;
+  const parts = text.split("/");
+  const uqParts = uq.split("/");
+  while (parts.length > 1 && parts[parts.length - 1] === "") { parts.pop(); uqParts.pop(); }   // 末尾の / は名前の全部で見る（フォルダに限るより広い）
+  if (parts.length > MAX_PATH_DEPTH) return null;
+  const first = uqParts.findIndex((x) => isGlob(x));
+  if (first < 0) return null;
+  const head = parts.slice(0, first).join("/") || (text.startsWith("/") ? "/" : ".");
+  const bracket = /\[/.test(uq);
+  const out: string[] = [];
+  let walked = 0;
+  const fail = (e: unknown): boolean => !["ENOENT", "ENOTDIR"].includes((e as { code?: string }).code ?? "");
+  for (const dir of isAbsolute(head) ? [st.dirs[0]!] : st.dirs) {
+    const start = resolve(dir, head);
+    if (!under(realLoose(start, st.at.b), st.at.cwd)) return null;
+    let cur = [start];
+    for (let k = first; k < parts.length; k++) {
+      const last = k === parts.length - 1;
+      const next: string[] = [];
+      for (const c of cur) {
+        if (++st.at.b.fs > MAX_FS) return null;
+        if (isGlob(uqParts[k]!)) {
+          let ents: Dirent[];
+          try {
+            ents = readdirSync(c, { withFileTypes: true });
+          } catch (e) {
+            if (fail(e)) return null;
+            continue;
+          }
+          if ((walked += ents.length) > MAX_GLOB_WALK) return null;
+          for (const d of ents) {
+            if (!globMatch(parts[k]!, uqParts[k]!, d.name)) continue;
+            if (k === 0 && d.name.startsWith("-")) return null;   // 名前がオプションとして読まれる（rg x * の --pre=…）
+            if (!last && d.isSymbolicLink()) return null;          // symlink の階層は辿らない
+            if (last || d.isDirectory()) next.push(join(c, d.name));
+          }
+        } else {
+          const p = join(c, parts[k]!);
+          try {
+            const s = lstatSync(p);
+            if (!last && s.isSymbolicLink()) return null;
+            if (last || s.isDirectory()) next.push(p);
+          } catch (e) {
+            if (fail(e)) return null;
+          }
+        }
+        if (next.length > MAX_GLOB_NAMES) return null;
+      }
+      cur = next;
+    }
+    if (cur.length === 0 || bracket) cur.push(resolve(dir, text));   // 当たり 0 なら語のまま
+    out.push(...cur);
+    if (out.length > MAX_GLOB_NAMES) return null;
+  }
+  return out;
+}
+
 // SQL の DROP・TRUNCATE（文の形で。語 1 つの drop は当てない）
 function isSqlDestroy(t: string): boolean {
   if (t.length > MAX_COMMAND) return true;
@@ -853,10 +954,12 @@ function touchesBus(t: string, at: Where): boolean {
 }
 
 // 語の全部に当てる検査: パスの先（secret・self）、自分の待ち受け、0.0.0.0、SQL の消去。
-function checkWord(w: Word, st: State): void {
+// names はグロブを展開した名前（expandGlob）。在れば語の代わりに、名前の 1 つずつをグロブでない 1 語として見る
+function checkWord(w: Word, st: State, names: string[] | null = null): void {
   if (hasBrace(w.uq)) opaque("ブレース展開");
   const t = w.text;
-  checkPath(t, w.uq, st, false);
+  if (names) for (const n of names) checkPath(n, "\0".repeat(n.length), st, false);
+  else checkPath(t, w.uq, st, false);
   const eq = t.indexOf("=");
   if (eq >= 0) checkPath(t.slice(eq + 1), w.uq.slice(eq + 1), st, false);   // --opt=値・of=値
   if (t.includes("0.0.0.0") || t.includes("[::]")) hit(st.acc, "listen");
@@ -944,8 +1047,8 @@ const SCOPE_READ: Record<string, { subs: string[]; vals: string[]; flags: string
   },
   busctl: {
     subs: ["list", "status", "tree", "introspect", "get-property", "monitor", "capture", "wait", "help"],
-    vals: ["-M", "--machine", "-H", "--host", "--address", "--match", "--timeout"],
-    flags: ["--user", "--system", "--no-pager", "--no-legend", "-l", "--full", "-q", "--quiet", "--verbose", "--show-machine", "--unique", "--acquired",
+    vals: ["-M", "--machine", "-H", "--host", "--address", "--match", "--timeout", "--json"],
+    flags: ["--user", "--system", "--no-pager", "--no-legend", "-j", "-l", "--full", "-q", "--quiet", "--verbose", "--show-machine", "--unique", "--acquired",
       "--activatable", "-h", "--help", "--version"],
     none: true,
   },
@@ -1250,7 +1353,23 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   // 環境変数の展開は、値が読めず、秘密を外へ出しうる（$PWD・$HOME は切る時に置き換えた）
   if (ws.some((w) => w.env) || seg.redirs.some((r) => r.target.env)) opaque("環境変数の展開");
   if (st.cdSeen && ws.some((w) => w.pwd)) opaque("cd の後の $PWD");
-  for (const w of ws) if (w.lit) checkWord(w, st);
+  // 読む命令の引数のグロブは実際の名前に展開し、全部が cwd の中なら名前ごとの判定だけにする（#50 の決定）。
+  // cwd の外の名前が在れば、今の扱い（当たりうる範囲）でも見て、通さない
+  // 前の区切りで shopt・set・GLOBIGNORE= などを変えた列は、展開の規則が bash の既定と違いうるので展開しない
+  const globWords = st.acc.taint ? new Set<Word>() : globReadArgs(ws);
+  const globNames: string[] = [];
+  let globAsk = false;
+  for (const w of ws) {
+    if (!w.lit) continue;
+    const names = globWords.has(w) ? expandGlob(w.text, w.uq, st) : null;
+    if (!names) { checkWord(w, st); continue; }
+    checkWord(w, st, names);
+    globNames.push(...names);
+    if (!names.every((n) => under(realLoose(n, st.at.b), st.at.cwd) && under(halfReal(n, st.at), st.at.cwd))) {
+      globAsk = true;
+      checkWord(w, st);
+    }
+  }
   if (touchesSelf(ws.map((w) => w.text), st.at.port)) hit(acc, "self");
   if ([...ws, ...seg.redirs.map((r) => r.target)].some((w) => touchesBus(w.text, st.at))) hit(acc, "self");
 
@@ -1261,6 +1380,7 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     if (r.op === "<<" || r.op === "<<-" || r.op === "<<<") continue;   // 中身は切る時に見た
     if ((r.op === ">&" || r.op === "<&") && /^(\d+|-)$/.test(t)) continue;
     if (t === "/dev/null") continue;
+    if (r.op !== "<" && (t === "/dev/stdout" || t === "/dev/stderr" || /^\/dev\/fd\/\d+$/.test(t))) continue;   // 開いた口へ書く（>&2 と同じ）
     if (r.op === "<") { checkPath(t, r.target.uq, st, false); continue; }
     // 出力の付け替えは Edit と同じ規則（cwd の中・guard でない）
     const infos = checkPath(t, r.target.uq, st, true);
@@ -1488,6 +1608,7 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
         if (isSecretAncestor(realLoose(resolve(dir, expandTilde(fixed, st.at.home)), st.at.b), st.at)) hit(acc, "secret");
       }
     }
+    for (const n of globNames) if (isSecretAncestor(realLoose(n, st.at.b), st.at)) hit(acc, "secret");   // 展開した名前も（grep -r x .c* の .claude）
   }
 
   // 読む命令の中で、書く・走らせるオプション（許可の組にも当てない）。書く先は Edit と同じに見る
@@ -1511,7 +1632,7 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     if (inPlace || texts.some((t) => /^-[^-]*f/.test(t) || longIs(t, "file")) || !scripts.every(sedSafe)) notPass = true;
   }
 
-  if (wrapped || !redirOk || notPass) return false;
+  if (wrapped || !redirOk || notPass || globAsk) return false;
   // 許可の組（読んだ後の語の並びの接頭辞）。足した語が走らせる物を差し替えるなら当てない
   const norm = [ws[0]!.text, ...rest];   // 命令はパスのまま比べる（./scripts/x.sh は scripts/x.sh・/tmp/x.sh に当てない）
   const globals = read.globals.map((w) => w.text);

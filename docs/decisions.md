@@ -17,4 +17,5 @@
 | 2026-12-18 | 作業セッションでは道具の許可を san の判定（通す型・許可の組）だけで決める。Claude 側の allow（user・プロジェクトの設定の `permissions.allow`・skill の `allowed-tools`）は効かない。判定が訊く物は PreToolUse で ask に倒す。Claude 側の deny は効く | skill の `allowed-tools` や設定の allow に当たる命令が、承認カードなしに走った（PR #55 の実測）。オーナーの決定 | #50 |
 | 2026-12-18 | ソケット経由の承認系・設定系は、相手の pid の cgroup が `san-*.scope` なら断り、相手を確かめられない時も断る（印 `X-San-Turn` も残す）。Linux だけ（Mac は M7 で決める） | 印は自己申告で `env -u SAN_TURN` などで外れる。cgroup も同じ uid なら出られるが、ずっと強い（オーナーの決定） | #50 |
 | 2026-12-18 | プロジェクトの設定の `enabledPlugins` は flag 層で user の値（無ければ false）に戻す。`extraKnownMarketplaces`（別名 `additionalMarketplaces`）・`pluginConfigs` が在れば子を起こさない | 登録したリポジトリの設定で、plugin を点ける・消す・取得元や設定を足す道を塞ぐ（オーナーの決定） | #50 |
+| 2026-12-18 | 読むだけの命令（`ls`・`cat`・`grep`・`rg` など）の引数のグロブは、判定の時に cwd で実際の名前に展開し、全部が cwd の中で秘密でなければ通す。展開できない形（cwd の外・上限超え・読めない階層・symlink の階層・`-` で始まる名前・ブレース展開）は今のまま訊く | `ls *`・`grep foo *` が毎回カードになっていた（オーナーの決定） | #50 |
 | 2026-12-18 | MCP の設定が読めずに MCP 無しで起こした・一部を渡さなかった時は、会話の流れに system の行を 1 つ（理由の種類と数だけ。同じセッションで同じ理由が続く間は最初の 1 回）出し、知らせは同じ理由につき Server の起動中に 1 回（BusEvent `mcp_degraded`。Discord への接続は M4） | 理由がセッションの log にしか出ず、MCP 無しで動いているのに気付けなかった（オーナーの決定） | #50 |
