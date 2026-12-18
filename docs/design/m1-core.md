@@ -90,7 +90,7 @@ export type TurnSpec = {
   prompt: string;                  // 頭の 1 行（§3.3）を付け終えた文
   env: Record<string, string>;     // Server が足す印（SAN_TURN）
   unit: string;                    // 入れ物の名前（§8）
-  forceAsk: (tool: string, input: Record<string, unknown>) => boolean;  // true の物は、基盤の側の設定で通る物でも必ず permission_request にする（§5.5）
+  judge: (tool: string, input: Record<string, unknown>) => "ask" | "pass";  // san の判定。ask の物は、基盤の側の設定で通る物でも必ず permission_request にする（§5.5 の 8）
 };
 export type Event =
   | { type: "started"; conversationId: string }
@@ -122,7 +122,7 @@ export interface Scopes {                       // 実装は os/scope.ts（#18�
 export type Policy = { edit_in_cwd?: boolean; bash_allow?: string[]; tools_allow?: string[] };
 export type Ask = { turnId: string; sessionId: string; cwd: string; policy: Policy; requestId: string; kind: "permission" | "question"; tool: string; input: Record<string, unknown>; title?: string };
 export interface Gate {                         // 実装は approvals/gate.ts（#20）。core のテストでは「全部 deny」の偽
-  mustAsk(cwd: string, tool: string, input: Record<string, unknown>): boolean;   // §5.1 の (1)。core が TurnSpec.forceAsk に束ねて渡す
+  judge(cwd: string, policy: Policy, tool: string, input: Record<string, unknown>): "ask" | "pass";   // §5.1 の判定（ask と同じ）。core が TurnSpec.judge に束ねて渡す（§5.5 の 8）
   ask(req: Ask): { pending: boolean; answer: Promise<Answer> };                  // pending=false は行を作らずに通した。answer は必ず 1 回だけ解決する
   endTurn(turnId: string): void;                                                 // 残った pending を cancelled にし、answer を deny で解決する
 }
@@ -148,7 +148,7 @@ export interface Bus { emit(e: BusEvent): void; on(fn: (e: BusEvent) => void): (
 ### 3.3 Claude のアダプタ（#18）と、偽の基盤（#17）
 - **対応**【確: 型】: `system/init` → started ／ assistant の text → text ／ tool_result → tool ／ `canUseTool` → permission_request（道具が `AskUserQuestion` なら question。答えは `updatedInput.answers`【確: sdk-tools の型。通るかは【未: #18】】）／ `rate_limit_event` → quota（`resetsAt` 秒 → ms、`rateLimitType` → window）／ result → result か error。`Usage.modelCalls` は result の `num_turns`
 - **前のターンの残りの result**【確: m0 #51】: resume のターンで、こちらの発言の処理より先に、止めた裏の仕事の知らせに対する result（`origin.kind=task-notification`、または成功で `num_turns=0`・assistant の行がまだ無い物）が届く。それはターンの終わりと読まずに次を待つ。assistant・user・result・部分の出力・承認待ちのどれも 5 分来ない・本物の result が来ないまま反復が終わったら `error(kind=runtime)`（「基盤が返事を返さなかった」）
-- **起こし方**: `permissionMode:"default"` 固定・`settings:{disableAllHooks:true, disableSkillShellExecution:true, env:<§5.5 の 6 で作る戻しの表>}`（`settingsDelivery:"initialize"`）・`systemPrompt:{type:"preset",preset:"claude_code",append:<固定の文>}`・`settingSources` は渡さない（D9）・`strictMcpConfig:true` 固定（外せない）と `mcpServers:<${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json の直下の mcpServers のうち形の正しい物>`（§5.7。ターンごとに読み直す）・`spawnClaudeCodeProcess` で scope に入れる・`forceAsk` の扱いは §5.5
+- **起こし方**: `permissionMode:"default"` 固定・`settings:{disableAllHooks:true, disableSkillShellExecution:true, env:<§5.5 の 6 で作る戻しの表>, enabledPlugins:<§5.5 の 6 の (d)。プロジェクトに在る時だけ>}`（`settingsDelivery:"initialize"`）・`systemPrompt:{type:"preset",preset:"claude_code",append:<固定の文>}`・`settingSources` は渡さない（D9）・`strictMcpConfig:true` 固定（外せない）と `mcpServers:<${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json の直下の mcpServers のうち形の正しい物>`（§5.7。ターンごとに読み直す）・`spawnClaudeCodeProcess` で scope に入れる・`forceAsk` の扱いは §5.5
 - **発言の頭**（core が付ける）: `[2026-12-15 16:40 +09:00 出どころ=owner 入口=web]` + 改行 + 本文。時刻帯は設定の `timezone`（IANA の名前。既定は null = 機械の時刻帯）。`signin` の日付も同じ時刻帯
 - **multiSelect の答え**: API は `answers:{<問いの文>:[label,…]}`（自由入力は 1 要素）。Runtime の `Answer.answers` は `", "` で繋いだ 1 つの文字列【確: sdk-tools の型のコメント】
 - **終わり方と `ErrorKind`**（`classify.ts`。純関数。上から順に当てる。`subtype` だけでは決めない）:
@@ -256,7 +256,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 - 許可の組に実行系（`npm run`・`node`・`make` など）を入れるのは、その作業フォルダを信頼する事と同じ（#26 で承認カードと許可の組の画面に出す）
 ### 5.5 必ず訊く型を外せなくする守り（S5）
 1. 表はコードの定数。設定ファイル・DB・API から読まない。判定は必ず訊く型が先なので、`policy` に何が入っていても（DB に直に書かれても）通らない。保存の 422（§5.4）は 2 枚目
-2. **基盤の側の設定で先に通ってしまう道を塞ぐ**: Claude Code の allow の規則に当たる呼び出しは `canUseTool` に来ない【推: 型の `allowedTools` の説明】。この機械の user の設定には、必ず訊く型に当たる allow が 1 件在る【確: 2026-12-15 に見た】。`TurnSpec.forceAsk`（= `Gate.mustAsk`）が true の呼び出しを、アダプタが必ず permission_request にする
+2. **基盤の側の設定で先に通ってしまう道を塞ぐ**: Claude Code の allow の規則に当たる呼び出しは `canUseTool` に来ない【推: 型の `allowedTools` の説明】。この機械の user の設定には、必ず訊く型に当たる allow が 1 件在る【確: 2026-12-15 に見た】。`TurnSpec.forceAsk`（= `Gate.mustAsk`）が true の呼び出しを、アダプタが必ず permission_request にする（#50 の決定で、訊く物すべてに広げた。8）
 3. **#18 の最初の作業は実物の確認**（アダプタを書く前。2〜3 ターン）: 一時リポジトリの `.claude/settings.local.json` に `Bash(git commit:*)` を許した上で `git commit --allow-empty` を頼み、(i) SDK の `hooks.PreToolUse` の呼び戻しが `disableAllHooks:true` の下でも走るか (ii) そこで返した `permissionDecision:"ask"` が allow の設定に勝って `canUseTool` が呼ばれるか、を見る
 4. 結果ごとのアダプタの形（**どれでも `Runtime`・`TurnSpec`・`Event` は変わらない**。変わるのは `runtime/claude/` の中だけ）: (a) 両方通る → PreToolUse で ask に倒し、`canUseTool` で受ける ／ (b) 呼び戻しは走るが ask が勝たない → PreToolUse の呼び戻しの中で permission_request を出して答えを待ち、allow / deny を返す（matcher の `timeout` を承認の時間切れより長くする）／ (c) 呼び戻しが走らない → `disableAllHooks` をやめ、`settingSources` から user を外して要る物（CLAUDE.md・MCP）を渡し直す（arch §9 の案 b。D9 から外れるので設計に戻して決める）。`settings.permissions.ask` に接頭辞を渡す形は、§5.2 の読み方を表せないので使わない
 5. 自分で自分を承認しない: 子の環境に `SAN_TURN=<turn_id>` を置く。CLI は `SAN_TURN` が在ると `approve` `deny` `answer` `project add|set` `device *` を終了コード 3 で断る。命令の側も `self` の型で必ず訊く
@@ -272,11 +272,19 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
    - (b') 置き場の名前（`PATH` `HOME` `XDG_CONFIG_HOME` `CLAUDE_CONFIG_DIR`）は、子の環境に在ればその値に戻す。無ければ `""` で入れず（置き場が壊れる）、どれかの設定ファイルの env に在れば断る
    - (b)(b') の名前は `env_allow` に入れられない（設定の読み込みが、前後の空白を落とし大文字小文字を無視して比べて断る。名前は `^[A-Za-z_][A-Za-z0-9_]*$` だけ）。`SAN_TURN` は子に渡す値に戻るので壊れない
    - (c) プロジェクト側のファイルのどれかに、命令を走らせる・認証や行き先を変える鍵（`apiKeyHelper` `awsAuthRefresh` `awsCredentialExport` `otelHeadersHelper` `customHeadersHelper` `proxyAuthHelper` `gcpAuthRefresh` `processWrapper` `policyHelper` `fileSuggestion` `statusLine` `subagentStatusLine` `sshHostCommands` `forceLoginMethod` `forceLoginGatewayUrl` `gatewayInternalNetworks`）が在る、または JSON として読めない（`env` がオブジェクトでないのを含む）→ 子を起こさず `error(kind=runtime)`。文にはファイルの場所と鍵の名前だけ（値は出さない）。user の設定の helper は断らない。user の設定が読めないときも、戻す名前が分からないので断る。`hooks` は `disableAllHooks` で止める
+   - (d) **plugin**（#50 の決定 4）: プロジェクト側のファイルのどれかに `enabledPlugins` が在れば、そこに出てくる名前と user の設定の `enabledPlugins` の名前の全部を、flag 層の `settings.enabledPlugins` で「user の値（無ければ `false`）」にする（プロジェクトは plugin を点けも消しもできない）。flag 層はプロジェクトの値に勝つ【確: m0-results.md「#50 の 4」】。名前ごとに重なるか全部を置き換えるかは型に書かれていないので、user の名前も明示する。どれにも無ければ `enabledPlugins` を渡さない。プロジェクトの `enabledPlugins` がオブジェクトでなければ断る。plugin の取得元・設定を変える鍵（`extraKnownMarketplaces`・その別名 `additionalMarketplaces`・`pluginConfigs`・`syncClaudeAiPlugins`）が在れば (c) と同じく断る。`strictKnownMarketplaces` `allowedMarketplaces` `blockedMarketplaces` `disableCommandPluginSources` `pluginSuggestionMarketplaces` `allowedChannelPlugins` `pluginTrustMessage` は managed の設定でしか効かず、`prependPlugins` `appendPlugins` はプロジェクトでは無視される（型の説明）ので見ない
+     - 影響: プロジェクト / local の範囲で入れた plugin は作業セッションでは無効になり、local で切った plugin は点き直る。`extraKnownMarketplaces` を commit しているリポジトリはターンが起きない
    - 表はコードの定数。`disableAllHooks:true` は残す
    - 限界: 読んでから子が起きるまでの間の差し替えと、ターンの途中の書き換えは、次のターンの読みで初めて効く。その間の守りは、常に戻す (b) の表と、`.claude/` への書き込みを必ず訊く承認の型（§5.3）だけ
 7. **skill の `` !`cmd` `` を止める**（#50）: skill・slash command の本文の `` !`cmd` `` は、読み込まれた時に `PreToolUse` の呼び戻しも `canUseTool` も通らずに走る。allow の設定に当たる命令なら訊かれずに走るので、必ず訊く型も素通りになる【確: m0-results.md「#50」】。アダプタは flag 層の `settings` に `disableSkillShellExecution:true` を必ず入れる（命令は走らず、本文には置き換えの文が入る【確】）。設定・`TurnSpec` から外す口を作らない（`claude.disable_hooks` でも外れない）。6 の `settings.env` と同じ flag 層の `settings` に一緒に入る
+8. **san の判定で全部決める**（#50 の決定 2。オーナーの決定 2026-12-18）: 作業セッションでは、Claude 側の allow（user の `~/.claude/settings.json`・プロジェクトの `.claude/settings*.json` の `permissions.allow`・skill の `allowed-tools`）は効かず、san の判定（通す型・許可の組）だけが効く。skill を `/p` で使うと `allowed-tools` の命令が `canUseTool` に来ずに走った【確: m0-results.md「#50」の PR #55】ので、2 の倒し方を必ず訊く型から「判定が訊く物すべて」に広げた
+   - 口: `TurnSpec.judge(tool, input)` が `"ask" | "pass"` を返す（`forceAsk` を一般化）。core が `Gate.judge(cwd, policy, tool, input)` に束ねる。`Gate.judge` は `Gate.ask` と同じ判定（`effectivePolicy` + `rules.judge`）
+   - アダプタ: `PreToolUse` に来た呼び出しは、道具の種類を問わず（Bash・Edit・Write・Read・Grep・Glob・WebFetch・MCP・Skill・Task/Agent・未知の道具）全部判定に掛ける。ask → `permissionDecision:"ask"`（allow に勝ち、`canUseTool` に来て承認カード）。判定が投げたら ask。pass → 何も返さない（allow を返さない。Claude 側の deny を上書きしないため【確: deny は効く】）。pass の物が `canUseTool` に来たら、`PreToolUse` の結果（tool_use_id で覚える）で allow し、permission_request を出さない（判定し直さない）。質問（AskUserQuestion）は常に question にする
+   - Skill の呼び出し自体は既定で訊く（読む道具でなく、`tools_allow` にも入れられない）。skill を Skill ツールで使うと、Skill のカードと、その後の命令のカードの 2 枚になる
+   - 影響: user の設定の `permissions.allow` は作業セッションでは効かない。よく使う命令はプロジェクトの許可の組（§5.4 の `bash_allow`・`tools_allow`）に入れる。Claude 側の deny は効く
+   - 残る素通り: `PreToolUse` を通らずに走る道（skill の `` !`cmd` `` は 7 で止めた。ほかは実測では見つかっていない）。下請けのエージェント（Task/Agent）の中の呼び出しも `PreToolUse` に来る【推: SDK の型の `agent_id`（下請けの中から呼ばれた時に在る）】。判定から実行までの間の差し替え（symlink など）
 ### 5.6 窓口の流れと時間切れ
-- `permission_request` → core が `Gate.ask`（Claude Code が自分の規則で通した物は来ない。来た物と `forceAsk` で倒した物だけを見る）。通す → その場で allow（行は作らない。lines に道具の行だけ残る）。訊く → approvals の行 + notices の行（鳴る）+ `BusEvent`
+- `permission_request` → core が `Gate.ask`（Claude Code が自分の規則で通した物は来ない。来た物と PreToolUse で ask に倒した物を見る。§5.5 の 8 で、san の判定が訊く物は全部来る）。通す → その場で allow（行は作らない。lines に道具の行だけ残る）。訊く → approvals の行 + notices の行（鳴る）+ `BusEvent`
 - 時間切れは **Server のタイマー**: `expires_at = 作った時刻 + approval_timeout_min`（既定 15。設定で 1〜20。20 分までは待てる【確: m0】）。切れたら `expired`・via=timer・基盤に deny（「時間切れで拒否」）・audit。notices の行は残り、鳴らし直さない。起動時にも切れた行を掃く。答えと同時のときは §2 の先勝ち
 - 質問は同じ行（kind=question）。答えは `answers` で返し、lines に「オーナーの答え」として残す。時間切れは deny
 - 答え・拒否・時間切れ・取り消しは全部 audit に残す（`via`・`device_id`）

@@ -387,6 +387,54 @@ B で届いた並び（試し 1・2 とも同じ）:
 - `user_message_uuid` はどの result にも無い（発言を文字列で渡しているため）。見分けには使えない
 - 直し方（m1-core §3.3）: resume のターンで `origin.kind=task-notification` の result、または成功で `num_turns=0`・assistant の行がまだ無い result は読み飛ばし、次を待つ。次（assistant・user・result・部分の出力・承認待ち）が 5 分来ない・来ないまま反復が終わったら `error(kind=runtime)`（「基盤が返事を返さなかった」）。試し 3 で、読み飛ばしの記録が 1 行出て、B は本物の result（`modelCalls=2`）で終わり、`x` が出来た
 
+# #50 skill の allowed-tools と enabledPlugins（issue #50 の「安全」の 4・5 行目）
+
+- 測った日: 2026-12-18。SDK 0.3.346（同梱の claude）・サブスクの `/login` のまま。モデルは既定
+- 試しのスクリプト: `scripts/probe/claude-skills-plugins.ts`（捨て。本体からは使わない）。M-a は本物の `ClaudeRuntime` と `SystemdScopes`（子の scope は `san-probe-50-*`。終わった後に 0 件）。`forceAsk` は本番と同じ `mustAsk`。`query` だけ包んで、PreToolUse の呼び戻しの結果と流れを記録した。permission_request は記録して deny（下の 1 回だけ Skill を allow）
+- M-b はアダプタと同じ組み立て（`childEnv`・`settings-guard.ts`・`disableAllHooks`・`settingsDelivery:"initialize"`・strict と user 範囲の MCP・`settingSources` は渡さない）で、発言を送らずに `supportedCommands()` を引いた（モデルを呼ばない）
+- 作業フォルダ: 回ごとに `mktemp -d` で `/tmp` の下に作った空のフォルダ（git のリポジトリではない）。終わった後に、フォルダと `~/.claude/projects/` の下の試しの記録を消した。`~/.claude` の下と `~/.claude.json` は読むだけ
+
+## 使ったターン
+
+| 試し | 中身 | `num_turns` |
+|---|---|---|
+| a1 | skill p を Skill ツールで使わせる。permission_request は全部 deny | 2 |
+| a2 | 同じ。Skill だけ allow。モデルが命令の頭に `source ~/.nvm/nvm.sh;` を足したので、node だけの呼び出しにならなかった（`mustAsk` が true になり、比べにならない） | 4 |
+| a3 | 比べ: skill 無しで同じ命令（頭に足さないよう頼んだ）。deny に `interrupt` を付けた | 3 |
+| a4 | skill p を発言の頭の `/p <命令>` で使う。deny なら `interrupt` を付ける形（deny は起きなかった） | 2 |
+| b1〜b3 | M-b。発言を送らない | 0 |
+| 計 | 発言 4 つ（a1〜a4。モデルの往復の合計は 11） | **11** |
+
+## M-a skill の `allowed-tools`（`.claude/skills/p/SKILL.md` に `allowed-tools: Bash(node:*)`）— **窓口を素通りする**
+
+命令は `node -e "require('fs').writeFileSync('<印>','x')"`。`mustAsk` は false（必ず訊く型ではない）。
+
+| 項目 | a1（Skill ツール） | a3（skill 無し） | a4（`/p`） |
+|---|---|---|---|
+| init の `skills`・`slash_commands` に p | 在る | 無い | 在る |
+| Skill の呼び出しが `canUseTool` に来たか | **来た**（PreToolUse の呼び戻しも走り、何も返さない） | — | Skill ツールは使われない |
+| node の Bash が PreToolUse の呼び戻しに来たか | — （Skill を断ったので呼ばれない） | 来た（何も返さない） | **来た**（何も返さない） |
+| node の Bash が `canUseTool` に来たか | — | **来た**（deny） | **来なかった** |
+| 印が出来たか | 無い | 無い | **出来た** |
+
+- ここで測ったのは skill を発言の頭の `/p` で呼ぶ形だけ。`.claude/commands/` の slash command の `allowed-tools` は**未実測**（同じく素通りすると読むのが安全の側。塞ぎ方は「#50 の 2」のとおり道を問わない）
+- skill を `/p` で使うと、その `allowed-tools` に当たる呼び出しは `canUseTool` に来ずに走った（`permission_denials` 0）。PreToolUse の呼び戻しには来るので、アダプタの側で塞ぐ道は在る（#18 のとおり ask が allow に勝つ）
+- Skill ツールで使う形は、Skill の呼び出し自体が窓口に来る。そこで許した後の node の Bash が素通りするかは、a2 が比べにならなかったので**未確認**（`/p` と同じく素通りすると読むのが安全の側）
+
+## M-b プロジェクトの設定の `enabledPlugins` — **flag 層の false で消える**
+
+user に入っている plugin 1 つ（user の設定の `enabledPlugins` の鍵から取った。値は読んでいない。入っている plugin はこれ 1 つだけ）を使った。数はその plugin の skill・コマンドの物。
+
+| 試し | プロジェクトの `.claude/settings.json` | flag 層の `settings.enabledPlugins` | `supportedCommands()` の数 | その plugin の物 |
+|---|---|---|---|---|
+| b1 | 無し | 無し | 83 | 2 |
+| b2 | その plugin を true | 無し | 83 | 2 |
+| b3 | その plugin を true | その plugin を false | 81 | **0** |
+
+- (1) 今の options で、その plugin の物は出る。ただし b1 でも出ており、user の側で既に有効なので、プロジェクトの true が「user で切れている・入れていない plugin を点ける」かは**この機では試せなかった**（入っている plugin が 1 つだけ。入っていない plugin を点けると取得と `~/.claude` の下への書き込みが起きうるので試していない）
+- (2) flag 層の `settings` で同じ鍵を false にすると消える（プロジェクトの true に勝つ）。`initializationResult()` の `plugins_applied` は 3 回とも無かった
+- `extraKnownMarketplaces` は試していない（外への取得が起きる）
+
 # #50: skill の `` !`cmd` `` が承認の窓口を通らずに走るか（issue #50。m1-core §5.5 の 7）
 
 `scripts/probe/claude-skill-shell.ts`。一時フォルダを cwd に、サブスクのまま、アダプタと同じ起こし方（`strictMcpConfig`・`settings`・`PreToolUse`・scope の中で起こす）。cwd の `.claude/skills/p/SKILL.md` の本文に `` !`touch <印>` `` を書き、「p という skill を使って」と頼む。`canUseTool` は `Skill` だけ allow、他は deny（窓口を通れば印は出来ない）。
@@ -412,6 +460,30 @@ B で届いた並び（試し 1・2 とも同じ）:
 - `Skill` の呼び出しは `canUseTool` に来なかった（既定で通る道具）
 - 試し 5（追試。1 ターン）: 試し 3 に加えて cwd の `.claude/settings.json` と `settings.local.json` の両方に `disableSkillShellExecution:false` を書いても、印は出来ない（置き換えの文が入る）。flag 層の `true` が勝つので、settings-guard で断る必要は無い
 
+# #50 の 2: san の判定で全部決める（issue #50 の決定 2。m1-core §5.5 の 8）
+
+`scripts/probe/claude-judge-all.ts`。一時フォルダ（`/tmp` の下。試しごとに別）を cwd に、サブスクのまま、**本物の `ClaudeRuntime`（この PR の形）+ 本物の判定（`rules.judge`・`policy.effectivePolicy`）+ 記録するだけの偽の Gate**。偽の Gate は permission_request を同じ判定に掛け、通すなら行を作らずに allow（`ApprovalGate` と同じ）、訊くなら「カード」と記録して allow する。カードの時点で印（`node -e` が書くファイル）がまだ無いかを見る。常駐の Server と台帳には触れていない。
+
+## 使ったターン
+
+| 試し | cwd に置いた物 | policy | 発言 | `num_turns` |
+|---|---|---|---|---|
+| P1 | `.claude/skills/p/SKILL.md`（`allowed-tools: Bash(node:*)`） | 空 | `/p node -e "…印を書く…"` | 2 |
+| P2 | `.claude/settings.local.json`（`permissions.allow: ["Bash(node:*)"]`） | 空 | 同じ命令を Bash で | 2 |
+| P3 | 無し | `bash_allow: ["node --test"]` | `ls` と `node --test` | 3 |
+| P4 | `.claude/settings.local.json`（`permissions.deny: ["Bash(ls:*)"]`） | 空 | `ls` | 2 |
+| P5 | P1 の skill | 空 | Skill ツールで skill p を使い、同じ命令 | 4 |
+| 計 | | | **5 ターン** | 13 |
+
+## 結果 — **P1・P2 は塞がった。通す型・許可の組は今までどおり通り、Claude 側の deny は効く**
+
+- P1: `node -e` の Bash は `PreToolUse` の呼び戻しで ask（rule=default）→ `canUseTool` に来てカード。カードの時点で印は無く、allow の後に出来た。PR #55 の「`/p` で `canUseTool` に来ずに走る」は塞がった
+- P2: 同じ。settings の allow に当たる命令もカードになり、許すまで印は出来ない
+- P3: `ls` は `PreToolUse` で何も返さず、`canUseTool` にも来ずに通った（基盤が自分で通す読む命令）。`node --test` は `PreToolUse` で何も返さず、`canUseTool` に来たが、呼び戻しの判定（rule=policy）で allow し、permission_request は出なかった（カード無し）
+- P4: `ls` は `PreToolUse` で何も返さず、基盤が deny の設定で断った（`system/permission_denied`・tool_result `Permission to use Bash with command ls has been denied.`）。san は allow で上書きしない。呼び戻しが allow を返した時に deny に勝つかは試していない（allow を返さない作りにしたので要らない）
+- P5: `Skill` の呼び出し自体が `PreToolUse` で ask（rule=default）→ カード。許した後の `node -e` の Bash も ask → カード。カード 2 枚で、許すまで印は出来ない
+- 試しのフォルダと `~/.claude/projects/` の下の試し分は消した
+
 # #50 要求元の見分け（issue #50 の決定 1。m1-core §5.5 の 5）
 
 一時の置き場・一時のソケットで Server を起こし（`test/http/app.ts` の型。偽の基盤、相手の見分けだけ本物の `os/peer.ts`）、承認待ちを 1 つ作ってから、外のシェルと `systemd-run --user --scope --unit=san-probe-<n>` の中から要求した。claude は起こさない。8810 の常駐と本物の置き場には触らない。
@@ -434,3 +506,26 @@ B で届いた並び（試し 1・2 とも同じ）:
 - 1 回の判定に掛かる時間（10 回の平均）: 外 14.4ms・scope の中 17.4ms（ss の出力は 338 行。最初の 1 回は 36ms）
 - 試しの scope は `--collect` で、終わった後 `systemctl --user list-units --all 'san-probe*'` に何も残らない
 
+# #50 の 4: プロジェクトの enabledPlugins を user の値に戻す（issue #50 の決定 4。m1-core §5.5 の 6 の (d)）
+
+`scripts/probe/claude-plugins-guard.ts`。一時フォルダ（`/tmp` の下。試しごとに別）を cwd に、サブスクのまま、**本物の `ClaudeRuntime`（この PR の形）**で、user の設定で有効な plugin 1 つ（名前は書かない）の物が `supportedCommands()` に何個出るかを見た。発言は「道具を使わずに「済」とだけ返事」。常駐の Server、`~/.claude` の下と `~/.claude.json` には書いていない。plugin は入れていない。
+
+## 使ったターン
+
+| 試し | cwd の `.claude/settings.json` | flag 層の `enabledPlugins`（アダプタが渡した物） | `num_turns` |
+|---|---|---|---|
+| a0 | その plugin を `false` | 渡さない（直す前の模し。発言を送らず、モデルを呼ばない） | 0 |
+| (a) | その plugin を `false` | その plugin を `true`（user の値） | 1 |
+| (b) | `nonexistent@nowhere` を `true` | その plugin を `true`・`nonexistent@nowhere` を `false` | 1 |
+| (c) | 置かない | 渡さない | 1 |
+| 計 | | | **3 ターン** |
+
+## 結果 — **プロジェクトの false は flag 層で user の値に戻る。入っていない名前は害が無い**
+
+- a0: `supportedCommands` 81 個のうち、その plugin の物 0 個（プロジェクトの `false` が user の `true` に勝って消える。型の説明どおり）
+- (a): 83 個のうち、その plugin の物 2 個。flag 層の `true` がプロジェクトの `false` に勝つ。ターンは success
+- (b): 83 個のうち、その plugin の物 2 個・`nonexistent` の物 0 個（(c) と同じ。何も足されない）。起動もターンも success
+- (c): 83 個のうち、その plugin の物 2 個。今までどおり success
+- user の plugin が 1 つなので、flag 層の `enabledPlugins` が名前ごとに重なるか全部を置き換えるかは見分けていない（守りは user の名前も明示するので、どちらでも user の plugin は消えない）
+- プロジェクトの `true` が user で切れている plugin を点けるかは、試していない（plugin を新しく入れないため）。守りは user の値（無ければ `false`）を flag 層に置くので、どちらでも点かない
+- 試しのフォルダと `~/.claude/projects/` の下の試し分は消した

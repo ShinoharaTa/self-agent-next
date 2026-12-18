@@ -12,7 +12,7 @@ export type TurnSpec = {
   prompt: string;                  // 頭の 1 行（§3.3）を付け終えた文
   env: Record<string, string>;     // Server が足す印（SAN_TURN）
   unit: string;                    // 入れ物の名前（§8）
-  forceAsk: (tool: string, input: Record<string, unknown>) => boolean;  // true の物は、基盤の側の設定で通る物でも必ず permission_request にする（§5.5）
+  judge: (tool: string, input: Record<string, unknown>) => "ask" | "pass";  // san の判定。ask の物は、基盤の側の設定で通る物でも必ず permission_request にする（§5.5 の 8）
 };
 export type Event =
   | { type: "started"; conversationId: string }
