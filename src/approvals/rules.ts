@@ -700,6 +700,7 @@ function checkPath(text: string, uq: string, st: State, write: boolean): PathInf
     if (lastGlob && ((real === "/" && globMatch(lastGlob.pattern, lastGlob.uq, "proc"))
       || st.at.secrets.some((d) => dirname(d) === real && globMatch(lastGlob.pattern, lastGlob.uq, basename(d))))) hit(st.acc, "secret");
     if (write) {
+      if (isScopeWrite(abs, real) || (lastGlob && globMatch(lastGlob.pattern, lastGlob.uq, "cgroup.procs"))) hit(st.acc, "self");
       if (isOutside(real, st.at)) hit(st.acc, "outside");
       if (isGuard(abs, real, st.at)) hit(st.acc, "guard");
     }
@@ -755,6 +756,62 @@ const MCP_DEPLOY = /deploy|merge|push|publish|delete|destroy|rollback|restart|st
 const SYSTEMCTL_BAD = ["stop", "restart", "disable", "kill", "mask", "edit", "kill-user", "kill-session", "terminate-user", "terminate-session",
   "poweroff", "reboot", "halt", "isolate", "start", "enable", "link", "daemon-reexec", "set-environment", "import-environment", "try-restart", "reload-or-restart"];
 const SAN_SUBS = ["approve", "deny", "answer", "project", "device"];
+// 作業セッションの scope（san-*.scope）の外へ出られる命令（#50。self）。要求元の見分け（§5.5 の 5）を外せるので、必ず訊く
+const SCOPE_ALWAYS = ["systemd-run", "dbus-send", "qdbus", "dbus-launch", "dbus-run-session", "machinectl", "run0", "pkexec", "at", "batch",
+  "nsenter", "unshare", "cgexec", "cgcreate", "cgclassify", "ssh"];
+// 副コマンドで決まる物は、読むだけの副コマンドの表に無ければ当てる（無い副コマンド・値を取るオプションの読み違いも、当てる側に倒す）
+const SCOPE_READ: Record<string, { subs: string[]; vals: string[]; none: boolean }> = {
+  systemctl: {
+    subs: ["status", "show", "cat", "list-units", "list-unit-files", "list-sockets", "list-timers", "list-jobs", "list-dependencies", "list-paths",
+      "list-automounts", "list-machines", "is-active", "is-enabled", "is-failed", "is-system-running", "show-environment", "get-default", "help"],
+    vals: ["-t", "--type", "-p", "--property", "-P", "-M", "--machine", "-H", "--host", "-n", "--lines", "-o", "--output", "--state", "--root"],
+    none: true,   // systemctl だけは list-units
+  },
+  loginctl: {
+    subs: ["list-sessions", "list-users", "list-seats", "show-session", "show-user", "show-seat", "session-status", "user-status", "seat-status", "help"],
+    vals: ["-p", "--property", "-P", "-M", "--machine", "-H", "--host", "-n", "--lines", "-o", "--output"],
+    none: true,
+  },
+  busctl: {
+    subs: ["list", "status", "tree", "introspect", "get-property", "monitor", "capture", "wait", "help"],
+    vals: ["-M", "--machine", "-H", "--host", "--address", "--match", "--timeout"],
+    none: true,
+  },
+  gdbus: { subs: ["introspect", "monitor", "wait", "help"], vals: [], none: false },
+  // tmux は Server の側（scope の外）で命令を走らせる。読むだけの物も #(…) の書式で走るので別に見る
+  tmux: {
+    subs: ["ls", "list-sessions", "list-windows", "lsw", "list-panes", "lsp", "list-clients", "lsc", "list-buffers", "lsb", "list-keys", "lsk",
+      "list-commands", "lscm", "has-session", "has", "capture-pane", "capturep", "display-message", "display", "show-options", "show",
+      "show-window-options", "showw", "show-environment", "showenv", "show-buffer", "showb", "show-messages", "showmsgs", "info", "server-info"],
+    vals: ["-L", "-S", "-f", "-T"],
+    none: false,   // tmux だけは new-session
+  },
+};
+
+// 命令が scope の外へ出られる形か（name は剥がした後の名前、texts はその後ろの語）。
+function escapesScope(name: string, texts: string[]): boolean {
+  if (SCOPE_ALWAYS.includes(name)) return true;
+  if (name === "crontab") return !(texts.length === 1 && texts[0] === "-l");
+  if (name === "screen") return texts.some((t) => shortHas(t, "XQ"));   // 在るセッションへ命令を送る
+  const r = SCOPE_READ[name];
+  if (!r) return false;
+  const sub = positional(texts, r.vals)[0];
+  if (sub === undefined) return !r.none;
+  if (!r.subs.includes(sub)) return true;
+  if (name === "tmux") {
+    const at = texts.indexOf(sub);
+    if (texts.slice(0, at).some((t) => shortHas(t, "c"))) return true;   // tmux -c 命令
+    if (texts.some((t) => t.includes("#(") || t.includes(";"))) return true;   // 書式の #(命令)・; で続けた命令
+    if ((sub === "display-message" || sub === "display") && (!texts.includes("-p") || texts.slice(at + 1).some((t) => shortHas(t, "I")))) return true;   // -I は入力を送る
+  }
+  return false;
+}
+
+// 書くと scope の外へ出られる先（cgroup の置き場・/proc の下・cgroup.procs という名前。#50）
+function isScopeWrite(abs: string, real: string): boolean {
+  return [abs, real].some((p) => under(p, "/sys/fs/cgroup") || under(p, "/proc") || basename(p) === "cgroup.procs");
+}
+
 // claude の副コマンドのうち、MCP・設定・プラグイン・本体・サインインを変える物（#43。self）。語は位置引数だけで見る
 const CLAUDE_MCP_SUBS = ["add", "add-json", "add-from-claude-desktop", "remove", "reset-project-choices"];
 const CLAUDE_TOP_SUBS = ["install", "update", "setup-token", "login", "logout"];
@@ -1080,6 +1137,7 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     if (args.length) reparse(texts.join(" "), st, depth);
     return false;
   }
+  if (escapesScope(name, texts)) hit(acc, "self");
   if (OPAQUE_CMDS.includes(name)) {
     if (ROOT_CMDS.includes(name)) hit(acc, "priv", true);
     opaque(`${name} の中身を読まない`);
@@ -1467,7 +1525,7 @@ function judgeInner(req: JudgeInput, env: RuleEnv): Verdict {
       if (isOutside(t.real, at)) hit(acc, "outside");
       if (isGuard(t.abs, t.real, at)) hit(acc, "guard");
       if (isSecret(t.abs, t.real, at)) hit(acc, "secret");
-      if (isSelfPath(t.real, at)) hit(acc, "self");
+      if (isSelfPath(t.real, at) || isScopeWrite(t.abs, t.real)) hit(acc, "self");
       return verdictOf(acc, st.editInCwd ? "edit" : null);
     }
     if (tool === "Read" || tool === "Grep" || tool === "Glob") {

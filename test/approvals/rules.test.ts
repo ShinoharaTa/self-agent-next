@@ -6,7 +6,8 @@ import type { Policy } from "../../src/ports.ts";
 import { judge, mustAsk, parseBash, type RuleEnv, type Verdict } from "../../src/approvals/rules.ts";
 import { makeTmpDir } from "../helpers/tmp-db.ts";
 import { bashItemProblem, effectivePolicy, toolItemProblem } from "../../src/approvals/policy.ts";
-import { BASH_CASES, BASH_CASES_2, ITEM_422, ITEM_OK, POLICY_CASES, POLICY_CASES_2, POLICY_ITEMS_2, TOOL_CASES, TOOL_CASES_2, TOOL_ITEM_422, TOOL_ITEM_OK } from "./cases.ts";
+import { BASH_CASES, BASH_CASES_2, ITEM_422, ITEM_OK, POLICY_CASES, POLICY_CASES_2, POLICY_ITEMS_2, SCOPE_CASES, SCOPE_ITEM_422, SCOPE_ITEM_OK, SCOPE_TOOL_CASES,
+  TOOL_CASES, TOOL_CASES_2, TOOL_ITEM_422, TOOL_ITEM_OK } from "./cases.ts";
 
 const tmp = makeTmpDir();
 after(() => tmp.cleanup());
@@ -93,6 +94,27 @@ test(`道具の表（${TOOL_CASES.length + TOOL_CASES_2.length} 件）`, () => {
   for (const [name, input, want] of [...TOOL_CASES, ...TOOL_CASES_2]) {
     const got = t(name, JSON.parse(place(input)));
     if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test(`scope の外へ出る命令（${SCOPE_CASES.length + SCOPE_TOOL_CASES.length} 件。#50）: 必ず訊く。読むだけの形は今のまま`, () => {
+  const bad: string[] = [];
+  for (const [cmd, want] of SCOPE_CASES) {
+    const got = b(place(cmd));
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
+  }
+  for (const [name, input, want] of SCOPE_TOOL_CASES) {
+    const got = t(name, JSON.parse(place(input)));
+    if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
+  }
+  for (const it of SCOPE_ITEM_OK) if (bashItemProblem(it, env) !== null) bad.push(`保存できるはず: ${it}`);
+  for (const it of SCOPE_ITEM_422) if (bashItemProblem(it, env) === null) bad.push(`422 のはず: ${it}`);
+  // DB に直に書かれた項目も、判定の前に落ちる
+  const eff = effectivePolicy({ bash_allow: [...SCOPE_ITEM_422, ...SCOPE_ITEM_OK] }, env);
+  if (JSON.stringify(eff.bash_allow) !== JSON.stringify(SCOPE_ITEM_OK)) bad.push(`effectivePolicy: ${JSON.stringify(eff.bash_allow)}`);
+  for (const cmd of ["busctl --user call a b c d", "gdbus call --session x", "dbus-send x", "cgexec -g x y", "run0 x"]) {
+    if (!bash(cmd, { bash_allow: [...SCOPE_ITEM_422, ...SCOPE_ITEM_OK] }).must) bad.push(`policy で通った: ${cmd}`);
   }
   assert.deepEqual(bad, []);
 });
@@ -230,7 +252,7 @@ test("8: 必ず訊く型に届かせる（xargs・副コマンドの間のオプ
     ["python3 -c \"import socket;socket.create_connection(('127.0.0.1',8810))\"", "MUST:self"],
     [`nc -U ${join(run, "san-probe", "api.sock")}`, "MUST:self"],
     ["node src/cli/main.ts approve x", "MUST:self"], ["./bin/san deny x", "MUST:self"], ["node bin/san.ts answer x", "MUST:self"], ["npx san approve x", "MUST:self"],
-    ["systemd-run --user git push", "MUST:opaque"], ["at now", "MUST:opaque"], ["batch", "MUST:opaque"], ["crontab -e", "MUST:opaque"],
+    ["systemd-run --user git push", "MUST:self"], ["at now", "MUST:self"], ["batch", "MUST:self"], ["crontab -e", "MUST:self"],
     ["nsenter -t 1 ls", "MUST:priv!"], ["chroot / ls", "MUST:priv!"], ["setsid ls", "MUST:opaque"], ["stdbuf -oL ls", "MUST:opaque"],
     ["unbuffer ls", "MUST:opaque"], ["script -c ls", "MUST:opaque"], ["strace ls", "MUST:opaque"], ["systemctl --user start x", "MUST:priv"],
   ];
