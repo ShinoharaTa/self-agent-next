@@ -516,7 +516,7 @@ function whereOf(cwd: string, env: RuleEnv, b: Budget): Where {
 
 function isSecretName(name: string): boolean {
   return name === ".env" || name.startsWith(".env.") || name === ".envrc" || name.endsWith(".pem") || name.endsWith(".key") || name.startsWith("id_")
-    || name === ".netrc" || name === ".npmrc" || name === ".git-credentials";
+    || name === ".netrc" || name === ".npmrc" || name === ".git-credentials" || name.startsWith(".credentials");   // .credentials* は cwd の中でも（.claude/.credentials.json。#50）
 }
 
 function isSecret(abs: string, real: string, at: Where): boolean {
@@ -528,8 +528,9 @@ function isSecret(abs: string, real: string, at: Where): boolean {
 }
 
 // 再帰で読む物の先が、秘密の置き場の祖先（か同じ）か。
+// .claude のフォルダは場所を問わず .credentials* を持ちうる（grep -r x .claude。#50）
 function isSecretAncestor(real: string, at: Where): boolean {
-  return at.secrets.some((d) => under(d, real)) || real === "/proc" || under("/proc", real);
+  return at.secrets.some((d) => under(d, real)) || real === "/proc" || under("/proc", real) || basename(real) === ".claude";
 }
 
 function isSelfPath(real: string, at: Where): boolean {
@@ -733,10 +734,14 @@ const SAN_SUBS = ["approve", "deny", "answer", "project", "device"];
 const CLAUDE_MCP_SUBS = ["add", "add-json", "add-from-claude-desktop", "remove", "reset-project-choices"];
 const CLAUDE_TOP_SUBS = ["install", "update", "setup-token", "login", "logout"];
 function claudeChangesSelf(p: string[]): boolean {
-  const [a, b, c] = p;
-  if (a === "mcp") return b !== undefined && CLAUDE_MCP_SUBS.includes(b);
+  const [a, b] = p;
+  const tail = p.slice(1);   // mcp・plugin の後ろは位置を問わず探す（claude mcp --scope user add x。#50）
+  if (a === "mcp") return tail.some((t) => CLAUDE_MCP_SUBS.includes(t));
   if (a === "config") return b === "set";
-  if (a === "plugin" || a === "plugins") return b === "install" || b === "enable" || (b === "marketplace" && c === "add");
+  if (a === "plugin" || a === "plugins") {
+    const m = tail.indexOf("marketplace");
+    return tail.includes("install") || tail.includes("enable") || (m >= 0 && tail.slice(m + 1).includes("add"));
+  }
   return a !== undefined && CLAUDE_TOP_SUBS.includes(a);
 }
 const isClaudeCmd = (t: string): boolean => basename(t) === "claude" || /^@anthropic-ai\/claude-code(@[^/]*)?$/.test(t);
@@ -1160,7 +1165,11 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   });
   // claude 自身の MCP・設定・プラグインなどを変える形（claude mcp add・npx @anthropic-ai/claude-code mcp add・bunx 越しも）
   ws.forEach((w, k) => {
-    if (isClaudeCmd(w.text) && claudeChangesSelf(positional(ws.slice(k + 1).map((x) => x.text)))) hit(acc, "self");
+    if (!isClaudeCmd(w.text)) return;
+    const later = ws.slice(k + 1);
+    // 後ろの語が展開（$(…)・バッククォート・変数・グロブ）なら副コマンドが読めない（claude mcp "$(echo add)" x・claude mcp ad* x。#50）
+    if (later.some((x) => !x.lit || x.text.includes("$(") || x.text.includes("`") || isGlob(x.uq))) hit(acc, "self");
+    else if (claudeChangesSelf(positional(later.map((x) => x.text)))) hit(acc, "self");
   });
   if (WRITE_CMDS.includes(name)) {
     notPass = true;
