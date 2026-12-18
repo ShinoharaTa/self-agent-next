@@ -782,6 +782,7 @@ type State = {
   items: string[][];                  // policy.bash_allow を読んだ物
   editInCwd: boolean;
   words: number;
+  netSeen: boolean;                   // 通信する命令が在った（命令の列に Discord のホストも在れば self）
   chain: string[];                    // | で繋がった前の区切りの語（通信する命令・解釈系へ流す形の Discord の検査）
 };
 
@@ -971,6 +972,24 @@ function isDiscordUrl(url: string): boolean {
     return touchesDiscord(url);
   }
 }
+// Discord のホストを見ない命令（読むだけ）と、git・gh の本文の引数（PR #74 のレビュー）。ほかの命令は語の全部を見る
+const DISCORD_SKIP_CMDS = ["grep", "egrep", "fgrep", "rg", "ls", "cat", "echo", "printf", "head", "tail", "wc"];
+const GIT_READ_SUBS = ["log", "grep", "show", "diff"];
+const BODY_OPTS = ["-m", "--message", "--body", "-b", "--title", "-t", "--notes", "-n"];
+function discordWords(name: string, texts: string[], segTexts: string[]): string[] {
+  if (DISCORD_SKIP_CMDS.includes(name)) return segTexts.filter((t) => !texts.includes(t));   // 包みの語・リダイレクトの先は見る
+  if (name === "git" && GIT_READ_SUBS.includes(positional(texts, ["-C", "-c", "--git-dir", "--work-tree", "--namespace"])[0] ?? "")) return [];
+  if (name !== "git" && name !== "gh") return segTexts;
+  const out: string[] = [];
+  for (let i = 0; i < texts.length; i++) {
+    const t = texts[i]!;
+    if (BODY_OPTS.includes(t)) { i++; continue; }
+    if (BODY_OPTS.some((o) => o.startsWith("--") && t.startsWith(`${o}=`))) continue;
+    if (/^-m./.test(t)) continue;   // git commit -mmsg
+    out.push(t);
+  }
+  return out;
+}
 // 通信する命令（引数に Discord のホストが在れば self）・解釈系（語の全部と、渡す本文）
 const NET_CMDS = ["curl", "wget", "http", "https", "xh", "xhs", "nc", "ncat", "netcat", "socat", "ssh", "scp", "sftp", "websocat", "wscat", "telnet", "openssl",
   "aria2c", "lftp", "ftp"];
@@ -1004,8 +1023,14 @@ function mcpRemoteDestroy(tool: string): boolean {
 }
 // MCP の入力: 最上位の文字列の値が語の一覧と一致（{action:"delete"}）・HTTP の方法の鍵が DELETE
 const METHOD_KEYS = ["method", "http_method", "httpmethod", "verb", "request_method"];
+const ACTION_KEYS = ["action", "operation", "op", "method", "command"];
 function mcpInputRemoteDestroy(input: Record<string, unknown>, all: { key: string; value: string }[]): boolean {
-  if (Object.values(input).some((v) => typeof v === "string" && REMOTE_DESTROY_WORDS.includes(v.trim().toLowerCase()))) return true;
+  const word = (v: unknown): boolean => typeof v === "string" && REMOTE_DESTROY_WORDS.includes(v.trim().toLowerCase());
+  if (Object.values(input).some(word)) return true;
+  // 2 段目は action などの鍵だけ（{params:{action:"delete"}}）
+  for (const v of Object.values(input)) {
+    if (v && typeof v === "object" && !Array.isArray(v) && Object.entries(v).some(([k, x]) => ACTION_KEYS.includes(k.toLowerCase()) && word(x))) return true;
+  }
   return all.some(({ key, value }) => METHOD_KEYS.includes(key.toLowerCase()) && value.trim().toUpperCase() === "DELETE");
 }
 
@@ -1153,6 +1178,7 @@ function runnerInner(name: string, texts: string[]): string[] | null {
   };
   skip();
   if (name === "npx" || name === "bunx" || name === "uvx") { /* 次の語が命令 */ }
+  else if (name === "bun") { if (texts[i] !== "x") return null; i++; skip(); }
   else if (name === "pipx") { if (texts[i] !== "run") return null; i++; skip(); }
   else if (name === "npm") { if (texts[i] !== "exec" && texts[i] !== "x") return null; i++; skip(); }
   else if (name === "pnpm" || name === "yarn") { if (texts[i] === "exec" || texts[i] === "dlx") { i++; skip(); } }
@@ -1668,9 +1694,11 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   const args = ws.slice(1);
   const texts = args.map((w) => w.text);
   const nonLit = args.some((w) => !w.lit && !(isAssign(w) && TAINT_CMDS.includes(name)));
-  // Discord へ直に送る道（discord.md §3.2・§4）: 通信する命令の引数・解釈系とシェルの語と本文（-c・-e・ヒアドキュメント）・| でそれらへ流す前の語
-  if ((NET_CMDS.includes(name) || INTERP_CMDS.includes(name) || SHELLS.includes(name) || name === "eval" || (name === "gh" && texts.includes("api")))
-    && [...segTexts, ...prevChain].some(touchesDiscord)) hit(acc, "self");
+  // Discord へ直に送る道（discord.md §3.2・§4）: 外す命令（読むだけの命令・git の読む副コマンド・git と gh の本文）を除く命令の語と本文。
+  // 通信する命令・解釈系・シェルへ | で流す前の語も
+  if (NET_CMDS.includes(name) || (name === "gh" && texts.includes("api"))) st.netSeen = true;
+  if (discordWords(name, texts, segTexts).some(touchesDiscord)) hit(acc, "self");
+  if ((NET_CMDS.includes(name) || INTERP_CMDS.includes(name) || SHELLS.includes(name) || name === "eval") && prevChain.some(touchesDiscord)) hit(acc, "self");
   // 解釈系・シェル・eval の語と本文（-c・-e・ヒアドキュメント）で cgroup・/proc・systemd・san の置き場・口の unit に触れる形
   if ((INTERP_CMDS.includes(name) || SHELLS.includes(name) || name === "eval") && segTexts.some((x) => selfInBody(x, st.at))) hit(acc, "self");
   // 外のサービスの削除（表の命令と、パッケージを走らせる包みの中の命令）
@@ -1979,12 +2007,14 @@ function analyzeBash(command: string, st: State): boolean {
   let all = true;
   let any = false;
   st.chain = [];
+  st.netSeen = false;
   try {
     if (command.length > MAX_COMMAND) opaque("命令が長い");
     for (const seg of parseBash(command, 0, st.vars)) {
       any = true;
       if (!analyzeSeg(seg, st, 0)) all = false;
     }
+    if (st.netSeen && touchesDiscord(command)) hit(st.acc, "self");   // 列のどこかの Discord のホストを通信する命令へ渡しうる（echo … > u; curl $(cat u)）
   } catch (e) {
     if (!(e instanceof Opaque)) throw e;
     hit(st.acc, "opaque");
@@ -2006,6 +2036,28 @@ export function isBlanketTool(name: string): boolean {
 const SECRET_TOKENS = [".env", ".ssh", ".gnupg", ".aws", ".netrc", ".npmrc", ".git-credentials", ".docker", ".kube", ".config/gh", ".codex", ".credentials", "id_", ".pem", ".key", "environ"];
 // mcp の道具の入力で、命令を受けていそうな鍵
 const COMMAND_KEYS = ["command", "cmd", "script", "shell", "bash", "exec", "cli_command", "command_line", "commandline"];
+// 値が配列の命令（{args:["aws","s3","rb",…]}・{command:"aws",args:[…]}）を語の並びにする。入れ子も（深さは MAX_INPUT_DEPTH まで）
+const ARGS_KEYS = ["args", "argv", "arguments", "command", "cmd"];
+function commandArrays(v: unknown, d = 0): string[][] {
+  if (d > MAX_INPUT_DEPTH || !v || typeof v !== "object") return [];
+  const out: string[][] = [];
+  const strs = (x: unknown): x is string[] => Array.isArray(x) && x.length > 0 && x.every((y) => typeof y === "string");
+  if (Array.isArray(v)) {
+    if (strs(v) && TABLE_CMD_HEAD.test(v[0]!)) out.push(v);
+    for (const x of v) out.push(...commandArrays(x, d + 1));
+    return out;
+  }
+  const o = v as Record<string, unknown>;
+  for (const [k, x] of Object.entries(o)) {
+    if (strs(x) && ARGS_KEYS.includes(k.toLowerCase())) {
+      const head = typeof o.command === "string" ? o.command : typeof o.cmd === "string" ? o.cmd : null;
+      out.push(head !== null && k.toLowerCase() !== "command" && k.toLowerCase() !== "cmd" ? [head, ...x] : x);
+    }
+    out.push(...commandArrays(x, d + 1));
+  }
+  return out;
+}
+const shQuote = (t: string): string => `'${t.replace(/'/g, "'\\''")}'`;
 // 値が表の命令（remote_destroy の CLI）で始まる物も命令として読む（{cli_command} 以外の鍵で渡す道具）
 const TABLE_CMD_HEAD = new RegExp(`^\\s*(\\S*/)?(${REMOTE_CMDS.map((n) => n.replace(/[-.]/g, "\\$&")).join("|")})(\\s|$)`);
 
@@ -2088,7 +2140,7 @@ function judgeInner(req: JudgeInput, env: RuleEnv): Verdict {
   const policy = req.policy && typeof req.policy === "object" ? req.policy : {};
   const items = (Array.isArray(policy.bash_allow) ? policy.bash_allow : [])
     .map((x) => (typeof x === "string" ? policyWords(x) : null)).filter((x): x is string[] => x !== null && itemShapeProblem(x) === null);
-  const st: State = { at, acc, dirs: [at.cwd], cdSeen: false, vars: { PWD: at.cwd, HOME: env.home }, items, editInCwd: policy.edit_in_cwd !== false, words: 0, chain: [] };
+  const st: State = { at, acc, dirs: [at.cwd], cdSeen: false, vars: { PWD: at.cwd, HOME: env.home }, items, editInCwd: policy.edit_in_cwd !== false, words: 0, netSeen: false, chain: [] };
   const tool = req.tool;
   const input = req.input ?? {};
   const toolsAllow = (Array.isArray(policy.tools_allow) ? policy.tools_allow : []).filter((t) => typeof t === "string" && !isBlanketTool(t));
@@ -2138,6 +2190,7 @@ function judgeInner(req: JudgeInput, env: RuleEnv): Verdict {
         if (touchesDiscord(value)) hit(acc, "self");   // 入力の URL・本文の全部（入れ子も）
         if (COMMAND_KEYS.includes(key.toLowerCase()) || TABLE_CMD_HEAD.test(value)) analyzeBash(value, st);
       }
+      for (const words of commandArrays(input)) analyzeBash(words.map(shQuote).join(" "), st);
     }
   } catch (e) {
     if (!(e instanceof Opaque)) throw e;

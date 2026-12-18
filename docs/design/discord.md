@@ -169,7 +169,7 @@ Claude · N100 [APP]  16:46  結論: … ／ あなたがやる事: … ／ 確�
 | 型 | 当たる物 | PIN |
 |---|---|---|
 | 危険の印（今のまま【確: m1 §5.3・#50】） | 強制 push・再帰の削除・`reset --hard`・`git clean -f`・`DROP`・`sudo`・自動で実行される置き場への書き込み | 要る |
-| `self`（今のまま + 足し） | san の設定・台帳・ソケット・`san approve` の類・自分の待ち受けへの `curl`・`claude mcp add` の類。足し（D5a）: 通信する命令・解釈系とシェルの本文・それらへ `|` で流す前の語・WebFetch の URL・MCP の入力に Discord のホスト（下）か、その下位（`ptb.` `canary.` `gateway.` を含む）が在る（読むだけの命令と `git` `gh` の本文は当てない。m1 §5.3 の `self` の行）・`systemd-run`・`systemctl --user` の `start` `enable` `link` `set-property`・`busctl` `dbus-send` `gdbus`（unit 名の偽りと scope の外への道） | — |
+| `self`（今のまま + 足し） | san の設定・台帳・ソケット・`san approve` の類・自分の待ち受けへの `curl`・`claude mcp add` の類。足し（D5a）: 外す命令（読むだけの命令・`git` の読む副コマンド・`git` `gh` の本文）を除く命令の語・解釈系とシェルの本文・それらへ `|` で流す前の語・WebFetch の URL・MCP の入力に Discord のホスト（下）か、その下位（`ptb.` `canary.` `gateway.` を含む）が在る（読むだけの命令と `git` `gh` の本文は当てない。m1 §5.3 の `self` の行）・`systemd-run`・`systemctl --user` の `start` `enable` `link` `set-property`・`busctl` `dbus-send` `gdbus`（unit 名の偽りと scope の外への道） | — |
 | **`remote_destroy`（新しい型）** | 下の表 | 危険の印も付く物だけ |
 | `secret`（今のまま。K15） | 今の `secret` の型のまま（m1 §5.3【確】）: Read・Grep・Glob の先と Bash の語の先が `~/.ssh` `~/.gnupg` `~/.aws` `~/.config/gh` `~/.claude/.credentials*` `~/.claude.json`・履歴・`/proc`・Server の置き場の下、または名前が `.env` `.env.*` `.envrc` `*.pem` `*.key` `id_*` `.credentials*`。グロブと再帰の読み方も今のまま | 要らない（危険の印が重なる時だけ） |
 
@@ -229,7 +229,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 | 流す物 | 開始（頼んだ人・原文）／道具の要約（30 秒ごとに 1 通・15 行まで・「ほか N 件」）／分類器が止めた件／承認待ちの 1 行／秘密の置き場を読んだ 1 行（§3.2）／要約の囲い／終わり・誤り・中断・枠待ち。**道具の出力・ファイルの中身・途中の返事の全文は流さない** |
 | 鳴らさない | 全部 `SUPPRESS_NOTIFICATIONS`・`allowed_mentions` は空。鳴るのは `#右腕` だけ |
 | 数と置き場 | プロジェクトの channel ごとに 1 つ。URL は口の DB。口の DB と口のトークンは Server の置き場の下で、今の `secret` と `self` の両方の型に当たる【推: m1 §5.3】。K15 で、どちらの型でもカードになる。ログに出さない |
-| Discord へ直に送る道 | 通信する命令・解釈系の語と本文・WebFetch の URL・MCP の入力に Discord のホスト（§3.2 の一覧）が在れば `self` でカード（D5a）。`python3 -c` などの中で置き場を読む・Discord に繋ぐ形は型では見えない → `hard_deny` の (1)(3)（§3.5）が 2 枚目 |
+| Discord へ直に送る道 | 外す命令を除く命令の語・解釈系の本文・WebFetch の URL・MCP の入力に Discord のホスト（§3.2 の一覧）が在れば `self` でカード（D5a）。`python3 -c` などの中で置き場を読む・Discord に繋ぐ形は型では見えない → `hard_deny` の (1)(3)（§3.5）が 2 枚目 |
 | 誰が作るか | Bot が channel・スレッド・webhook を作る（トークンを持つのは口だけ。§6）。権限は **category `san` の上書きだけ**で渡す（channel の管理・webhook の管理・スレッドの作成・書く）。サーバー全体の権限は足さない【未: 上書きだけで足りるか。D6 の最初に】 |
 | ほかの人・Bot | category を非公開に（@everyone に見せない。オーナーと右腕の Bot だけ）。ほかの Bot の役割にも見せない |
 | rate limit | webhook ごと・Bot とは別枠【推】。足すだけで編集しないので、30 秒に 1 通で収まる |
