@@ -22,7 +22,7 @@ import { scopeCommand, type ScopeLimits } from "../../os/scope.ts";
 import type { Answer, Effort, Event, Probe, Question, Runtime, TurnSpec, Usage } from "../types.ts";
 import { classify, type TurnFacts } from "./classify.ts";
 import { childEnv, scrubKeys } from "./env.ts";
-import { readUserMcp, UNREADABLE_TEXT, userMcpPath, type UserMcp } from "./mcp-user.ts";
+import { mcpNotices, readUserMcp, userMcpPath, type UserMcp } from "./mcp-user.ts";
 import { execProbe, probeClaude, type ProbeExec } from "./probe.ts";
 import { guardSettingsEnv, settingsFiles } from "./settings-guard.ts";
 
@@ -355,10 +355,9 @@ export class ClaudeRuntime implements Runtime {
         chan.close();
         return;
       }
-      // §5.7: user 範囲の MCP をターンごとに読み直す。読めなければ空で起こす。Event に警告の種類が無い（§3.1）ので、理由と数を記録に出す（中身は書かない）
+      // §5.7: user 範囲の MCP をターンごとに読み直す。読めなければ空で起こす。理由の種類と数を notice の Event にする（中身は書かない。#50）
       const mcp = await readUserMcp(userMcpPath(this.#parentEnv));
-      if (mcp.state !== "ok" && mcp.state !== "absent") this.#log(`claude: user 範囲の MCP の設定を読めなかったので、MCP 無しで起こした（理由: ${UNREADABLE_TEXT[mcp.state]}）`);
-      else if (mcp.dropped) this.#log(`claude: user 範囲の MCP の設定のうち ${mcp.dropped} 個は名前・型・形が違う・数の上限を超えるので渡さない`);
+      for (const ev of mcpNotices(mcp)) chan.push(ev);
       for await (const m of this.#query({ prompt: spec.prompt, options: this.#options(spec, t, chan, env, guard, mcp) })) {
         if (seen.length < 40) seen.push(m.type === "system" || m.type === "result" ? `${m.type}/${m.subtype}` : m.type);
         // 読み飛ばした後に、こちらの発言の処理が進んだ印（assistant・user・result・部分の出力）が来たら見張りを外す。system の知らせでは外さない

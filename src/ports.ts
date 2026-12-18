@@ -1,5 +1,5 @@
 // issue をまたぐ口（docs/design/m1-core.md §3.2）。型だけで、実行時の文を持たない。#18 以降はこの型にだけ依る。
-import type { Answer, Event, RuntimeId } from "./runtime/types.ts";
+import type { Answer, Event, McpDegraded, RuntimeId } from "./runtime/types.ts";
 
 export interface Clock { now(): number; setTimeout(fn: () => void, ms: number): () => void }   // 戻り値は取り消し。本物は lib/clock.ts（#17）
 export interface Scopes {                       // 実装は os/scope.ts（#18）。core（#19）は引数で受け、テストでは偽を渡す
@@ -29,5 +29,6 @@ export type BusEvent =                          // プロセス内の出来事�
   | { type: "turn.ended"; turnId: string; sessionId: string; status: string }   // done・failed・stopped・interrupted・quota_wait・retried
   | { type: "approval"; approvalId: string }                                    // 出来た・決まった
   | { type: "notice.created"; noticeId: string } | { type: "notice.handled"; noticeId: string }
-  | { type: "quota"; runtime: RuntimeId; account: string; window: string };
+  | { type: "quota"; runtime: RuntimeId; account: string; window: string }
+  | { type: "mcp_degraded"; reason: McpDegraded; sessionId: string; turnId: string };   // MCP 無し・一部を落として起こした。同じ理由で起動中に 1 回だけ。後の段（Discord）で知らせに繋ぐ（#50）。今は聞き手が無い
 export interface Bus { emit(e: BusEvent): void; on(fn: (e: BusEvent) => void): () => void }   // 実装は core/bus.ts（#19）

@@ -2,7 +2,9 @@
 // アダプタは常に strictMcpConfig: true で起こすので、起きるのはここで渡した物だけ（プロジェクトの .mcp.json・local 範囲・プラグイン・エージェント定義の物は起きない）。
 // 渡すのは ${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json の直下の mcpServers（user 範囲）だけ。projects[…] と cwd の下は読まない。
 // ファイルが無い・読めない・JSON でない・形が違う → 空で起こす（断らない）。中身（env・headers・URL・命令の引数）は文に入れない。
+// 読めない・一部を落とした時は、理由の種類と数だけの notice の Event にする（#50。行と知らせは core が出す）。
 import type { McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
+import type { Event, McpDegraded } from "../types.ts";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -20,9 +22,9 @@ export type UserMcp = {
   servers: Record<string, McpServerConfig>;   // 名前 → 設定（原型の無い入れ物）
   state: "ok" | "absent" | Unreadable;         // too-big・not-json（mcpServers がオブジェクトでないのを含む）・not-file・unreadable は空で起こす
   dropped: number;                             // 名前・型・形が違う・数の上限を超えて落とした項目の数
+  droppedBy: Record<Dropped, number>;          // 上の内訳（名前が決まりに合わない → 型・形が違う → 数の上限、の順に 1 つへ数える）
 };
-
-export const UNREADABLE_TEXT: Record<Unreadable, string> = { "too-big": "大きすぎる", "not-json": "JSON でない", "not-file": "通常ファイルでない", unreadable: "読めない" };
+type Dropped = Extract<McpDegraded, "bad-name" | "bad-shape" | "too-many">;
 
 // 相対の CLAUDE_CONFIG_DIR は使わず、home に倒す（cwd の下を読まない）
 export function userMcpPath(parentEnv: Record<string, string | undefined>, home: string = homedir()): string {
@@ -70,26 +72,40 @@ function readOnce(path: string): Parsed {
 
 export async function readUserMcp(path: string): Promise<UserMcp> {
   const servers: Record<string, McpServerConfig> = Object.create(null);
+  const droppedBy: Record<Dropped, number> = { "bad-name": 0, "bad-shape": 0, "too-many": 0 };
+  const empty = (state: UserMcp["state"]): UserMcp => ({ servers, state, dropped: 0, droppedBy });
   let r = readOnce(path);
   if (typeof r === "object" && "why" in r && r.why === "not-json") {
     await sleep(RETRY_MS);
     r = readOnce(path);
   }
-  if (r === "absent") return { servers, state: "absent", dropped: 0 };
-  if ("why" in r) return { servers, state: r.why, dropped: 0 };
+  if (r === "absent") return empty("absent");
+  if ("why" in r) return empty(r.why);
   const top = r.top;
-  if (!isRecord(top)) return { servers, state: "not-json", dropped: 0 };
-  if (!Object.hasOwn(top, "mcpServers")) return { servers, state: "ok", dropped: 0 };
+  if (!isRecord(top)) return empty("not-json");
+  if (!Object.hasOwn(top, "mcpServers")) return empty("ok");
   const list = top.mcpServers;
-  if (!isRecord(list)) return { servers, state: "not-json", dropped: 0 };
+  if (!isRecord(list)) return empty("not-json");
   let dropped = 0;
   let kept = 0;
   for (const name of Object.keys(list)) {
     const v = list[name];
-    if (kept < MAX_SERVERS && NAME.test(name) && valid(v)) {
-      servers[name] = v;
+    const why: Dropped | null = !NAME.test(name) ? "bad-name" : !valid(v) ? "bad-shape" : kept >= MAX_SERVERS ? "too-many" : null;
+    if (why === null) {
+      servers[name] = v as McpServerConfig;
       kept++;
-    } else dropped++;
+    } else {
+      droppedBy[why]++;
+      dropped++;
+    }
   }
-  return { servers, state: "ok", dropped };
+  return { servers, state: "ok", dropped, droppedBy };
+}
+
+// 読めない → 理由 1 つ（count は 0）。一部を落とした → 落とした理由ごとに 1 つ（count は数）。無い・正常 → 無し。名前・値は載せない
+export function mcpNotices(m: UserMcp): Extract<Event, { type: "notice" }>[] {
+  if (m.state === "absent") return [];
+  if (m.state !== "ok") return [{ type: "notice", kind: "mcp_degraded", reason: m.state, count: 0 }];
+  return (Object.keys(m.droppedBy) as Dropped[]).filter((k) => m.droppedBy[k] > 0)
+    .map((reason) => ({ type: "notice", kind: "mcp_degraded", reason, count: m.droppedBy[reason] }));
 }
