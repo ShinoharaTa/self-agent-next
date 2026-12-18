@@ -2,6 +2,7 @@
 // - 子は scope（os/scope.ts）の中で起こし、ターンがどう終わっても scope を 1 回止める（G1）
 // - 子の環境から API キーなどを落とし、SAN_TURN を足す（R4。env.ts）
 // - 設定ファイルの env は flag 層の settings.env で戻し、プロジェクトの helper が在れば起こさない（§5.5 の 6。settings-guard.ts）
+// - skill・slash command の本文の !`cmd` は窓口（PreToolUse・canUseTool）を通らずに走るので、常に止める（§5.5 の 7。外す口なし。m0-results.md「#50」）
 // - MCP は常に strictMcpConfig: true で、渡すのは user 範囲の物だけ（§5.7。mcp-user.ts。プロジェクトの .mcp.json などは起きない）
 // - forceAsk が true の呼び出しは、PreToolUse の呼び戻しで ask に倒し、canUseTool で permission_request にする
 //   （user の設定の allow に当たる物でも。§5.5 の a。m0-results.md「#18 の最初の確認」）
@@ -295,7 +296,8 @@ export class ClaudeRuntime implements Runtime {
       cwd: spec.cwd,
       env,
       permissionMode: "default",
-      settings: { ...(this.#disableHooks ? { disableAllHooks: true } : {}), env: settingsEnv },
+      // §5.5 の 7: disableSkillShellExecution は設定・TurnSpec から外せない
+      settings: { ...(this.#disableHooks ? { disableAllHooks: true } : {}), disableSkillShellExecution: true, env: settingsEnv },
       settingsDelivery: "initialize",
       systemPrompt: { type: "preset", preset: "claude_code", append: this.#append },
       hooks: { PreToolUse: [{ hooks: [preToolUse], onFailure: "block" }] },
