@@ -5,7 +5,7 @@ import { isAbsolute, relative } from "node:path";
 import { newId } from "../lib/id.ts";
 import { isUnderClaudeDir } from "../paths.ts";
 import type { Ask, Gate, Policy, QuotaPolicy, Scopes, TurnControl } from "../ports.ts";
-import type { Answer, Effort, ErrorKind, Event, Runtime, RuntimeId, TurnSpec } from "../runtime/types.ts";
+import type { Answer, Effort, ErrorKind, Event, McpDegraded, Runtime, RuntimeId, TurnSpec } from "../runtime/types.ts";
 import { audit, type Actor } from "./audit.ts";
 import { cacheCheck, type CacheCheck } from "./fingerprint.ts";
 import { handleTurnNotices, openNotices } from "./notices.ts";
@@ -23,6 +23,18 @@ const STOPPED_TEXT = "止めました";
 const RESUMABLE = ["interrupted", "failed", "stopped"];
 const STOPPABLE = ["queued", "running", "waiting_approval", "quota_wait"];
 const NOTE_MAX = 200;
+// MCP の設定の notice の行（#50）。理由の種類と数だけ。パス・名前・値・URL は書かない
+const MCP_WHY: Record<McpDegraded, string> = {
+  "too-big": "大きすぎる", "not-json": "JSON でない", "not-file": "通常ファイルでない", unreadable: "読めない",
+  "bad-name": "名前が決まりに合わない", "bad-shape": "型・形が違う", "too-many": "数の上限を超える",
+};
+const MCP_DROPPED: McpDegraded[] = ["bad-name", "bad-shape", "too-many"];
+
+export function mcpLine(ev: Extract<Event, { type: "notice" }>): string {
+  return MCP_DROPPED.includes(ev.reason)
+    ? `MCP の ${ev.count} 個を渡さなかった（理由: ${MCP_WHY[ev.reason]}）`
+    : `MCP の設定を読めなかったので、MCP 無しで起こした（理由: ${MCP_WHY[ev.reason]}）`;
+}
 
 export type Display = "your_turn" | "running" | "quota_wait" | "failed" | "idle" | "offline";
 export type SessionView = {
@@ -114,6 +126,9 @@ export class Sessions implements TurnControl {
   readonly #runtimes: Map<string, Runtime>;
   readonly #queue: Queue;
   readonly #active = new Map<string, string>();   // 走らせているターン → プロジェクト。scope を止め終えるまで（台帳が終わっていても）同じ cwd を塞ぐ
+  // MCP の notice（#50）。行は、セッションの前のターンに無かった理由の時だけ。知らせ（BusEvent）は、この起動中に初めての理由の時だけ
+  readonly #mcpLast = new Map<string, Set<McpDegraded>>();   // セッション → MCP を読んだ最後のターンの理由
+  readonly #mcpNotified = new Set<McpDegraded>();
   #closed = false;
 
   constructor(deps: SessionsDeps) {
@@ -414,11 +429,16 @@ export class Sessions implements TurnControl {
     };
     let ended = false;
     let lastText = "";
+    const mcpPrev = this.#mcpLast.get(session.id) ?? new Set<McpDegraded>();
+    const mcpNow = new Set<McpDegraded>();
     const onEvent = (ev: Event): void => {
       if (ev.type === "result" || ev.type === "error") ended = true;
       if (!this.#live(turnId)) return;   // 止めた・終わった後に来た物は写さない（止めると終わりの競合は先に書いた方が勝つ）
       switch (ev.type) {
         case "started":
+          // 起きた = MCP を読み終えた。理由が無ければ直ったとみなし、覚えを消す（溜めない）
+          if (mcpNow.size > 0) this.#mcpLast.set(session.id, mcpNow);
+          else this.#mcpLast.delete(session.id);
           this.ctx.tx(() => {
             this.ctx.db.prepare("UPDATE sessions SET conversation_id = ? WHERE id = ?").run(ev.conversationId, session.id);
             this.ctx.emit({ type: "session", sessionId: session.id });
@@ -439,6 +459,16 @@ export class Sessions implements TurnControl {
           break;
         case "quota":
           this.#d.quota.seen(rt.id, ev);
+          break;
+        case "notice":
+          mcpNow.add(ev.reason);
+          this.#mcpLast.set(session.id, mcpNow);
+          if (!mcpPrev.has(ev.reason)) appendLine(this.ctx, session.id, turnId, "system", { text: mcpLine(ev) });
+          if (!this.#mcpNotified.has(ev.reason)) {
+            this.#mcpNotified.add(ev.reason);
+            console.error(`core: MCP の設定の知らせ（理由: ${ev.reason}・セッション ${session.id}）`);   // journal に残す。値は出さない
+            this.ctx.emit({ type: "mcp_degraded", reason: ev.reason, sessionId: session.id, turnId });
+          }
           break;
         case "result":
           applyTurn(this.ctx, this.#d.gate, { to: "done", turnId, set: { usage: JSON.stringify(ev.usage) }, notice: lastText ? clip(lastText) : "完了" });

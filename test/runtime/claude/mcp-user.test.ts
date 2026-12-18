@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { MAX_SERVERS, readUserMcp, userMcpPath } from "../../../src/runtime/claude/mcp-user.ts";
+import { MAX_SERVERS, mcpNotices, readUserMcp, userMcpPath } from "../../../src/runtime/claude/mcp-user.ts";
 import { makeTmpDir } from "../../helpers/tmp-db.ts";
 
 const tmp = makeTmpDir();
@@ -113,6 +113,7 @@ test("型が stdio・http・sse でない項目と、形の違う項目は落と
   }));
   assert.deepEqual(Object.keys(r.servers), ["ok"]);
   assert.equal(r.dropped, 18);
+  assert.deepEqual(r.droppedBy, { "bad-name": 3, "bad-shape": 15, "too-many": 0 });
 });
 
 test(`項目は ${MAX_SERVERS} 個まで。超えた分は落として数える`, async () => {
@@ -121,6 +122,7 @@ test(`項目は ${MAX_SERVERS} 個まで。超えた分は落として数える`
   const r = await readUserMcp(put({ mcpServers: many }));
   assert.equal(Object.keys(r.servers).length, MAX_SERVERS);
   assert.equal(r.dropped, 3);
+  assert.deepEqual(r.droppedBy, { "bad-name": 0, "bad-shape": 0, "too-many": 3 });
 });
 
 test("__proto__ のような名前でも壊れず普通の名前として渡る。入れ物は原型を持たない", async () => {
@@ -131,4 +133,17 @@ test("__proto__ のような名前でも壊れず普通の名前として渡る�
   assert.equal(r.dropped, 1);
   assert.equal(JSON.parse(JSON.stringify(r.servers))["__proto__"].command, "x");   // SDK が JSON にしても名前が残る
   assert.equal(({} as Record<string, unknown>).command, undefined);   // 原型が汚れていない
+});
+
+test("notice: 正常・無い → 無し。読めない → 理由 1 つで数は 0。一部を落とした → 理由ごとに数。名前・値は載せない", async () => {
+  assert.deepEqual(mcpNotices(await readUserMcp(put({ mcpServers: { a: stdio } }))), []);
+  assert.deepEqual(mcpNotices(await readUserMcp(put({ projects: {} }))), []);
+  assert.deepEqual(mcpNotices(await readUserMcp(put(undefined))), []);
+  assert.deepEqual(mcpNotices(await readUserMcp(put("{ \"mcpServers\": { secret-value"))), [{ type: "notice", kind: "mcp_degraded", reason: "not-json", count: 0 }]);
+  const mixed = mcpNotices(await readUserMcp(put({ mcpServers: { ok: stdio, "bad name": stdio, "secret.value": http, ws: { type: "ws", url: "wss://example.invalid" } } })));
+  assert.deepEqual(mixed, [
+    { type: "notice", kind: "mcp_degraded", reason: "bad-name", count: 2 },
+    { type: "notice", kind: "mcp_degraded", reason: "bad-shape", count: 1 },
+  ]);
+  for (const w of ["secret", "example", "bad name", '"ws"']) assert.ok(!JSON.stringify(mixed).includes(w), w);
 });
