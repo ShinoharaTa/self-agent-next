@@ -43,8 +43,8 @@ export class FakeGate implements Gate {
     this.#serverId = ctx.serverId;
   }
 
-  mustAsk(): boolean {
-    return false;
+  judge(): "ask" | "pass" {
+    return "pass";
   }
 
   ask(req: Ask): { pending: boolean; answer: Promise<Answer> } {

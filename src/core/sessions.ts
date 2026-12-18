@@ -382,7 +382,7 @@ export class Sessions implements TurnControl {
         conversationId: session.conversation_id,
         prompt: `${promptHead(turn.created_at, this.#d.timezone, turn.origin, turn.via)}\n${turn.prompt}`,
         env: { SAN_TURN: turnId }, unit: turn.unit!,
-        forceAsk: (tool, input) => this.#d.gate.mustAsk(project.path, tool, input),
+        judge: (tool, input) => this.#d.gate.judge(project.path, policy, tool, input),
       };
     } catch (e) {
       this.#failSafe(turnId, e);

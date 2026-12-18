@@ -113,7 +113,7 @@ if (a.via === "adapter") {
   const run = async (label: string, prompt: string, conversationId: string | null): Promise<string | null> => {
     const spec: TurnSpec = {
       turnId: `t${label}`, sessionId: "s", cwd, model: null, effort: null, conversationId, prompt, env: { SAN_TURN: label },
-      unit: `san-probe51-${stamp}-v${label.toLowerCase()}.scope`, forceAsk: () => false,
+      unit: `san-probe51-${stamp}-v${label.toLowerCase()}.scope`, judge: () => "pass",
     };
     let sid: string | null = null;
     for await (const e of rt.run(spec) as AsyncIterable<Event>) {
