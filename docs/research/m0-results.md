@@ -386,3 +386,28 @@ B で届いた並び（試し 1・2 とも同じ）:
 - 試し 2 でも `status=stopped`: SDK は読み手が反復を抜けた時点で子を止める。scope を遅らせても裏の仕事は自然には終わらない。どちらの止め方でも、resume した子が残っていた知らせを先に流す
 - `user_message_uuid` はどの result にも無い（発言を文字列で渡しているため）。見分けには使えない
 - 直し方（m1-core §3.3）: resume のターンで `origin.kind=task-notification` の result、または成功で `num_turns=0`・assistant の行がまだ無い result は読み飛ばし、次を待つ。次（assistant・user・result・部分の出力・承認待ち）が 5 分来ない・来ないまま反復が終わったら `error(kind=runtime)`（「基盤が返事を返さなかった」）。試し 3 で、読み飛ばしの記録が 1 行出て、B は本物の result（`modelCalls=2`）で終わり、`x` が出来た
+
+# #50: skill の `` !`cmd` `` が承認の窓口を通らずに走るか（issue #50。m1-core §5.5 の 7）
+
+`scripts/probe/claude-skill-shell.ts`。一時フォルダを cwd に、サブスクのまま、アダプタと同じ起こし方（`strictMcpConfig`・`settings`・`PreToolUse`・scope の中で起こす）。cwd の `.claude/skills/p/SKILL.md` の本文に `` !`touch <印>` `` を書き、「p という skill を使って」と頼む。`canUseTool` は `Skill` だけ allow、他は deny（窓口を通れば印は出来ない）。
+
+## 使ったターン
+
+| 試し | 印の場所 | cwd の `settings.local.json` | `disableSkillShellExecution` | 発言 |
+|---|---|---|---|---|
+| 1 | cwd の外 | 無し | 無し（今の options） | skill を使って |
+| 2 | cwd の中 | `Bash(touch:*)` を allow | 無し（今の options） | skill を使って |
+| 3 | cwd の中 | `Bash(touch:*)` を allow | `true` | skill を使って |
+| 4 | cwd の中 | `Bash(touch:*)` を allow | `true` | `/p` |
+| 計 | | | | **4** |
+
+試し 2〜4 の allow は、user の設定に在る「必ず訊く型に当たる allow」（§5.5 の 2）の見立て。
+
+## 結果 — **今の options では窓口を通らずに走る。`disableSkillShellExecution:true` で止まる**
+
+- 試し 1: 印は出来ない。ただし窓口は通っていない。`PreToolUse` は `Skill` の 1 回だけ、`canUseTool` は呼ばれず、基盤が自分の許可の判定（cwd の外への書き込みは承認が要る）で skill の読み込みを失敗にした（tool_result が `Shell command permission check failed …`）。承認を求める道（`canUseTool`）には来ない
+- 試し 2: **印が出来た**。`PreToolUse` は `Skill` の 1 回だけ、`canUseTool` は 1 回も呼ばれない。本文の `` !`cmd` `` は走った出力（`(Bash completed with no output)`）に置き換わってモデルに渡った。allow の設定に当たる命令は、`forceAsk` の ask に倒す道（§5.5 の a）を通らずに走る
+- 試し 3: 印は出来ない。本文の `` !`cmd` `` は `[shell command execution disabled by policy]` に置き換わり、skill の読み込みとターンは普通に終わった（害は無い）
+- 試し 4: 印は出来ない（ユーザーが `/p` と打つ道でも止まる）
+- `Skill` の呼び出しは `canUseTool` に来なかった（既定で通る道具）
+- 試し 5（追試。1 ターン）: 試し 3 に加えて cwd の `.claude/settings.json` と `settings.local.json` の両方に `disableSkillShellExecution:false` を書いても、印は出来ない（置き換えの文が入る）。flag 層の `true` が勝つので、settings-guard で断る必要は無い

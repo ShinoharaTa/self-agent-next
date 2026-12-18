@@ -152,6 +152,19 @@ function mcpPlace(name: string, claudeJson: string | null, o: { fifo?: boolean }
   return { cwd, parentEnv: { PATH: "/usr/bin", CLAUDE_CONFIG_DIR: user } };
 }
 
+test("skill のシェル: どの TurnSpec でも settings に disableSkillShellExecution と disableAllHooks が在る（§5.5 の 7）", async () => {
+  const specs: Partial<TurnSpec>[] = [
+    {}, { conversationId: "c0", model: "m1", effort: "high" }, { env: { SAN_TURN: "t1", SAN_X: "1" } }, { forceAsk: () => false },
+  ];
+  for (const r of specs) {
+    const h = harness(async function* () { yield init; yield success; });
+    await collect(h.rt.run({ ...h.spec, ...r }));
+    const s = h.seen[0]!.settings as Record<string, unknown>;
+    assert.equal(s.disableSkillShellExecution, true, JSON.stringify(r));
+    assert.equal(s.disableAllHooks, true, JSON.stringify(r));
+  }
+});
+
 test("MCP: どの TurnSpec・設定でも strictMcpConfig は true", async () => {
   const runs: { spec?: Partial<TurnSpec>; disableHooks?: boolean; envAllow?: string[] }[] = [
     {}, { spec: { conversationId: "c0", model: "m1", effort: "high", env: { SAN_TURN: "t1", SAN_X: "1" } } }, { disableHooks: false }, { envAllow: ["X"] },
@@ -265,6 +278,7 @@ test("設定ファイルの env: disable_hooks が false なら disableAllHooks 
   await collect(rt.run(h.spec));
   const s = h.seen[0]!.settings as Record<string, unknown>;
   assert.equal("disableAllHooks" in s, false);
+  assert.equal(s.disableSkillShellExecution, true);   // §5.5 の 7: disable_hooks では外れない
   assert.equal((s.env as Record<string, string>).PATH, "/usr/bin");
 });
 
