@@ -1,0 +1,291 @@
+// 偽の Discord（テストの台。docs/design/discord.md §7 の「偽の Discord で確かめる範囲」）。
+// 127.0.0.1 の空きポートで HTTP（REST の /api/v10）と WebSocket（Gateway）を受ける。実物の Discord には繋がない。
+// WebSocket の受け側は Node に組み込みが無いので、node:http の upgrade で最小の物をここだけで書く（分けない frame・text・close・ping）。
+// Gateway は筋書き（hello・ack を返さない・op 7・op 9・close の番号・resume の成功 / 失敗）を演じ、受けた物を記録する。
+// REST は要求を記録し、差し込んだ応答（429・5xx・ヘッダ）を返す。
+import { createHash } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { Socket } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+export type Payload = { op: number; d: any; s?: number | null; t?: string | null };
+
+// 本物の時間で、条件が満たされるまで待つ（上限つき）
+export async function until(cond: () => boolean, what = "条件", ms = 5000): Promise<void> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (cond()) return;
+    await sleep(5);
+  }
+  throw new Error(`${what} にならない`);
+}
+
+function frame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.length;
+  const head = len < 126 ? Buffer.from([0x80 | opcode, len])
+    : len < 65536 ? Buffer.from([0x80 | opcode, 126, len >> 8, len & 0xff])
+    : (() => { const b = Buffer.alloc(10); b[0] = 0x80 | opcode; b[1] = 127; b.writeBigUInt64BE(BigInt(len), 2); return b; })();
+  return Buffer.concat([head, payload]);
+}
+
+// Gateway の 1 本の接続（偽の側）
+export class FakeConn {
+  readonly path: string;
+  readonly received: Payload[] = [];
+  closedBy: "client" | "server" | null = null;
+  clientCloseCode: number | null = null;   // 口が送った close の番号
+  seq = 0;
+  readonly #socket: Socket;
+  readonly #gw: FakeGateway;
+  #buf = Buffer.alloc(0);
+
+  constructor(socket: Socket, path: string, gw: FakeGateway) {
+    this.#socket = socket;
+    this.path = path;
+    this.#gw = gw;
+    socket.on("data", (c: Buffer) => this.#onData(c));
+    socket.on("error", () => undefined);
+    socket.on("close", () => { this.closedBy ??= "client"; });
+  }
+
+  get open(): boolean {
+    return this.closedBy === null;
+  }
+
+  send(p: Payload): void {
+    if (!this.open) return;
+    this.#socket.write(frame(1, Buffer.from(JSON.stringify(p))));
+  }
+
+  dispatch(t: string, d: unknown): void {
+    this.seq += 1;
+    this.send({ op: 0, t, s: this.seq, d });
+  }
+
+  // 偽の側から close の番号で閉じる
+  close(code: number, reason = ""): void {
+    if (!this.open) return;
+    this.closedBy = "server";
+    const body = Buffer.alloc(2 + Buffer.byteLength(reason));
+    body.writeUInt16BE(code, 0);
+    body.write(reason, 2);
+    this.#socket.write(frame(8, body));
+    setTimeout(() => this.#socket.destroy(), 200).unref();
+  }
+
+  // 何も言わずに切る（TCP だけ）
+  kill(): void {
+    this.closedBy ??= "server";
+    this.#socket.destroy();
+  }
+
+  #onData(chunk: Buffer): void {
+    this.#buf = Buffer.concat([this.#buf, chunk]);
+    for (;;) {
+      if (this.#buf.length < 2) return;
+      const opcode = this.#buf[0]! & 0x0f;
+      const masked = (this.#buf[1]! & 0x80) !== 0;
+      let len = this.#buf[1]! & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (this.#buf.length < 4) return;
+        len = this.#buf.readUInt16BE(2);
+        off = 4;
+      } else if (len === 127) {
+        if (this.#buf.length < 10) return;
+        len = Number(this.#buf.readBigUInt64BE(2));
+        off = 10;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (this.#buf.length < off + maskLen + len) return;
+      const mask = this.#buf.subarray(off, off + maskLen);
+      const data = Buffer.from(this.#buf.subarray(off + maskLen, off + maskLen + len));
+      if (masked) for (let i = 0; i < data.length; i++) data[i]! ^= mask[i % 4]!;
+      this.#buf = this.#buf.subarray(off + maskLen + len);
+      if (opcode === 1) {
+        const p = JSON.parse(data.toString("utf8")) as Payload;
+        this.received.push(p);
+        this.#gw.onPayload(this, p);
+      } else if (opcode === 8) {
+        this.clientCloseCode = data.length >= 2 ? data.readUInt16BE(0) : null;
+        if (this.closedBy === null) {
+          this.closedBy = "client";
+          this.#socket.write(frame(8, data.subarray(0, 2)));
+        }
+        this.#socket.end();
+      } else if (opcode === 9) {
+        this.#socket.write(frame(10, data));
+      }
+    }
+  }
+}
+
+// Gateway の筋書き
+export class FakeGateway {
+  heartbeatInterval = 1000;
+  ack = true;               // false で heartbeat に ack を返さない
+  autoReady = true;         // identify に READY を返す
+  resumeOk = true;          // false で resume に op 9（d:false）を返す
+  refuse = 0;               // この数だけ upgrade を断る（繋ぎ直しの待ちを見る）
+  readonly conns: FakeConn[] = [];
+  readonly refusedAt: number[] = [];
+  readonly sessions = new Set<string>();
+  #n = 0;
+  base = "";                // ws://127.0.0.1:<port>
+
+  onPayload(conn: FakeConn, p: Payload): void {
+    if (p.op === 1) {
+      if (this.ack) conn.send({ op: 11, d: null });
+    } else if (p.op === 2) {
+      if (!this.autoReady) return;
+      const id = `fake-session-${++this.#n}`;
+      this.sessions.add(id);
+      conn.dispatch("READY", {
+        v: 10, session_id: id, resume_gateway_url: `${this.base}/resume`,
+        user: { id: "1", username: "fake-bot", bot: true }, guilds: [{ id: "10", unavailable: true }],
+      });
+    } else if (p.op === 6) {
+      if (this.resumeOk && this.sessions.has(p.d?.session_id)) {
+        conn.seq = typeof p.d.seq === "number" ? p.d.seq : 0;
+        conn.dispatch("RESUMED", null);
+      } else {
+        conn.send({ op: 9, d: false });
+      }
+    }
+  }
+
+  // n 本目の接続（0 始まり）が来るまで待つ
+  async conn(n: number, ms = 5000): Promise<FakeConn> {
+    await until(() => this.conns.length > n, `${n + 1} 本目の接続`, ms);
+    return this.conns[n]!;
+  }
+
+  // 受けた op を待つ
+  async received(conn: FakeConn, op: number, ms = 5000): Promise<Payload> {
+    await until(() => conn.received.some((p) => p.op === op), `op ${op} を受ける`, ms);
+    return conn.received.find((p) => p.op === op)!;
+  }
+
+  upgrade(req: IncomingMessage, socket: Socket): void {
+    const path = (req.url ?? "/").split("?")[0]!.replace(/(.)\/$/, "$1");   // 口は URL の末尾に / を足す
+    if (this.refuse > 0) {
+      this.refuse -= 1;
+      this.refusedAt.push(Date.now());
+      socket.end("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    const key = String(req.headers["sec-websocket-key"] ?? "");
+    const accept = createHash("sha1").update(key + GUID).digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    const conn = new FakeConn(socket, path, this);
+    this.conns.push(conn);
+    conn.send({ op: 10, d: { heartbeat_interval: this.heartbeatInterval } });
+  }
+}
+
+export type RestRecord = { method: string; path: string; query: URLSearchParams; headers: IncomingMessage["headers"]; body: any; at: number };
+export type RestReply = { status: number; body?: unknown; headers?: Record<string, string> };
+type Rule = { match: (r: RestRecord) => boolean; reply: RestReply | ((r: RestRecord) => RestReply); times: number };
+
+// REST の筋書き
+export class FakeRest {
+  readonly requests: RestRecord[] = [];
+  readonly #rules: Rule[] = [];
+  #id = 1000;
+  gatewayUrl = "";
+
+  // 当たる要求に、times 回だけ差し込む応答（先に足した物が先）
+  on(match: (r: RestRecord) => boolean, reply: Rule["reply"], times = 1): void {
+    this.#rules.push({ match, reply, times });
+  }
+
+  #nextId(): string {
+    return String(++this.#id);
+  }
+
+  handle(r: RestRecord): RestReply {
+    for (const rule of this.#rules) {
+      if (rule.times > 0 && rule.match(r)) {
+        rule.times -= 1;
+        return typeof rule.reply === "function" ? rule.reply(r) : rule.reply;
+      }
+    }
+    const p = r.path.replace(/^\/api\/v10/, "");
+    let m: RegExpExecArray | null;
+    if (r.method === "GET" && p === "/gateway/bot") {
+      return { status: 200, body: { url: this.gatewayUrl, shards: 1, session_start_limit: { total: 1000, remaining: 999, reset_after: 0, max_concurrency: 1 } } };
+    }
+    if ((m = /^\/channels\/(\w+)\/messages(?:\/(\w+))?$/.exec(p)) && (r.method === "POST" || r.method === "PATCH")) {
+      return { status: 200, body: { id: m[2] ?? this.#nextId(), channel_id: m[1], content: r.body?.content ?? "", author: { id: "1", username: "fake-bot", bot: true } } };
+    }
+    if ((m = /^\/channels\/(\w+)\/threads$/.exec(p)) && r.method === "POST") {
+      return { status: 201, body: { id: this.#nextId(), type: r.body?.type ?? 11, parent_id: m[1], name: r.body?.name } };
+    }
+    if ((m = /^\/guilds\/(\w+)\/channels$/.exec(p)) && r.method === "POST") {
+      return { status: 201, body: { id: this.#nextId(), type: r.body?.type ?? 0, guild_id: m[1], name: r.body?.name, parent_id: r.body?.parent_id ?? null } };
+    }
+    if ((m = /^\/channels\/(\w+)\/webhooks$/.exec(p)) && r.method === "POST") {
+      return { status: 200, body: { id: this.#nextId(), token: `fake-webhook-secret-${this.#id}`, channel_id: m[1], name: r.body?.name } };
+    }
+    if ((m = /^\/webhooks\/(\w+)\/([\w-]+)$/.exec(p)) && r.method === "POST") {
+      if (r.query.get("wait") !== "true") return { status: 204 };
+      return { status: 200, body: { id: this.#nextId(), channel_id: r.query.get("thread_id") ?? "20", content: r.body?.content ?? "", webhook_id: m[1], author: { id: m[1], username: r.body?.username ?? "hook" } } };
+    }
+    if (/^\/interactions\/\w+\/[\w-]+\/callback$/.test(p) && r.method === "POST") return { status: 204 };
+    return { status: 404, body: { code: 0, message: "404: Not Found" } };
+  }
+}
+
+export class FakeDiscord {
+  readonly gw = new FakeGateway();
+  readonly rest = new FakeRest();
+  readonly #server: Server;
+  readonly #sockets = new Set<Socket>();
+  port = 0;
+
+  private constructor() {
+    this.#server = createServer((req, res) => void this.#onRequest(req, res));
+    this.#server.on("upgrade", (req: IncomingMessage, socket: Socket) => this.gw.upgrade(req, socket));
+    this.#server.on("connection", (s: Socket) => {
+      this.#sockets.add(s);
+      s.on("close", () => this.#sockets.delete(s));
+    });
+  }
+
+  static async start(): Promise<FakeDiscord> {
+    const f = new FakeDiscord();
+    await new Promise<void>((resolve) => f.#server.listen(0, "127.0.0.1", resolve));
+    const addr = f.#server.address();
+    f.port = typeof addr === "object" && addr ? addr.port : 0;
+    f.gw.base = `ws://127.0.0.1:${f.port}`;
+    f.rest.gatewayUrl = `${f.gw.base}/gateway`;
+    return f;
+  }
+
+  get apiBase(): string {
+    return `http://127.0.0.1:${this.port}/api/v10`;
+  }
+
+  async #onRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const text = Buffer.concat(chunks).toString("utf8");
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    let body: any = undefined;
+    try { body = text ? JSON.parse(text) : undefined; } catch { body = text; }
+    const rec: RestRecord = { method: req.method ?? "GET", path: url.pathname, query: url.searchParams, headers: req.headers, body, at: Date.now() };
+    this.rest.requests.push(rec);
+    const reply = this.rest.handle(rec);
+    const out = reply.body === undefined ? "" : JSON.stringify(reply.body);
+    res.writeHead(reply.status, { ...(out ? { "Content-Type": "application/json" } : {}), ...(reply.headers ?? {}) });
+    res.end(out);
+  }
+
+  async close(): Promise<void> {
+    for (const c of this.gw.conns) c.kill();
+    for (const s of this.#sockets) s.destroy();
+    await new Promise<void>((resolve) => this.#server.close(() => resolve()));
+  }
+}

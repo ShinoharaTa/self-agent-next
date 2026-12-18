@@ -1,0 +1,31 @@
+# self-agent-next の Discord の口（docs/design/discord.md §1・§6・§8 の D3）。Server とは別の user unit。入れ方は deploy/install.md の 10。
+# ひな形。@NODE@・@NODE_BIN@・@REPO@ は Server の unit と同じ埋め方（unit の中で nvm.sh を読まない）。
+#
+# Bot のトークンは口の設定 ~/.config/self-agent-next/discord.json（0600。鍵は token だけ）を口が自分で読む。
+# unit の Environment には置かない（systemctl show で見えるため）。オーナーとサーバーの id は Server の設定（§3.4）。
+# 同じトークンで 2 つのプロセスを繋がない（REQUIREMENTS D12）。この unit は 1 つだけ。
+#
+# 口は Server のソケットに繋ぐだけで、Server を起こさない・止めない（口を kill しても Server は動く）。
+# `san discord off`（D2a）がこの unit を止めて無効にする。止められた口は Gateway を閉じて 0 で終わる。
+
+[Unit]
+Description=self-agent-next Discord port
+After=self-agent-next.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+WorkingDirectory=@REPO@
+ExecStart=@NODE@ @REPO@/src/discord/main.ts
+Environment=PATH=@NODE_BIN@:/usr/bin:/bin
+# 落ちたら上がり直す。ただし 2（設定・トークン・intents の誤り）と 3（Server で無効）は上げ直しても同じなので上げ直さない
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=2 3
+MemoryMax=256M
+# 子は無い。SIGTERM で Gateway を閉じて終わる
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

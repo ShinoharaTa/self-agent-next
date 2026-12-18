@@ -344,7 +344,7 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 | category の上書きだけで Bot が channel と webhook を作れるか・今の Bot の役割が今持っている権限 | D6 の最初・試験 1 |
 | webhook の rate limit の枠・text channel のスレッドに webhook が書ける事の実物 | 試験 1 |
 | 一度に来る右腕への発言の順・右腕の 1 日の文脈の量 | D9a・D9b |
-| Node の `WebSocket` の close の番号 | D3 |
+| ~~Node の `WebSocket` の close の番号~~ | 【確: D3】偽の Discord で、相手の close の番号（4004・4014・4000・1000）と理由が `CloseEvent` の `code`・`reason` で取れる。TCP だけ切れた時は 1006。口から送った番号（4900・1000）も相手に届く |
 | 旧の人格の文と設定の値（読んでいない） | D9a |
 
 ## 10. Web の後始末（K9）
