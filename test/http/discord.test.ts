@@ -398,8 +398,14 @@ test("要求元が unknown: health・status（最小）・discord off のほか�
   // 止める側は通る（見分けが壊れた時の退き先）
   s.peer.current = UNKNOWN;
   assert.equal((await san(app, ["discord", "off"])).code, 0);
+  assert.equal(app.doors.calls, 1);
+  // 既に off なら、audit も unit の停止も無し
+  assert.equal((await san(app, ["discord", "off"])).code, 0);
+  assert.equal(app.doors.calls, 1);
   assert.equal((await san(app, ["discord", "on"])).code, 3);
   s.peer.current = OUTSIDE;
+  const offs = app.running.ctx.db.prepare("SELECT detail FROM audit WHERE action = 'discord.off'").all() as { detail: string }[];
+  assert.deepEqual(offs.map((x) => JSON.parse(x.detail)), [{ origin: "unknown" }]);
   assert.equal((await app.call("GET", "/api/status", { via: "socket" })).json.discord.enabled, false);
 });
 

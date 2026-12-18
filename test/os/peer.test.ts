@@ -161,7 +161,8 @@ const DEFAULT_FILES: Record<string, FileInfo> = {
 };
 const DISCORD_CG = "0::/user.slice/user-1000.slice/app.slice/self-agent-next-discord.service\n";
 const HAND_CG = "0::/user.slice/user-1000.slice/app.slice/self-agent-next-hand.service\n";
-const OK_UNIT = async (name: string): Promise<UnitProps> => ({ transient: "no", fragmentPath: `${UNIT_DIR}/${name}`, dropInPaths: "" });
+const CG_DIR = "/user.slice/user-1000.slice/app.slice";
+const OK_UNIT = async (name: string): Promise<UnitProps> => ({ transient: "no", fragmentPath: `${UNIT_DIR}/${name}`, dropInPaths: "", activeState: "active", controlGroup: `${CG_DIR}/${name}` });
 const STAT = "20 (node a) S 1 20 20 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 11 0 123456 1 1";
 const FDS = { "/proc/20/fd/5": "socket:[600]" };
 
@@ -180,7 +181,8 @@ test("lastUnitOf・doorOf: 最後の単位が口の名前に完全一致だけ d
 });
 
 test("parseUnitProps: Transient・FragmentPath を読む。無ければ投げる", () => {
-  assert.deepEqual(parseUnitProps("Transient=no\nFragmentPath=/a/b.service\nDropInPaths=\n"), { transient: "no", fragmentPath: "/a/b.service", dropInPaths: "" });
+  assert.deepEqual(parseUnitProps("Transient=no\nFragmentPath=/a/b.service\nDropInPaths=\nActiveState=active\nControlGroup=/a.slice/b.service\n"),
+    { transient: "no", fragmentPath: "/a/b.service", dropInPaths: "", activeState: "active", controlGroup: "/a.slice/b.service" });
   assert.throws(() => parseUnitProps("Transient=no\n"));
 });
 
@@ -194,11 +196,15 @@ test("originOf（口）: 入れた unit（Transient=no・置き場の直下）�
     const r = await run(cg, unit);
     return r.kind === "suspect" ? r.reason : r.kind;
   };
-  assert.equal(await reason(DISCORD_CG, async () => ({ transient: "yes", fragmentPath: "", dropInPaths: "" })), "一時の unit");
-  assert.equal(await reason(DISCORD_CG, async (n) => ({ transient: "no", fragmentPath: `/etc/systemd/user/${n}`, dropInPaths: "" })), "入れた unit ファイルでない");
-  assert.equal(await reason(DISCORD_CG, async () => ({ transient: "no", fragmentPath: `${UNIT_DIR}/other.service`, dropInPaths: "" })), "入れた unit ファイルでない");
+  assert.equal(await reason(DISCORD_CG, async (n) => ({ ...(await OK_UNIT(n)), transient: "yes" })), "一時の unit");
+  assert.equal(await reason(DISCORD_CG, async (n) => ({ ...(await OK_UNIT(n)), fragmentPath: `/etc/systemd/user/${n}` })), "入れた unit ファイルでない");
+  assert.equal(await reason(DISCORD_CG, async (n) => ({ ...(await OK_UNIT(n)), fragmentPath: `${UNIT_DIR}/other.service` })), "入れた unit ファイルでない");
   assert.equal(await reason(DISCORD_CG, async () => { throw new Error("時間切れ"); }), "unit を確かめられない");
   assert.equal(await reason(DISCORD_CG), "unit を確かめられない");
+  // 止まっている口の unit の名前で cgroup を手で作った: unit は動いていない／動いていても cgroup の道が違う
+  assert.equal(await reason(DISCORD_CG, async (n) => ({ ...(await OK_UNIT(n)), activeState: "inactive", controlGroup: "" })), "unit が動いていない");
+  assert.equal(await reason("0::/user.slice/user-1000.slice/self-agent-next-discord.service\n", OK_UNIT), "cgroup が unit の物と違う");
+  assert.equal(await reason(DISCORD_CG, async (n) => ({ ...(await OK_UNIT(n)), controlGroup: "" })), "cgroup が unit の物と違う");
   assert.equal(await reason(DISCORD_CG, async (n) => ({ ...(await OK_UNIT(n)), dropInPaths: `${UNIT_DIR}/self-agent-next-discord.service.d/x.conf` })), "drop-in が在る");
   // unit ファイルが symlink・持ち主が別・lstat できない
   const withFile = async (f: FileInfo | null) => {

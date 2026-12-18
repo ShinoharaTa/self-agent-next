@@ -5,7 +5,7 @@
 // 罠: 繋がりの fd は Node の内部の口（_handle.fd）から取る。Node を上げて取れなくなると、ソケット経由の承認系は全部 unknown = 403 になる。
 // Server は起動時に自分のソケットで 1 回試し、A3（san status）の peer_check に出す。Node を上げたら peer_check を見る。
 // 口の unit（docs/design/discord.md §3.4。D2a）: 相手の cgroup の最後の単位が Discord の口・右腕の unit の名前に完全一致し、
-// その unit が Transient=no・drop-in 無しで、FragmentPath が入れた unit ファイル（user の unit の置き場の直下。symlink でない通常のファイルで、
+// その unit が Transient=no・drop-in 無し・ActiveState=active・ControlGroup が相手の cgroup と一致し、FragmentPath が入れた unit ファイル（user の unit の置き場の直下。symlink でない通常のファイルで、
 // 持ち主が自分）の時だけ door（via=discord / hand）。
 // 名前が前方一致だけ・一時の unit・確かめられない・ほかの単位と混ざる → suspect（Server は全部の API を断る）。
 import { execFile } from "node:child_process";
@@ -31,8 +31,8 @@ export const DOOR_UNITS: Readonly<Record<string, DoorVia>> = {
 // 名前の頭がこれなら、完全一致でない物は suspect（前方一致だけ・下の cgroup・別の型の unit）
 const DOOR_STEMS = ["self-agent-next-discord", "self-agent-next-hand"];
 
-// unit の性質（systemctl --user show の Transient・FragmentPath・DropInPaths）。
-export type UnitProps = { transient: string; fragmentPath: string; dropInPaths: string };
+// unit の性質（systemctl --user show の Transient・FragmentPath・DropInPaths・ActiveState・ControlGroup）。
+export type UnitProps = { transient: string; fragmentPath: string; dropInPaths: string; activeState: string; controlGroup: string };
 // unit ファイルの lstat の要る所だけ。
 export type FileInfo = { regular: boolean; uid: number };
 
@@ -83,6 +83,12 @@ export function scopeOf(cgroup: string): string | null {
   return unit;
 }
 
+// cgroup v2 の行（0::）の道。無ければ null。
+export function cgroupPathOf(cgroup: string): string | null {
+  for (const line of cgroup.split("\n")) if (line.startsWith("0::")) return line.slice(3);
+  return null;
+}
+
 // cgroup v2 の行（0::）の最後の単位。無ければ null。
 export function lastUnitOf(cgroup: string): string | null {
   for (const line of cgroup.split("\n")) {
@@ -118,9 +124,9 @@ function startTimeOf(pid: number, io: PeerIo): string | null {
 }
 
 // 口の unit を確かめる（Transient=no・FragmentPath が置き場の直下の同じ名前）。pid と開始時刻と unit で覚える（m1 §5.5 の 5）。
-async function checkDoor(pid: number, door: DoorVia, unit: string, io: PeerIo, o: PeerOptions): Promise<PeerOrigin> {
+async function checkDoor(pid: number, door: DoorVia, unit: string, cgPath: string | null, io: PeerIo, o: PeerOptions): Promise<PeerOrigin> {
   const start = startTimeOf(pid, io);
-  const key = start === null ? null : `${pid}:${start}:${unit}`;
+  const key = start === null ? null : `${pid}:${start}:${unit}:${cgPath}`;
   const hit = key === null ? undefined : o.memo?.get(key);
   if (hit) return hit;
   let out: PeerOrigin;
@@ -132,6 +138,8 @@ async function checkDoor(pid: number, door: DoorVia, unit: string, io: PeerIo, o
       if (p.transient !== "no") out = { kind: "suspect", unit, reason: "一時の unit" };
       else if (p.fragmentPath !== join(o.unitDir, unit)) out = { kind: "suspect", unit, reason: "入れた unit ファイルでない" };
       else if (p.dropInPaths.trim() !== "") out = { kind: "suspect", unit, reason: "drop-in が在る" };
+      else if (p.activeState !== "active") out = { kind: "suspect", unit, reason: "unit が動いていない" };
+      else if (cgPath === null || p.controlGroup === "" || p.controlGroup !== cgPath) out = { kind: "suspect", unit, reason: "cgroup が unit の物と違う" };
       else {
         if (!io.lstat) throw new Error("lstat が無い");
         const f = io.lstat(p.fragmentPath);
@@ -204,7 +212,7 @@ export async function originOf(ino: string, io: PeerIo, o: PeerOptions = { unitD
     const d = doorOf(cg);
     if (d === null) found.push({ kind: "outside" });
     else if ("suspect" in d) found.push({ kind: "suspect", unit: d.suspect, reason: "unit 名が前方一致だけ" });
-    else found.push(await checkDoor(pid, d.door, d.unit, io, o));
+    else found.push(await checkDoor(pid, d.door, d.unit, cgroupPathOf(cg), io, o));
   }
   const bad = found.find((f) => f.kind === "suspect");
   if (bad) return bad;
@@ -229,8 +237,8 @@ export function parseUnitProps(out: string): UnitProps {
     const i = line.indexOf("=");
     if (i > 0) v[line.slice(0, i)] = line.slice(i + 1);
   }
-  if (v.Transient === undefined || v.FragmentPath === undefined || v.DropInPaths === undefined) throw new Error("unit の性質が読めない");
-  return { transient: v.Transient, fragmentPath: v.FragmentPath, dropInPaths: v.DropInPaths };
+  for (const k of ["Transient", "FragmentPath", "DropInPaths", "ActiveState", "ControlGroup"]) if (v[k] === undefined) throw new Error("unit の性質が読めない");
+  return { transient: v.Transient!, fragmentPath: v.FragmentPath!, dropInPaths: v.DropInPaths!, activeState: v.ActiveState!, controlGroup: v.ControlGroup! };
 }
 
 // 本物の io。ss・systemctl は絶対パスで、引数は固定、シェルを通さず、2 秒で切る。
@@ -239,7 +247,7 @@ export function realPeerIo(ssPath: string | null = findSs(), systemctlPath: stri
     unit: (name) =>
       new Promise((resolve, reject) => {
         if (!systemctlPath) return reject(new Error("systemctl が無い"));
-        execFile(systemctlPath, ["--user", "show", "-p", "Transient", "-p", "FragmentPath", "-p", "DropInPaths", "--", name], { encoding: "utf8", timeout: SS_TIMEOUT_MS }, (err, stdout) => {
+        execFile(systemctlPath, ["--user", "show", "-p", "Transient", "-p", "FragmentPath", "-p", "DropInPaths", "-p", "ActiveState", "-p", "ControlGroup", "--", name], { encoding: "utf8", timeout: SS_TIMEOUT_MS }, (err, stdout) => {
           if (err) return reject(err);
           try {
             resolve(parseUnitProps(stdout));

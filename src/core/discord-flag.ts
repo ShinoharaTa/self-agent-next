@@ -9,9 +9,10 @@ export function discordEnabled(ctx: Ctx): boolean {
   return row?.v === 1;
 }
 
-export function setDiscordEnabled(ctx: Ctx, enabled: boolean, actor: Actor): void {
+// detail は audit に足す物（要求元が分からない時の origin など）。
+export function setDiscordEnabled(ctx: Ctx, enabled: boolean, actor: Actor, detail: Record<string, unknown> = {}): void {
   ctx.tx(() => {
     ctx.db.prepare("UPDATE servers SET discord_enabled = ? WHERE id = ?").run(enabled ? 1 : 0, ctx.serverId);
-    audit(ctx, actor, enabled ? "discord.on" : "discord.off", ctx.serverId);
+    audit(ctx, actor, enabled ? "discord.on" : "discord.off", ctx.serverId, detail);
   });
 }

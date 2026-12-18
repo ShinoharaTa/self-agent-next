@@ -492,7 +492,10 @@ export function buildRoutes(d: RouteDeps): Route[] {
         if (typeof req.body.enabled !== "boolean") bad("enabled は真偽値");
         const enabled = req.body.enabled;
         if (enabled && req.origin?.kind === "unknown") throw new CoreError(403, "origin_unknown", "要求元を確かめられなかったので、開ける側は受けない（止める側は受ける）");
-        setDiscordEnabled(ctx, enabled, actorOf(req));
+        const unknown = req.origin?.kind === "unknown";
+        // 要求元が分からない止める側は、既に off なら何もしない（audit も systemctl も無し）
+        if (unknown && !discordEnabled(ctx)) return ok({ enabled, stopped: [], failed: [] });
+        setDiscordEnabled(ctx, enabled, actorOf(req), unknown ? { origin: "unknown" } : {});
         const units = enabled ? { stopped: [], failed: [] } : await d.doors.stop();
         return ok({ enabled, stopped: units.stopped, failed: units.failed });
       },
