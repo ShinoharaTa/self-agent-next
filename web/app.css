@@ -61,7 +61,8 @@ a { color: var(--pri); }
 .count { color: #f5c451; font-weight: 700; margin-left: 4px; }
 .count:empty { display: none; }
 
-.msg { position: sticky; top: 96px; z-index: 1; margin: 8px auto; max-width: 736px; padding: 10px 12px; border-radius: 8px; }
+/* 上の知らせは見出しの中に出す（下の物に重ねず押し下げる） */
+.msg { width: calc(100% - 24px); max-width: 736px; margin: 0 auto 8px; padding: 10px 12px; border-radius: 8px; }
 .msg.error { background: var(--red-bg); color: var(--red); border: 1px solid #f3b8b1; }
 .msg.ok { background: #e7f6ec; color: #1e6b34; border: 1px solid #b7e1c3; }
 
@@ -87,7 +88,7 @@ a { color: var(--pri); }
   margin: 0 0 12px;
 }
 .card.danger { border: 2px solid var(--red); }
-.approval { scroll-margin-top: 104px; }
+.approval { scroll-margin-top: calc(var(--top-h, 96px) + 8px); }
 .card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 8px; }
 .badge { display: inline-block; border-radius: 999px; padding: 0 10px; background: #e8edf3; color: var(--fg); font-size: 16px; line-height: 1.7; }
 .badge.red, .badge.failed { background: var(--red-bg); color: var(--red); font-weight: 700; }
@@ -150,6 +151,8 @@ small { font-size: 16px; }
 .btn.red { background: var(--red); border-color: var(--red); color: #fff; }
 .btn.warn { background: #fff; border: 2px solid var(--red); color: var(--red); font-weight: 700; }
 .btn.small { min-height: 44px; padding: 4px 12px; }
+.btn.quiet-red { color: var(--red); }
+.head-actions .btn { flex: 0 0 auto; }
 .link { display: inline-flex; align-items: center; min-height: 44px; }
 
 .list { list-style: none; margin: 0; padding: 0; }
@@ -185,6 +188,34 @@ small { font-size: 16px; }
 .line-kind { display: block; color: var(--muted); font-size: 16px; }
 .line-text { white-space: pre-wrap; }
 
+/* 遡っている間に来た承認待ちの帯。画面の下に留まり、押すとカードへ移るだけ（決定のボタンではない） */
+.band {
+  position: sticky;
+  bottom: calc(8px + env(safe-area-inset-bottom));
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 44px;
+  margin: 0 0 8px;
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--fg);
+  color: #fff;
+  font: inherit;
+  font-size: 16px;
+  font-weight: 700;
+  box-shadow: 0 4px 12px rgba(15, 23, 32, 0.18);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.band:active { transform: scale(0.98); }
+/* 入力欄の上の 1 行: 状態と次の操作 */
+.state-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; padding-top: 4px; }
+.state-label { min-width: 0; }
+.state-bar .btn { flex: none; }
 .composer { display: flex; gap: 8px; align-items: flex-end; padding: 8px 0; }
 .composer .input { flex: 1; }
 
@@ -210,5 +241,9 @@ details[open] summary::before { content: "-"; }
 .path { word-break: break-all; }
 .question { border: 1px solid var(--line); border-radius: 8px; margin: 0 0 8px; padding: 8px 10px; }
 .question legend { font-weight: 700; padding: 0 4px; }
-.opt { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+.opt { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 4px 0; }
+.opt-text { display: flex; flex-direction: column; min-width: 0; }
+.opt-desc { color: var(--muted); line-height: 1.45; }
+.question:disabled { color: var(--muted); }
+.question:disabled strong { color: var(--fg); }
 .question .input { margin-top: 6px; }

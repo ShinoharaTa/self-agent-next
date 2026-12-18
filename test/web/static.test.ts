@@ -111,3 +111,12 @@ test("見えない文字の範囲は CLI の visible と同じ（改行・タブ
     assert.equal(web.test(ch), cli, `U+${cp.toString(16).padStart(4, "0")}`);
   }
 });
+
+test("セッションの画面: カードは流れと入力欄の間・実行中は送れない・題に件数（#56）", () => {
+  const js = read("app.js");
+  assert.match(js, /fill\(root\(\), head, h\("section"[^\n]*list\), cards, band, bar, form\)/, "並びは 題・流れ・カード・帯・状態・入力欄");
+  assert.match(js, /実行中は送れません/);
+  assert.match(js, /document\.title = asks \?/);
+  assert.match(js, /あなたの番に戻る（残り/);
+  assert.doesNotMatch(read("index.html"), /<\/header>\s*<p id="msg"/, "知らせは見出しの中（下の物に重ねない）");
+});

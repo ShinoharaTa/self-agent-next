@@ -13,6 +13,7 @@ const DETAIL = {
 };
 const NOTICE = { approval: "承認", question: "質問", failed: "失敗", interrupted: "中断", done: "完了", signin_expiry: "サインインの期限" };
 const APPROVAL_STATUS = { pending: "待っている", allowed: "許しました", denied: "断りました", expired: "時間切れ", cancelled: "取り消し" };
+const QUESTION_STATUS = { ...APPROVAL_STATUS, allowed: "答えました", denied: "答えませんでした" };
 const LINE_KIND = { user: "あなた", assistant: "返事", tool: "道具", system: "記録" };
 // 承認の型（§5.3）の言い換え。元の語は小さく併記する
 const RULE = {
@@ -26,10 +27,12 @@ const NEED_DEVICE = "承認と設定の変更には、この端末の登録が�
 const REVOKED = "この端末は登録が切れました。承認するには登録し直してください（SSH 先で san device pair）。";
 const RESUMABLE = ["interrupted", "failed", "stopped"];
 const STOPPABLE = ["queued", "running", "waiting_approval", "quota_wait"];
+const BUSY = ["queued", "running", "waiting_approval"];   // 生きたターンが在る間（送ると turn_active になる）
 const GUARD_MS = 700;        // カードの並びが描き直された後、決定のボタンを押させない時間（二重タップで隣のカードを決めない）
 const LINES_MAX = 2000;      // 画面に置く行の上限（古い物から外す。「もっと前」で読める）
 const LONG_LINES = 40;       // これを超える命令は先頭だけ出し、続きを開くまで決定のボタンを押させない
 const LONG_CHARS = 3000;
+const NEAR_PX = 100;         // 最下部の近く（新しい承認待ちが来た時に、カードへ寄せるか帯を出すかの境）
 
 // ---- 部品 ----
 
@@ -122,13 +125,36 @@ function remain(expiresAt) {
   return left === 0 ? "時間切れ" : `残り ${Math.floor(left / 60)}:${pad(left % 60)}`;
 }
 
+// 上の知らせ。見出し（sticky）の中に出し、下の物に重ねず押し下げる（Chrome のスクロールの固定で覆われないよう、伸びた分だけ戻す）。
+// 消す時は下の物を動かさない（時間で消えた瞬間に、指の下の物をずらさない）。
+// text は文字列か、部品の並び（誤りの符号を小さく添える時）。
 function showMsg(text, kind = "error") {
   const el = document.getElementById("msg");
-  el.textContent = text;
-  el.className = `msg ${kind}`;
-  el.hidden = false;
+  pushDown(() => {
+    fill(el, text);
+    el.className = `msg ${kind}`;
+    el.hidden = false;
+  });
   clearTimeout(showMsg.t);
-  showMsg.t = setTimeout(() => { el.hidden = true; }, kind === "error" ? 8000 : 3000);
+  showMsg.t = setTimeout(hideMsg, kind === "error" ? 8000 : 3000);
+}
+
+function hideMsg() {
+  clearTimeout(showMsg.t);
+  const el = document.getElementById("msg");
+  if (!el.hidden) pushDown(() => { el.hidden = true; }, true);
+}
+
+function pushDown(change, stay = false) {
+  const top = document.querySelector(".top");
+  const view = document.getElementById("view");
+  const h0 = top.offsetHeight;
+  const y0 = view.getBoundingClientRect().top;
+  change();
+  const d = top.offsetHeight - h0;
+  const fix = view.getBoundingClientRect().top - (stay ? y0 : y0 + d);
+  if (d && fix && window.scrollY > 0) window.scrollBy(0, fix);
+  document.documentElement.style.setProperty("--top-h", `${top.offsetHeight}px`);
 }
 
 // ---- API ----
@@ -163,9 +189,9 @@ async function api(method, path, body) {
   return data;
 }
 
-// 人に見せる誤りの文。繋がらない時は fetch の素の文（Failed to fetch）を出さない。
-function errText(e) {
-  return e instanceof ApiError ? `${e.message}（${e.code}）` : "Server に繋がりません";
+// 人に見せる誤りの文。繋がらない時は fetch の素の文（Failed to fetch）を出さない。誤りの符号（turn_active など）は括弧の小さい字に。
+function errNodes(e) {
+  return e instanceof ApiError ? [e.message, h("small", { class: "muted", text: `（${e.code}）` })] : ["Server に繋がりません"];
 }
 
 // 押したボタンを止めて API を呼び、誤りは上に出す。
@@ -176,7 +202,7 @@ async function act(button, fn, done) {
     if (done) showMsg(done, "ok");
     return r;
   } catch (e) {
-    showMsg(errText(e));
+    showMsg(errNodes(e));
     return undefined;
   } finally {
     if (button) button.disabled = false;
@@ -469,7 +495,7 @@ async function loadCur(id, mode) {
     render();
     view.linesReset?.(mode ?? "open");
   } catch (e) {
-    if (S.cur?.id === id) S.cur.error = errText(e);
+    if (S.cur?.id === id) S.cur.error = errNodes(e);
     render();
   }
 }
@@ -518,10 +544,10 @@ function badge(text, cls) {
   return h("span", { class: `badge ${cls ?? ""}`, text });
 }
 
-// 言い換え + 元の語を小さく。
+// 言い換え + 元の語を括弧の小さい字で。
 function term(map, key) {
   const jp = map[key];
-  return h("span", { class: "term" }, jp ?? vis(key), jp ? h("small", { class: "muted", text: ` ${vis(key)}` }) : null);
+  return h("span", { class: "term" }, jp ?? vis(key), jp ? h("small", { class: "muted", text: `（${vis(key)}）` }) : null);
 }
 
 function section(title, ...kids) {
@@ -570,31 +596,40 @@ function commandBlock(text, onOpen) {
   return { el: box, opened: false };
 }
 
+// この画面から送った質問の答え（id → answers）。Server は答えを返さないので、決まったカードに残すために手元で持つ。
+const sentAnswers = new Map();
+
+function statusText(a) {
+  return (a.kind === "question" ? QUESTION_STATUS : APPROVAL_STATUS)[a.status] ?? a.status;
+}
+
 // 承認カード。決まった後も同じ位置・同じ高さの行で結果を出す（外さない）。
-// 危険の印が在る物は、許すを押すと 2 段目の確認を別の位置（カードの上）に出す。
-function approvalCard(a0, { link } = {}) {
+// 危険の印が在る物は、許すを押すと 2 段目の確認を別の位置（カードの上）に出す。onDecided は決めた（送れた）後に呼ぶ。
+function approvalCard(a0, { link, onDecided } = {}) {
   const a = approvalOf(a0);
   const pending = a.status === "pending";
+  const isQ = a.kind === "question";
   const card = h("article", { class: `card approval${a.danger ? " danger" : ""}${pending ? "" : " decided"}`, "data-approval": a.id });
   const confirmBox = h("div", { class: "confirm", hidden: true });
   const s = sessionOf(a.session_id);
+  // 質問は道具名（AskUserQuestion）と型を出さない
   const head = h("div", { class: "card-head" },
-    badge(a.kind === "question" ? "質問" : "許可の確認"),
+    badge(isQ ? "質問" : "許可の確認"),
     a.danger ? badge("危険・戻せない", "red") : null,
-    h("span", { class: "rule" }, "型: ", term(RULE, a.rule)),
+    isQ ? null : h("span", { class: "rule" }, "型: ", term(RULE, a.rule)),
   );
   const timer = pending
     ? h("span", { class: "remain", "data-expires": String(a.expires_at), text: remain(a.expires_at) })
-    : h("span", { class: "remain done", text: APPROVAL_STATUS[a.status] ?? a.status });
+    : h("span", { class: "remain done", text: statusText(a) });
   card.append(confirmBox, head,
     h("p", { class: "ctx" }, h("strong", { text: s ? vis(s.title) : "セッション" }), h("span", { class: "muted", text: s ? ` ${vis(s.project.name)}` : "" })),
-    h("p", { class: "tool" }, h("strong", { text: vis(a.tool) }), " ", timer));
+    h("p", { class: "tool" }, isQ ? null : [h("strong", { text: vis(a.tool) }), " "], timer));
 
   const ready = [];   // 続きを開くまで押せないボタン
   let answers = null;
   let opened = true;
-  if (a.kind === "question") {
-    answers = questionForm(a);
+  if (isQ) {
+    answers = questionForm(a, pending ? null : (sentAnswers.get(a.id) ?? {}));
     card.append(answers.el);
   } else {
     if (a.summary && typeof a.input?.command !== "string" && a.summary !== a.tool) card.append(h("p", { class: "summary", text: vis(a.summary) }));
@@ -618,20 +653,22 @@ function approvalCard(a0, { link } = {}) {
       ready.push(b);
       return b;
     };
-    const deny = mk("断る", "");
-    const allow = mk(a.kind === "question" ? "答える" : "許す", a.danger ? "warn" : "primary");
+    const deny = mk(isQ ? "答えない" : "断る", "");
+    const allow = mk(isQ ? "答える" : "許す", a.danger ? "warn" : "primary");
     const decide = async (btn, body) => {
       if (Date.now() < guardUntil || btn.disabled) return;
       for (const b of ready) b.dataset.busy = "1";
       syncDecide();
       try {
         const r = await api("POST", `/api/approvals/${a.id}/decision`, body);
+        if (body.answers) sentAnswers.set(a.id, body.answers);
         showMsg("送りました", "ok");
         mergeApproval(r);
         apply("approval", r);
+        onDecided?.(r);
       } catch (e) {
         if (!(e instanceof ApiError)) showMsg("Server に繋がりません");
-        else if (e.code !== "device_required") showMsg(`${e.message}（${e.code}）`);   // 登録が切れた時は revoke が出す
+        else if (e.code !== "device_required") showMsg(errNodes(e));   // 登録が切れた時は revoke が出す
         if (e instanceof ApiError && e.code === "already_decided") api("GET", `/api/approvals/${a.id}`).then((r) => apply("approval", r), () => {});
       } finally {
         for (const b of ready) b.dataset.busy = "0";
@@ -665,22 +702,26 @@ function approvalCard(a0, { link } = {}) {
     card.append(h("div", { class: "actions" }, deny, allow));
   } else if (!pending) {
     // 決定のボタンと同じ高さの行に結果を出す（カードの高さを変えない）
-    card.append(h("div", { class: "actions" }, h("p", { class: "decided-row", text: `${APPROVAL_STATUS[a.status] ?? a.status}${a.decided_at ? `（${hhmm(a.decided_at)}）` : ""}` })));
+    card.append(h("div", { class: "actions" }, h("p", { class: "decided-row", text: `${statusText(a)}${a.decided_at ? `（${hhmm(a.decided_at)}）` : ""}` })));
   }
   if (link) card.append(h("p", {}, h("a", { class: "link", href: `#/s/${a.session_id}`, text: "セッションを開く" })));
   return card;
 }
 
-function questionForm(a) {
+// 質問の欄。given（決まった後: 問いの文 → 答え）が在れば、選んだ答えを残して入力を止める。
+function questionForm(a, given) {
   const qs = Array.isArray(a.questions) ? a.questions : [];
   const parts = qs.map((q, qi) => {
     const name = `q-${a.id}-${qi}`;
+    const got = given ? [given[q.question] ?? []].flat().map(String) : [];
+    const labels = (q.options ?? []).map((o) => o.label);
     const opts = (q.options ?? []).map((o) =>
       h("label", { class: "opt" },
-        h("input", { type: q.multiSelect ? "checkbox" : "radio", name, value: o.label }),
-        h("span", {}, h("strong", { text: vis(o.label) }), o.description ? h("span", { class: "muted", text: ` ${vis(o.description)}` }) : null)));
-    const other = h("input", { type: "text", class: "input", placeholder: "ほかの答え（書けばこちらを使う）", "aria-label": "ほかの答え" });
-    const el = h("fieldset", { class: "question" },
+        h("input", { type: q.multiSelect ? "checkbox" : "radio", name, value: o.label, checked: got.includes(o.label) }),
+        h("span", { class: "opt-text" }, h("strong", { text: vis(o.label) }), o.description ? h("span", { class: "opt-desc", text: vis(o.description) }) : null)));
+    const free = got.filter((v) => !labels.includes(v)).join(", ");
+    const other = h("input", { type: "text", class: "input", placeholder: given ? "" : "ほかの答え（書けばこちらを使う）", "aria-label": "ほかの答え", value: free });
+    const el = h("fieldset", { class: "question", disabled: Boolean(given) },
       h("legend", { text: vis(q.header || "質問") }), h("p", { class: "pre", text: visBlock(q.question) }), opts, other);
     return { q, el, name, other };
   });
@@ -708,7 +749,7 @@ function noticeCard(n) {
     if (a.danger) head.append(badge("危険", "red"));
     head.append(a.status === "pending"
       ? h("span", { class: "remain", "data-expires": String(a.expires_at), text: remain(a.expires_at) })
-      : h("span", { class: "remain done", text: APPROVAL_STATUS[a.status] ?? a.status }));
+      : h("span", { class: "remain done", text: statusText(a) }));
   }
   head.append(h("span", { class: "time", text: when(n.created_at) }));
   card.append(head);
@@ -733,7 +774,7 @@ function statusLine() {
   const st = S.status;
   if (!st) return h("p", { class: "status muted", text: "読み込み中…" });
   const c = st.counts;
-  const parts = [vis(st.server.name), `実行中 ${c.running}`, `順番待ち ${c.queued}`, `枠待ち ${c.quota_wait}`];
+  const parts = [`Server: ${vis(st.server.name)}`, `実行中 ${c.running}`, `順番待ち ${c.queued}`, `枠待ち ${c.quota_wait}`];
   const warn = [];
   for (const q of st.quotas) if (q.status !== "allowed") warn.push(`${vis(q.runtime)} の枠: ${q.status === "rejected" ? "上限" : "残り少"}${q.resets_at ? `（${hhmm(q.resets_at)} に解ける）` : ""}`);
   for (const s of st.signin) if (!s.signed_in) warn.push(`${vis(s.runtime)}: サインインが切れている`);
@@ -742,7 +783,7 @@ function statusLine() {
 
 // ---- 画面 ----
 
-let view = {};   // 今の画面 { update, lineAdded, linesReset }
+let view = {};   // 今の画面 { update, lineAdded, linesReset, scrolled }
 const root = () => document.getElementById("view");
 
 function viewInbox() {
@@ -782,20 +823,42 @@ function lineEl(l) {
     h("span", { class: "line-text", text: visBlock(lineText(l)) }));
 }
 
+// セッションの画面。並びは「題・流れ・カード・帯・状態の行・入力欄」（カードは最新の行と入力欄の間）。
+// 新しい承認待ちが来た時、最下部の近くに居ればカードの頭へ寄せ、離れていれば動かさずに帯（承認待ち N 件 → 見る）を出す。
 function viewSession(id) {
   S.cur = { id, session: null, turn: null, approvals: [], lines: [], minSeq: 0, maxSeq: 0, more: false };
   const head = h("div", { class: "s-head" });
-  const cards = h("div");
+  const cards = h("div", { class: "cards" });
+  const band = h("button", { class: "band", type: "button", hidden: true });
+  const bar = h("div", { class: "state-bar" });
   const older = h("button", { class: "btn small", type: "button", text: "もっと前", hidden: true });
   const list = h("ol", { class: "lines" });
   const text = h("textarea", { class: "input", rows: "3", placeholder: "発言", "aria-label": "発言" });
   const send = h("button", { class: "btn primary", type: "submit", text: "送る" });
   const form = h("form", { class: "composer" }, text, send);
+  let sending = false;
+  // 生きたターンが在る間は送れない（送ると turn_active）。書いた本文は残す
+  const busy = () => BUSY.includes(S.cur?.session?.status);
+  const syncSend = () => {
+    send.disabled = sending || busy();
+    text.placeholder = busy() ? "実行中は送れません" : "発言";
+  };
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!text.value.trim()) return;
-    const r = await act(send, () => api("POST", `/api/sessions/${id}/messages`, { text: text.value }));
-    if (r) text.value = "";
+    if (!text.value.trim() || sending || busy()) return;
+    sending = true;
+    syncSend();
+    try {
+      await api("POST", `/api/sessions/${id}/messages`, { text: text.value });
+      text.value = "";
+      // 決まったカードは、次の発言を送れた時に外す
+      if (S.cur?.id === id) S.cur.approvals = S.cur.approvals.filter((a) => approvalOf(a).status === "pending");
+    } catch (err) {
+      showMsg(errNodes(err));
+    } finally {
+      sending = false;
+      render();
+    }
   });
   older.addEventListener("click", async () => {
     const c = S.cur;
@@ -807,13 +870,92 @@ function viewSession(id) {
     list.prepend(...r.lines.map(lineEl));
     older.hidden = !c.more;
   });
-  fill(root(), head, cards, h("section", { class: "sec" }, h("h2", { text: "流れ" }), older, list), form);
+  fill(root(), head, h("section", { class: "sec" }, h("h2", { text: "流れ" }), older, list), cards, band, bar, form);
   loadCur(id);
 
   let cardsShown = [];
   let cardsLevel = null;
-  const nearBottom = () => window.innerHeight + window.scrollY >= document.body.scrollHeight - 120;
+  let opened = false;        // 最初の読み込みが済んだ（その時の承認待ちは「新しい」に数えない）
+  const seen = new Set();    // 出した事の在る承認待ちの id
+  let bandOn = false;
+  let follow = false;        // 決めた後、結果の行を追う（上へ戻されたら止める）
+  let followY = 0;
+  const nearBottom = (px) => window.innerHeight + window.scrollY >= document.body.scrollHeight - px;
   const toBottom = () => window.scrollTo(0, document.body.scrollHeight);
+  // 最新の行が見える所まで下げる（決まったカードが行と入力欄の間に残るので、最下部だけでは行が隠れる）
+  const toLatest = () => {
+    toBottom();
+    const last = list.lastElementChild;
+    if (last && last.getBoundingClientRect().top < document.querySelector(".top").offsetHeight) last.scrollIntoView({ block: "end" });
+    followY = window.scrollY;
+  };
+  const firstPending = () => cards.querySelector("article.approval:not(.decided)");
+  const onScreen = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.top < window.innerHeight && r.bottom > 0;
+  };
+  // カードの頭へ寄せる。寄せた直後は、指の下に来た決定のボタンを押させない
+  const showCard = (el) => {
+    el.scrollIntoView({ block: "start" });
+    bandOn = false;
+    band.hidden = true;
+    armGuard();
+  };
+  const syncBand = () => {
+    const pend = cards.querySelectorAll("article.approval:not(.decided)");
+    if (pend.length === 0 || pend[0].getBoundingClientRect().top < window.innerHeight - 60) bandOn = false;
+    band.hidden = !bandOn;
+    if (bandOn) band.textContent = `承認待ち ${pend.length} 件 → 見る`;
+  };
+  band.addEventListener("click", () => {
+    const el = firstPending();
+    if (el) showCard(el);
+  });
+  // 決めた後: まだ待っている物が在れば動かさない（押した位置に次のカードを動かさない）。無ければ結果の行を追う
+  const onDecided = () => {
+    if (S.cur?.id !== id || firstPending()) return;
+    follow = true;
+    toLatest();
+  };
+  // 状態と次の操作（入力欄の上の 1 行）
+  const stateBar = (c) => {
+    const s = c.session;
+    const t = c.turn;
+    const idle = s.status === "idle";
+    let label = "待機";
+    let cls = "";
+    let hint = null;
+    let op = null;
+    if (s.status === "running" || s.status === "queued") {
+      label = s.status === "running" ? "実行中" : "順番待ち";
+      cls = "running";
+      op = ["止める", "stop", "quiet-red"];
+    } else if (s.status === "waiting_approval") {
+      label = "承認待ち";
+      cls = "red";
+      hint = "上のカードで決めます";
+    } else if (s.status === "quota_wait") {
+      label = s.retry_due_at ? `枠待ち（${hhmm(s.retry_due_at)} ごろ再開）` : "枠待ち";
+      cls = "quota_wait";
+    } else if (s.status === "failed" || (idle && t?.status === "failed")) {
+      label = "失敗";
+      cls = "failed";
+      op = ["続ける", "continue", "primary"];
+    } else if (s.status === "interrupted" || (idle && (t?.status === "interrupted" || t?.status === "stopped"))) {
+      label = "中断";
+      cls = "failed";
+      op = ["続ける", "continue", "primary"];
+    } else if (idle && t?.status === "done") {
+      label = "完了";
+    }
+    let btn = null;
+    if (op) {
+      // 決定のボタンと同じ守りに入れる（カードを決めた直後に、寄った先のこのボタンを押させない）
+      btn = h("button", { class: `btn ${op[2]}`, type: "button", text: op[0], "data-decide": "1", "data-ready": "1" });
+      btn.addEventListener("click", () => act(btn, () => api("POST", `/api/sessions/${id}/${op[1]}`)));
+    }
+    return [h("span", { class: "state-label" }, badge(label, cls), hint ? h("span", { class: "muted", text: ` ${hint}` }) : null), btn];
+  };
   // 上限を超えた古い行を外す（読んでいる位置がずれないように、外した高さだけ戻す）
   const trim = () => {
     const c = S.cur;
@@ -833,37 +975,55 @@ function viewSession(id) {
   return {
     // open: 承認待ちが在ればカードを見せ、無ければ最下部。keep: 最下部に居た時だけ最下部、ほかは位置を保つ。
     linesReset(mode) {
-      const stick = nearBottom();
+      const stick = nearBottom(120);
       const y = window.scrollY;
       fill(list, ...S.cur.lines.map(lineEl));
       older.hidden = !S.cur.more;
+      if (!opened) {
+        opened = true;
+        for (const a of cardsShown) if (a.status === "pending") seen.add(a.id);
+      }
       if (mode === "open") {
-        const pending = cards.querySelector("article.approval:not(.decided)");
-        if (pending) pending.scrollIntoView({ block: "start" });
+        const pending = firstPending();
+        if (pending) showCard(pending);
         else toBottom();
       } else if (stick) toBottom();
       else window.scrollTo(0, y);
+      syncBand();
     },
+    // 承認待ちのカードが画面に在る間は、行が足されてもカードを動かさない（画面の外へ押し出さない）
     lineAdded(l) {
-      const stick = nearBottom();
+      const stick = nearBottom(120);
+      const pend = firstPending();
+      const keep = pend && onScreen(pend) ? pend.getBoundingClientRect().top : null;
       list.append(lineEl(l));
       trim();
-      if (stick) toBottom();
+      if (keep !== null) {
+        const d = pend.getBoundingClientRect().top - keep;
+        if (d) window.scrollBy(0, d);
+      } else if (!pend && follow) toLatest();
+      else if (!pend && stick) toBottom();
+      syncBand();
+    },
+    scrolled() {
+      if (follow && window.scrollY < followY - 50) follow = false;
+      syncBand();
     },
     update() {
       const c = S.cur;
+      syncSend();
       if (!c.session) {
-        fill(head, h("p", { class: "muted", text: c.error ? `読めない: ${c.error}` : "読み込み中…" }));
+        fill(head, h("p", { class: "muted" }, c.error ? ["読めない: ", c.error] : "読み込み中…"));
         return;
       }
       const s = c.session;
-      const btns = h("div", { class: "actions" });
+      const btns = h("div", { class: "actions head-actions" });
       const post = (label, path, cls) => {
         const b = h("button", { class: `btn ${cls ?? ""}`, type: "button", text: label });
         b.addEventListener("click", () => act(b, () => api("POST", `/api/sessions/${id}/${path}`)));
         btns.append(b);
       };
-      if (STOPPABLE.includes(s.status)) post("止める", "stop", "red");
+      if (STOPPABLE.includes(s.status)) post("止める", "stop", "quiet-red");
       if (s.status === "quota_wait") post("やり直さない", "cancel-retry");
       if (RESUMABLE.includes(s.status) || (c.turn && RESUMABLE.includes(c.turn.status) && s.status === "idle")) post("続ける", "continue", "primary");
       for (const n of [...S.inbox.waiting, ...S.inbox.info]) {
@@ -882,32 +1042,48 @@ function viewSession(id) {
           c.turn?.error_kind ? h("span", { class: "muted" }, " 誤りの種類: ", term(ERROR_KIND, c.turn.error_kind)) : null),
         btns.childElementCount ? btns : null,
       );
+      fill(bar, stateBar(c));
       // 承認が変わった時だけ描き直す（押しかけの 2 段目を消さない）。描き直したら決定のボタンを少しの間止める
       const shown = c.approvals.map(approvalOf);
       if (shown.length !== cardsShown.length || shown.some((a, i) => a !== cardsShown[i]) || cardsLevel !== level()) {
+        const stick = nearBottom(NEAR_PX);
         cardsShown = shown;
         cardsLevel = level();
-        fill(cards, ...shown.map((a) => approvalCard(a)));
+        fill(cards, ...shown.map((a) => approvalCard(a, { onDecided })));
         armGuard();
+        const fresh = opened ? shown.filter((a) => a.status === "pending" && !seen.has(a.id)) : [];
+        for (const a of shown) if (a.status === "pending") seen.add(a.id);
+        if (fresh.length) {
+          follow = false;
+          if (stick) showCard(cards.querySelector(`[data-approval="${fresh[0].id}"]`));
+          else bandOn = true;
+        }
       }
+      syncBand();
     },
   };
 }
 
 function viewApproval(id) {
   const box = h("div", {}, h("p", { class: "muted", text: "読み込み中…" }));
-  fill(root(), box);
+  const back = h("p", { hidden: true });   // 決めた後: あなたの番に戻る（残り N）
+  fill(root(), box, back);
   let a = null;
   api("GET", `/api/approvals/${id}`).then((r) => {
     a = mergeApproval(r);
     render();
-  }, (e) => fill(box, h("p", { class: "warn", text: `読めない: ${errText(e)}` })));
+  }, (e) => fill(box, h("p", { class: "warn" }, "読めない: ", errNodes(e))));
   let shown = null;
   let shownLevel = null;
   return {
     update() {
       if (!a) return;
       const cur = approvalOf(a);
+      back.hidden = cur.status === "pending";
+      if (!back.hidden) {
+        const left = S.inbox.waiting.filter((n) => n.approval?.id !== id).length;
+        fill(back, h("a", { class: "btn primary", href: "#/", text: `あなたの番に戻る（残り ${left}）` }));
+      }
       if (shown === cur && shownLevel === level()) return;   // 押しかけの 2 段目を消さない
       shown = cur;
       shownLevel = level();
@@ -948,7 +1124,7 @@ function viewNew() {
     fill(note, ps.length ? null : h("p", { class: "note", text: "プロジェクトがありません。設定で登録します。" }));
     go.disabled = ps.length === 0;
     showPath();
-  }, (e) => showMsg(errText(e)));
+  }, (e) => showMsg(errNodes(e)));
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const body = { project_id: sel.value, text: text.value };
@@ -1004,7 +1180,7 @@ function viewSettings() {
       const ps = await api("GET", "/api/projects");
       fill(projs, ...(ps.length ? ps.map((p) => policyForm(p, can)) : [empty("まだありません")]));
     } catch (e) {
-      fill(projs, h("p", { class: "warn", text: errText(e) }));
+      fill(projs, h("p", { class: "warn" }, errNodes(e)));
     }
     if (!can) {
       fill(devs, empty("端末の一覧は、登録した端末で見られます"));
@@ -1023,7 +1199,7 @@ function viewSettings() {
             h("span", { class: "muted", text: ` 登録 ${when(d.created_at)}${d.last_seen_at ? `・最後 ${when(d.last_seen_at)}` : ""}` })), rm);
       })));
     } catch (e) {
-      fill(devs, h("p", { class: "warn", text: errText(e) }));
+      fill(devs, h("p", { class: "warn" }, errNodes(e)));
     }
   };
   addForm.addEventListener("submit", async (e) => {
@@ -1058,6 +1234,7 @@ function viewPair(code) {
     if (r !== undefined) {
       S.revoked = false;
       S.me = await api("GET", "/api/me").catch(() => S.me);
+      keepMsg = true;
       location.hash = "#/";
     }
   });
@@ -1066,6 +1243,7 @@ function viewPair(code) {
 }
 
 let pairCode = null;
+let keepMsg = false;   // 次の画面の移りで上の知らせを消さない（登録しました、など移る前に出す物）
 
 function route() {
   const hash = location.hash;
@@ -1078,6 +1256,8 @@ function route() {
   let tab = "inbox";
   if (path !== "/pair") pairCode = null;
   if (S.cur && !path.startsWith(`/s/${S.cur.id}`)) S.cur = null;
+  if (keepMsg) keepMsg = false;
+  else hideMsg();   // 画面を移ったら上の知らせを消す
   let r;
   if (path === "/pair" && pairCode) {
     r = viewPair(pairCode);
@@ -1106,9 +1286,14 @@ function route() {
   armGuard();
 }
 
+const TITLE = document.title;
+
 function render() {
   const n = S.inbox.waiting.length;
   document.getElementById("inbox-count").textContent = n ? ` ${n}` : "";
+  // タブの題の頭に、承認待ち・質問の件数
+  const asks = S.inbox.waiting.filter((x) => x.approval && approvalOf(x.approval).status === "pending").length;
+  document.title = asks ? `(${asks}) ${TITLE}` : TITLE;
   view.update?.();
   syncDecide();
 }
@@ -1119,5 +1304,7 @@ setInterval(() => {
 }, 1000);
 
 window.addEventListener("hashchange", route);
+window.addEventListener("scroll", () => view.scrolled?.(), { passive: true });
+document.documentElement.style.setProperty("--top-h", `${document.querySelector(".top").offsetHeight}px`);
 route();
 stream();
