@@ -212,7 +212,7 @@ test("基盤の子の印（SAN_TURN）が付いた所からの承認は 403。�
   assert.deepEqual(g.runtime.answers, []);
   // 子の環境に印が入っている（core が足す）。命令の側も self で必ず訊く
   assert.equal(g.runtime.specs[0]!.env.SAN_TURN, turnId);
-  assert.equal(g.gate.mustAsk(g.project.path, "Bash", { command: `san approve ${a.id}` }), true);
+  assert.equal(g.gate.judge(g.project.path, {}, "Bash", { command: `san approve ${a.id}` }), "ask");
 });
 
 test("印は鍵が在れば（空文字でも）印ありとして 403", async () => {
@@ -291,14 +291,17 @@ test("policy の許可の組で通す（npm test）", async () => {
   assert.deepEqual(approvals(turnId), []);
 });
 
-test("forceAsk は mustAsk に束ねられている", async () => {
-  g = setup({ turns: [[START, { emit: { type: "result", conversationId: "c1", usage: USAGE } }]] });
+test("TurnSpec.judge は Gate.judge（ask と同じ判定。プロジェクトの許可の組つき）に束ねられている", async () => {
+  g = setup({ turns: [[START, { emit: { type: "result", conversationId: "c1", usage: USAGE } }]] }, { policy: JSON.stringify({ bash_allow: ["npm test"] }) });
   const turnId = start();
   await waitFor(() => turnStatus(turnId) === "done", "done");
   const spec = g.runtime.specs[0]!;
-  assert.equal(spec.forceAsk("Bash", { command: "git -C x push" }), true);
-  assert.equal(spec.forceAsk("Bash", { command: "ls" }), false);
-  assert.equal(spec.forceAsk("Write", { file_path: join(g.project.path, ".git", "config") }), true);
+  assert.equal(spec.judge("Bash", { command: "git -C x push" }), "ask");   // 必ず訊く型
+  assert.equal(spec.judge("Bash", { command: "ls" }), "pass");             // 通す型
+  assert.equal(spec.judge("Bash", { command: "npm test" }), "pass");       // 許可の組
+  assert.equal(spec.judge("Bash", { command: "node -e 1" }), "ask");       // 既定で訊く
+  assert.equal(spec.judge("Write", { file_path: join(g.project.path, ".git", "config") }), "ask");
+  assert.equal(spec.judge("Skill", { skill: "p" }), "ask");
 });
 
 test("質問: 必ず行を作り（kind=question）、答えは ', ' で繋いで基盤へ。answers が無い・形が違えば 422", async () => {
