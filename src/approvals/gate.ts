@@ -6,6 +6,7 @@ import { audit, type Actor } from "../core/audit.ts";
 import { createNotice, handleApprovalNotice } from "../core/notices.ts";
 import { CoreError, type Ctx } from "../core/store.ts";
 import { newId } from "../lib/id.ts";
+import type { PeerOrigin } from "../os/peer.ts";
 import type { Ask, Gate, Policy } from "../ports.ts";
 import type { Answer, Question } from "../runtime/types.ts";
 import { effectivePolicy } from "./policy.ts";
@@ -26,7 +27,8 @@ export type ApprovalRow = {
 // A18 の本文。answers は API の形（問いの文 → label の配列か 1 つの文字列）。
 export type Decision = { behavior: "allow" | "deny"; confirm?: boolean; answers?: unknown; message?: string };
 // 決める人。turn は要求元の SAN_TURN（基盤の子の印。自己申告）。鍵が在れば（空文字でも）断る（§5.5 の 5）。
-export type Decider = Actor & { turn?: string | null };
+// origin はソケットの相手の見分け（src/os/peer.ts）。turn・unknown なら断る。無い（TCP・調べない OS）なら印だけ。
+export type Decider = Actor & { turn?: string | null; origin?: PeerOrigin };
 
 export type GateOptions = {
   ctx: Ctx;              // core と同じ物（トランザクションと確定後の emit を共有する）
@@ -150,15 +152,23 @@ export class ApprovalGate implements Gate {
   }
 
   // 承認を決める（A18・CLI の approve / deny / answer）。http が直に呼ぶ。勝てば決めた後の行を返す。
-  // 404 無い ／ 403 印の在る所から ／ 409 already_decided（時間切れ・取り消しの後を含む）／ 409 confirm_required ／ 422 答えの形
+  // 404 無い ／ 403 印の在る所・基盤の子から（marked_origin）・要求元が分からない（origin_unknown）／ 409 already_decided（時間切れ・取り消しの後を含む）／ 409 confirm_required ／ 422 答えの形
   decide(approvalId: string, d: Decision, by: Decider): ApprovalRow {
     const ctx = this.#ctx;
     const out = ctx.tx(() => {
       const row = getApproval(ctx, approvalId);
       if (!row) throw new CoreError(404, "not_found", "承認が無い");
       if (by.turn !== undefined && by.turn !== null) {   // 鍵が在れば（空文字でも）印あり
-        audit(ctx, by, "approval.refuse_marked", approvalId, { turn: by.turn });
-        return { refused: true as const };
+        audit(ctx, by, "approval.refuse_marked", approvalId, { reason: "header", turn: by.turn });
+        return { refused: "marked_origin" as const };
+      }
+      if (by.origin?.kind === "turn") {
+        audit(ctx, by, "approval.refuse_marked", approvalId, { reason: "peer", unit: by.origin.unit });
+        return { refused: "marked_origin" as const };
+      }
+      if (by.origin?.kind === "unknown") {
+        audit(ctx, by, "approval.refuse_marked", approvalId, { reason: "unknown", detail: by.origin.reason });
+        return { refused: "origin_unknown" as const };
       }
       if (d.behavior !== "allow" && d.behavior !== "deny") throw new CoreError(422, "invalid_behavior", "behavior は allow か deny");
       if (row.status !== "pending") throw new CoreError(409, "already_decided", "もう決まっている");
@@ -189,7 +199,8 @@ export class ApprovalGate implements Gate {
       ctx.emit({ type: "approval", approvalId });
       return { refused: false as const, status, answer };
     });
-    if (out.refused) throw new CoreError(403, "marked_origin", "基盤の子（SAN_TURN の在る所）からは承認できない");
+    if (out.refused === "marked_origin") throw new CoreError(403, "marked_origin", "基盤の子（SAN_TURN の在る所・作業セッションの scope の中）からは承認できない");
+    if (out.refused === "origin_unknown") throw new CoreError(403, "origin_unknown", "要求元を確かめられなかった（基盤の子でないと分からないので断った）");
     this.#settle(approvalId, out.status, out.answer);
     return getApproval(ctx, approvalId)!;
   }
