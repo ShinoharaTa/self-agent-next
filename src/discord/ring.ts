@@ -8,13 +8,20 @@ import { MessageFlag, type AllowedMentions, type Snowflake } from "./types.ts";
 
 export type Ringed = { content: string; allowed_mentions: AllowedMentions; flags: number };
 
-// 1 通目（first）だけが鳴りうる。content は出口を通した後の本文
+export const CONTENT_MAX = 2000;   // 1 通の上限（UTF-16 の単位）
+
+// 鳴らす投稿の頭。2000 字で分ける物は、分ける前にこれを頭に入れる（分けた後に足すと 1 通目が上限を超えて 400 になる）
+export const mentionHead = (ownerId: Snowflake): string => `<@${ownerId}> `;
+
+// 1 通目（first）だけが鳴りうる。content は出口を通した後の本文（頭に mentionHead が在れば足さない）。
+// 上限を超える物は最後の守りで切る（呼び手が頭を入れてから分けていれば、ここでは切れない）
 export function ringed(ring: Ring, ownerId: Snowflake, content: string, first = true): Ringed {
   if (ring === "mention" && first) {
-    return { content: `<@${ownerId}> ${content}`, allowed_mentions: { parse: [], users: [ownerId] }, flags: MessageFlag.SuppressEmbeds };
+    const head = mentionHead(ownerId);
+    return { content: clip(content.startsWith(head) ? content : head + content), allowed_mentions: { parse: [], users: [ownerId] }, flags: MessageFlag.SuppressEmbeds };
   }
   return {
-    content, allowed_mentions: { parse: [] },
+    content: clip(content), allowed_mentions: { parse: [] },
     flags: MessageFlag.SuppressEmbeds | (ring === "plain" ? 0 : MessageFlag.SuppressNotifications),
   };
 }
@@ -22,4 +29,10 @@ export function ringed(ring: Ring, ownerId: Snowflake, content: string, first = 
 // 出来事から（表を引く）
 export function ringedFor(e: RingEvent, ownerId: Snowflake, content: string, o: { first?: boolean; followed?: boolean } = {}): Ringed {
   return ringed(ringOf(e, o.followed === undefined ? {} : { followed: o.followed }), ownerId, content, o.first ?? true);
+}
+
+function clip(s: string): string {
+  if (s.length <= CONTENT_MAX) return s;
+  const cut = /[\uD800-\uDBFF]/.test(s[CONTENT_MAX - 3] ?? "") ? CONTENT_MAX - 3 : CONTENT_MAX - 2;   // サロゲートの対を割らない
+  return s.slice(0, cut) + " …";
 }

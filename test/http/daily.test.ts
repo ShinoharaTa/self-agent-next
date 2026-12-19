@@ -61,7 +61,7 @@ test("記録: 分類器が通した push・マージ・外への書き込み・�
   assert.equal(r.counts.cards.total, 1);
   assert.equal(r.counts.cards.allowed, 1);
   assert.deepEqual(r.counts.cards.allowed_by, { discord: 0, cli: 1, other: 0 });
-  assert.ok(r.lines.includes("分類器が通した: push 1 · マージ 1 · 作業フォルダの外への書き込み 1（道具の行に判定を掛け直した数）"), r.lines.join("\n"));
+  assert.ok(r.lines.includes("分類器が通した: push 1 · マージ 1 · 作業フォルダの外への書き込み 1（概数。道具の行の要約に判定を掛け直した数。口が捨てた進み具合の投稿は含まない）"), r.lines.join("\n"));
   assert.ok(r.lines.includes("分類器が断った: 1"));
   assert.ok(r.lines.includes("カード 1（質問 0）: 許した 1（CLI 1） · 断った 0 · 時間切れ 0 · 取り消し 0 · 待ち 0"));
   // CLI は同じ行

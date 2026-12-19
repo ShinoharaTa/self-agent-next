@@ -167,7 +167,7 @@ export type CommandOption = {
 };
 export type ApplicationCommand = {
   id?: Snowflake; type?: number; name: string; description: string; options?: CommandOption[];
-  default_member_permissions?: string | null; contexts?: number[] | null;
+  default_member_permissions?: string | null; dm_permission?: boolean; contexts?: number[] | null;
 };
 // interaction の data の options（押された・打たれた値）。focused は autocomplete の打っている欄
 export type InteractionOption = { type: number; name: string; value?: string | number | boolean; focused?: boolean; options?: InteractionOption[] };

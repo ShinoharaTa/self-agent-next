@@ -13,7 +13,7 @@ import { audit, type Actor } from "../core/audit.ts";
 import { claimReport, dailyCounts, dailyLines, dueDay, ensureReport, latestReport, storedReport, windowOf, type DailyReport } from "../core/daily.ts";
 import { discordEnabled, setDiscordEnabled } from "../core/discord-flag.ts";
 import { checkPin, clearPin, PIN_MAX, pinState, pinStatus, setPin, unlockPin } from "../core/pin.ts";
-import { checkGrant, cleanText, consumeGrant, endGrant, followUsed, GRANT_TEXT_MAX, issueGrant, relayGrant, withOriginal } from "../core/grants.ts";
+import { checkGrant, cleanText, consumeGrant, endGrant, followOrigin, followUsed, GRANT_TEXT_MAX, issueGrant, relayGrant, withOriginal } from "../core/grants.ts";
 import { checkHandLimit, handUse } from "../core/hand-limits.ts";
 import { parseDigest, type Digest } from "../core/digest.ts";
 import { ringOf } from "../core/ring.ts";
@@ -101,6 +101,7 @@ const DISCORD_ID = /^[0-9]{1,20}$/;          // Discord の id（snowflake）
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const GRANT_HEX = /^[0-9a-f]{32}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const SAN_TEXT_MAX = 6000;   // /san new・send の文（Discord の command の文字列の欄の上限。CLI には上限が無いので Discord の上限に合わせる。D11）
 const PROOF_KEYS = ["actor_user_id", "interaction_id"];   // /san の直の道（A10・A13・A14 の via=discord。D11）
 const ENDED_TURN = ["done", "failed", "stopped", "interrupted", "quota_wait", "retried"];
 export const HAND_TITLE_HEAD = "右腕: ";
@@ -210,7 +211,9 @@ function noticeView(ctx: Ctx, n: NoticeRow): Record<string, unknown> {
     if (s) session = { id: s.id, title: s.title, project: { id: s.project_id, name: s.project_name }, runtime: s.runtime, server: { id: s.server_id, name: s.server_name } };
   }
   const a = n.approval_id ? getApproval(ctx, n.approval_id) : undefined;
-  return { id: n.id, kind: n.kind, session, ...(a ? { approval: approvalView(a) } : {}), body: n.body, due_at: n.due_at, created_at: n.created_at };
+  // 終わり（done）は、札の送りで始まったターンなら右腕が報告する（hand_report: true）。口はそうでない物だけを #右腕 に 1 行（D11。重ねない）
+  const handReport = n.kind === "done" ? { hand_report: n.turn_id === null ? false : followOrigin(ctx, n.turn_id) !== null } : {};
+  return { id: n.id, kind: n.kind, session, ...(a ? { approval: approvalView(a) } : {}), ...handReport, body: n.body, due_at: n.due_at, created_at: n.created_at };
 }
 
 // SSE が出来事の id から引く形。
@@ -282,8 +285,9 @@ export function buildRoutes(d: RouteDeps): Route[] {
   // （actor_user_id = 設定の owner）と interaction の id が要る。1 つの interaction で 2 回は動かさない（discord_commands に SHA-256 だけ）。
   // 違えば 403 discord_mismatch・使った id は 409 interaction_used（audit に残す。id はハッシュの頭だけ）
   const head8 = (v: string): string => createHash("sha256").update(v).digest("hex").slice(0, 8);
-  const discordCommand = (req: Req, action: "new" | "send" | "stop"): void => {
-    if (req.via !== "discord") return;
+  // 照らした後、動かしたセッションの id を note で audit に残す（new はセッションを作った後）。via=discord の文は SAN_TEXT_MAX 字まで（422）
+  const discordCommand = (req: Req, action: "new" | "send" | "stop"): ((sessionId: string) => void) => {
+    if (req.via !== "discord") return () => undefined;
     const actor = req.body.actor_user_id;
     const iid = req.body.interaction_id;
     const owner = d.config.discord.owner_user_id;
@@ -292,6 +296,8 @@ export function buildRoutes(d: RouteDeps): Route[] {
       audit(ctx, actorOf(req), "discord.command_refuse", action, { actor: typeof actor === "string" ? head8(actor) : null, interaction: typeof iid === "string" ? head8(iid) : null });
       throw new CoreError(403, "discord_mismatch", "押した人がオーナーでないか、interaction の id が無い");
     }
+    const text = req.body.text;
+    if (action !== "stop" && typeof text === "string" && text.length > SAN_TEXT_MAX) bad(`text は ${SAN_TEXT_MAX} 字まで`);
     const h = createHash("sha256").update(iid).digest("hex");
     const r = db.prepare("INSERT INTO discord_commands (interaction_sha256, server_id, action, at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING")
       .run(h, ctx.serverId, action, ctx.clock.now());
@@ -299,7 +305,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
       audit(ctx, actorOf(req), "discord.command_refuse", action, { reason: "used", interaction: h.slice(0, 8) });
       throw new CoreError(409, "interaction_used", "この interaction はもう使った");
     }
-    audit(ctx, actorOf(req), "discord.command", action, { interaction: h.slice(0, 8) });
+    return (sessionId) => audit(ctx, actorOf(req), "discord.command", action, { interaction: h.slice(0, 8), session_id: sessionId });
   };
   const reportView = (r: DailyReport, stored: boolean): Record<string, unknown> =>
     ({ date: r.date, from_at: r.from_at, to_at: r.to_at, counts: r.counts, lines: dailyLines(r, d.config.timezone), created_at: r.created_at, posted_at: r.posted_at, stored });
@@ -444,11 +450,12 @@ export function buildRoutes(d: RouteDeps): Route[] {
           if (model === undefined) model = d.config.claude.model;
           if (effort === undefined && EFFORTS.includes(d.config.claude.effort as Effort)) effort = d.config.claude.effort;
         }
-        discordCommand(req, "new");
+        const noted = discordCommand(req, "new");
         const r = core.createSession({
           projectId, ...(title === undefined ? {} : { title }), model: model ?? null, effort: (effort ?? null) as Effort | null,
           ...(text === undefined ? {} : { text }),
         }, actorOf(req));
+        noted(r.session.id);
         if (g) {
           consumeGrant(ctx, g, r.session.id, r.turn?.id ?? null, "new", actorOf(req));
           handUse(ctx, "new");
@@ -502,8 +509,10 @@ export function buildRoutes(d: RouteDeps): Route[] {
         const text = reqStr(req.body, "text");
         if (req.via !== "hand") {
           session(id!);
-          discordCommand(req, "send");
-          return ok({ turn: turnView(core.send(id!, text, actorOf(req))) });
+          const noted = discordCommand(req, "send");
+          const turn = core.send(id!, text, actorOf(req));
+          noted(id!);
+          return ok({ turn: turnView(turn) });
         }
         const g = checkGrant(ctx, req.body.grant, session(id!).project_id, "send", actorOf(req));
         checkHandLimit(ctx, "send", actorOf(req));   // 送るは 1 時間 20 回（Server の台帳で数える。D9b）
@@ -530,7 +539,10 @@ export function buildRoutes(d: RouteDeps): Route[] {
         }
         if (req.via === "discord") {
           session(id!);
-          discordCommand(req, "stop");
+          const noted = discordCommand(req, "stop");
+          const stopped = await core.stopSession(id!, actorOf(req));
+          noted(id!);
+          return ok({ session: stopped });
         }
         return ok({ session: await core.stopSession(id!, actorOf(req)) });
       },

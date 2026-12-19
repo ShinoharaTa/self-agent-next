@@ -4,7 +4,7 @@
 // - quiet = 鳴らさない（mention 無し・SUPPRESS_NOTIFICATIONS）
 // - plain = mention 無し・通知の抑えも無し（オーナーの発言への右腕の返事。今までの形のまま）
 // 同じ出来事で 2 か所を鳴らさない: 誤り・中断は口が `#右腕` に出す 1 行（turn_failed・turn_interrupted）だけが鳴り、右腕の報告（report_failed・
-// report_interrupted）は鳴らさない。プロジェクトのスレッドの進み具合は全部 quiet（§4）。枠待ちは `#右腕` に出さず、スレッドでも鳴らさない（T2）
+// report_interrupted）は鳴らさない。終わりは、札の送りで始まったターンなら右腕の報告（report_done）、ほかは口の 1 行（turn_done）の片方だけ。プロジェクトのスレッドの進み具合は全部 quiet（§4）。枠待ちは `#右腕` に出さず、スレッドでも鳴らさない（T2）
 export type Ring = "mention" | "quiet" | "plain";
 
 export type RingEvent =
@@ -12,6 +12,8 @@ export type RingEvent =
   | "card_failed"          // カードを出せなかった（承認待ちが CLI だけになる。カードの代わり）
   | "turn_failed"          // ターンが誤りで止まった（#右腕 に 1 行）
   | "turn_interrupted"     // ターンが中断した（Server の上げ直しなど。#右腕 に 1 行）
+  | "turn_done"            // 札の送りで始まっていないターン（CLI・/san new・/san send）の終わり（#右腕 に 1 行。札の送りのターンは右腕の報告だけ）
+  | "signin"               // サインインの期限（#22 の Webhook の代わり）
   | "report_done"          // 右腕の終わりの報告（続きを送らなかった時だけ鳴らす）
   | "report_failed"        // 右腕の誤りの報告（鳴らすのは turn_failed の 1 行）
   | "report_interrupted"   // 右腕の中断の報告（同じく turn_interrupted）
@@ -34,6 +36,8 @@ export const RING_TABLE: Record<RingEvent, Rule> = {
   card_failed: "mention",
   turn_failed: "mention",
   turn_interrupted: "mention",
+  turn_done: "mention",
+  signin: "mention",
   report_done: "unless_follow",
   report_failed: "quiet",
   report_interrupted: "quiet",

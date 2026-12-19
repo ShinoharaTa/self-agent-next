@@ -21,6 +21,17 @@ test("時刻: 設定の timezone の 08:00。過ぎていれば今日、まだ�
   assert.equal(localAt("2026-03-09", 8, "America/New_York"), Date.UTC(2026, 2, 9, 12, 0));
 });
 
+test("窓は暦で: 設定の timezone の 08:00 〜 翌 08:00。夏時間の境の日は 23・25 時間", () => {
+  const H_ = 60 * 60_000;
+  const len = (d: string, tz: string) => { const w = windowOf(d, tz); return (w.to - w.from) / H_; };
+  assert.equal(len("2026-12-19", "Asia/Tokyo"), 24);
+  assert.equal(len("2026-03-08", "America/New_York"), 23, "3 月 8 日の 2 時に 1 時間進む");
+  assert.equal(len("2026-03-09", "America/New_York"), 24);
+  assert.equal(len("2026-11-01", "America/New_York"), 25, "11 月 1 日の 2 時に 1 時間戻る");
+  assert.deepEqual(windowOf("2026-03-08", "America/New_York"), { from: Date.UTC(2026, 2, 7, 13, 0), to: Date.UTC(2026, 2, 8, 12, 0) });
+  assert.equal(windowOf("2026-03-09", "America/New_York").from, windowOf("2026-03-08", "America/New_York").to, "窓は隙間なく続く");
+});
+
 function setup(bornAt: number) {
   const t = openTmpDb();
   const clock = createFakeClock(bornAt);
@@ -46,6 +57,11 @@ test("1 日に 1 回: 入れた時より前に終わる窓は作らない・時�
     assert.equal(ensureReport(ctx, env, "Asia/Tokyo"), false, "2 回作らない");
     clock.advance(24 * H);
     assert.deepEqual(rows(ctx), ["2026-12-16", "2026-12-17"]);
+    // /san の interaction の表は、毎朝の記録の時に 7 日より古い行を消す
+    ctx.db.prepare("INSERT INTO discord_commands (interaction_sha256, server_id, action, at) VALUES ('old', 'v1', 'send', ?), ('new', 'v1', 'send', ?)")
+      .run(clock.now() - 7 * 24 * H - 1, clock.now() - 6 * 24 * H);
+    clock.advance(24 * H);
+    assert.deepEqual((ctx.db.prepare("SELECT interaction_sha256 AS h FROM discord_commands").all() as { h: string }[]).map((r) => r.h), ["new"]);
     d.close();
   } finally {
     t.close();
@@ -87,7 +103,7 @@ test("記録の行: 分類器が通した push・マージ・外への書き込�
   assert.deepEqual(lines, [
     "【毎朝の記録】12/18 08:00 〜 12/19 08:00（Asia/Tokyo）",
     "セッション 3（新しく 1）· ターン 7（終わり 5・誤り 1・中断 1・止めた 0・枠待ち 0）",
-    "分類器が通した: push 2 · マージ 1 · 作業フォルダの外への書き込み 4（道具の行に判定を掛け直した数）",
+    "分類器が通した: push 2 · マージ 1 · 作業フォルダの外への書き込み 4（概数。道具の行の要約に判定を掛け直した数。口が捨てた進み具合の投稿は含まない）",
     "分類器が断った: 3",
     "カード 5（質問 1）: 許した 3（Discord 2・CLI 1） · 断った 1（Discord 1） · 時間切れ 1 · 取り消し 0 · 待ち 0",
     "PIN の違い 1（閉じた 0）",

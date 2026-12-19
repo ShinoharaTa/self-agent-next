@@ -23,7 +23,7 @@ import {
 } from "./types.ts";
 
 export const COMMAND_NAME = "san";
-export const TEXT_MAX = 4000;            // 頼む文（Server の GRANT_TEXT_MAX・口の MESSAGE_TEXT_MAX と同じ）
+export const TEXT_MAX = 6000;            // 頼む文（Discord の command の文字列の欄の上限。Server も via=discord の A10・A13 で同じ数で断る）
 export const CHOICES_MAX = 25;           // autocomplete の候補（Discord の上限）
 export const CHOICE_NAME_MAX = 100;      // 候補の名前（Discord の上限）
 export const FULL_POSTS_MAX = 5;         // 全文の通の上限（設計に数が無いので 5 通 = 約 1 万字。残りは CLI）
@@ -36,9 +36,10 @@ const sub = (name: string, description: string, options: CommandOption[] = []): 
   ({ type: CommandOptionType.SubCommand, name, description, ...(options.length > 0 ? { options } : {}) });
 const SESSION = str("session", "セッション", { required: true, autocomplete: true });
 
-// 口が登録する command（guild の物 1 つ）。contexts: [0] = サーバーの中だけ（DM では出さない）
+// 口が登録する command（guild の物 1 つ）。contexts: [0]・dm_permission: false = サーバーの中だけ（DM では出さない）。
+// default_member_permissions: "0" = 既定で管理者にだけ見える（オーナーは guild の持ち主の想定。見えても押した人の検査は口と Server が今のまま）
 export const COMMAND: ApplicationCommand = {
-  type: 1, name: COMMAND_NAME, description: "san（右腕を通さない直の道）", contexts: [0],
+  type: 1, name: COMMAND_NAME, description: "san（右腕を通さない直の道）", contexts: [0], dm_permission: false, default_member_permissions: "0",
   options: [
     sub("new", "プロジェクトにセッションを起こして頼む", [str("project", "プロジェクト", { required: true, autocomplete: true }), str("text", "頼む文", { required: true, max_length: TEXT_MAX })]),
     sub("send", "セッションに続きを送る", [SESSION, str("text", "送る文", { required: true, max_length: TEXT_MAX })]),
@@ -59,6 +60,7 @@ export const SAY = {
   withheld: "このターンは秘密の置き場を読んだかもしれないので、Discord には出しません。CLI の san read で見てください",
   empty: "（このターンの返事の本文は無い）",
   serverDown: "Server に届きませんでした。CLI で",
+  tooLong: `文は ${TEXT_MAX} 字までです。長い物は CLI で`,
 } as const;
 
 // 比べる形（Discord が足す欄は見ない。省いた真偽は false）
@@ -70,7 +72,8 @@ function shape(o: CommandOption): unknown {
 }
 export function sameCommand(a: ApplicationCommand, b: ApplicationCommand): boolean {
   const norm = (c: ApplicationCommand): unknown => ({
-    type: c.type ?? 1, name: c.name, description: c.description, contexts: c.contexts ?? null, options: (c.options ?? []).map(shape),
+    type: c.type ?? 1, name: c.name, description: c.description, contexts: c.contexts ?? null,
+    default_member_permissions: c.default_member_permissions ?? null, dm_permission: c.dm_permission ?? true, options: (c.options ?? []).map(shape),
   });
   return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
 }
@@ -160,6 +163,7 @@ export class Commands {
   async #run(i: Interaction, name: string, opts: Map<string, string>, place: Place): Promise<string[]> {
     const { server } = this.#o;
     const proof = { actor_user_id: (i.member?.user ?? i.user)!.id, interaction_id: i.id };
+    if ((name === "new" || name === "send") && (opts.get("text") ?? "").length > TEXT_MAX) return [SAY.tooLong];
     switch (name) {
       case "new": {
         const p = await this.#project(opts.get("project") ?? "");

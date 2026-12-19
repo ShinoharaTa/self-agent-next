@@ -232,6 +232,38 @@ test("報告の返事は #右腕 に、どのセッションの件か（頭）�
   assert.ok(content.startsWith(`<@${OWNER_ID}> 【proj · 右腕: ls して】 → <#${thread}>\n`), content);
   assert.deepEqual(p.body.allowed_mentions, { parse: [], users: [OWNER_ID] });
   assert.ok(!content.includes("@everyone") && !content.includes(SECRET_RUN), "出口を通す");
+  // 札の送りで始まったターンの終わりは右腕の報告だけ（口の「終わった」の 1 行と重ねない。D11）
+  await new Promise((res) => setTimeout(res, 300));
+  assert.ok(!posts(c, hand).some((x) => String(x.body.content).includes("終わった: ")), "重ねない");
+});
+
+test("鳴らす報告が 3000 字でも出る（mention は分ける前に頭へ入れる。どの通も 2000 字以内・鳴らすのは 1 通目だけ）", async () => {
+  const c = await setup();
+  const hand = handChannel(c);
+  await take(c, 0);
+  const g = await c.app.call("POST", "/api/grants", { via: "socket", body: { actor_user_id: OWNER_ID, message_id: String(idSeq++), text: "proj で ls して" } });
+  const r = await c.app.call("POST", "/api/sessions", { via: "socket", headers: { "X-Test-As": "hand" }, body: { project_id: c.projectId, text: "ls して", grant: g.json.grant } });
+  assert.equal(r.status, 200, r.text);
+  assert.equal((await c.app.call("POST", "/api/grants/end", { via: "socket", headers: { "X-Test-As": "hand" }, body: { grant: g.json.grant } })).status, 204);
+  const m = (await take(c)).json.messages[0];
+  // 1 行目だけで 1990 字（分けた後に mention を足すと 2000 字を超える長さ）
+  const text = ["長".repeat(1990), ...Array.from({ length: 25 }, (_, i) => `${i} 行目`.padEnd(40, "。"))].join("\n");
+  assert.ok(text.length >= 3000);
+  assert.equal((await giveBack(c, { reply_to: m.message_id, text })).status, 204);
+  await until(() => posts(c, hand).filter((p) => String(p.body.content).includes("行目")).length >= 1, "#右腕 に分けた返事", 10_000);
+  await new Promise((res) => setTimeout(res, 200));
+  const out = posts(c, hand).filter((p) => /長長|行目/.test(String(p.body.content)));
+  assert.ok(out.length >= 2, `通の数 ${out.length}`);
+  for (const p of out) {
+    assert.ok(String(p.body.content).length <= POST_MAX, `${String(p.body.content).length} 字`);
+    assert.equal(p.status, 200, "Discord が断らない");
+  }
+  assert.ok(String(out[0]!.body.content).startsWith(`<@${OWNER_ID}> `));
+  assert.deepEqual(out[0]!.body.allowed_mentions, { parse: [], users: [OWNER_ID] });
+  for (const p of out.slice(1)) {
+    assert.ok(!String(p.body.content).includes(`<@${OWNER_ID}>`));
+    assert.deepEqual(p.body.allowed_mentions, { parse: [] });
+  }
 });
 
 test("古い発言（投稿から 10 分より前・時刻の無い物）は札を取らずに捨て、数を #右腕 に 1 回", async () => {

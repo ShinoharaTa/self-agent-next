@@ -116,6 +116,12 @@ test("登録: 起動の時に設定の guild の command として 1 つ（globa
   assert.equal(posts.length, 1);
   assert.equal(posts[0]!.path, `/api/v10/applications/777/guilds/${GUILD_ID}/commands`);
   assert.equal(posts[0]!.body.name, "san");
+  assert.equal(posts[0]!.body.default_member_permissions, "0", "既定で管理者だけに見える");
+  assert.equal(posts[0]!.body.dm_permission, false);
+  assert.deepEqual(posts[0]!.body.contexts, [0], "guild の中だけ");
+  for (const o of posts[0]!.body.options.filter((x: any) => x.name === "new" || x.name === "send")) {
+    assert.equal(o.options.find((x: any) => x.name === "text").max_length, 6000);
+  }
   assert.deepEqual(posts[0]!.body.options.map((o: any) => o.name), ["new", "send", "stop", "inbox", "status", "full"]);
   assert.ok(!c.fake.rest.requests.some((r) => r.path === "/api/v10/applications/777/commands"), "global に触らない");
   c.port!.stop();
@@ -208,6 +214,8 @@ test("6 つの命令: autocomplete → new → full（長い全文の分割・�
   const stopped = await run(c, { user: OWNER_ID, sub: "stop", options: [{ name: "session", value: sid }] });
   assert.match(stopped.original.content, /^止めました: proj · README を直して/);
   await until(() => (ctx.db.prepare("SELECT COUNT(*) AS n FROM turns WHERE session_id = ? AND status = 'running'").get(sid) as { n: number }).n === 0, "止まる", 10_000);
+  const long = await run(c, { user: OWNER_ID, sub: "send", options: [{ name: "session", value: sid }, { name: "text", value: "あ".repeat(6001) }] });
+  assert.equal(long.original.content, SAY.tooLong, "口でも長さを切る");
   const inbox = await run(c, { user: OWNER_ID, sub: "inbox" });
   assert.match(inbox.original.content, /^あなたの番/);
   const status = await run(c, { user: OWNER_ID, sub: "status" });

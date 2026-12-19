@@ -19,7 +19,7 @@ import { outlet, outletLine } from "../outlet/outlet.ts";
 import type { Places } from "./places.ts";
 import type { ServerApi } from "./progress.ts";
 import type { Rest } from "./rest.ts";
-import { ringed } from "./ring.ts";
+import { mentionHead, ringed } from "./ring.ts";
 import type { PortStore } from "./store.ts";
 import { MessageType, type MessageCreate, type Snowflake } from "./types.ts";
 
@@ -232,7 +232,9 @@ export class HandLink {
       ...(th ? [`→ <#${th.threadId}>`] : []),
     ].join(" ");
     const body = outlet(x.text, { max: REPLY_TEXT_MAX, secrets: [token] }).text;
-    const parts = splitPosts(head === "" ? body : `${head}\n${body}`);
+    // mention は分ける前に頭へ入れる（分けた後に足すと 1 通目が 2000 字を超えて Discord が 400 を返し、報告ごと出ない）
+    const text = head === "" ? body : `${head}\n${body}`;
+    const parts = splitPosts(ring === "mention" ? mentionHead(ownerId) + text : text);
     for (const [i, content] of parts.entries()) {
       try {
         await this.#o.rest.createMessage(hand, ringed(ring, ownerId, content, i === 0));

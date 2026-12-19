@@ -7,9 +7,9 @@ import { MessageFlag } from "../../src/discord/types.ts";
 
 const OWNER = "90001";
 
-test("鳴らす表: カード・誤り・中断・続きを送らなかった終わり・上限・PIN・公開の置き場で止まった、だけが鳴る", () => {
+test("鳴らす表: カード・誤り・中断・続きを送らなかった終わり・札の送りでないターンの終わり・サインインの期限・上限・PIN・公開の置き場で止まった、だけが鳴る", () => {
   const rings = Object.keys(RING_TABLE).filter((e) => ringOf(e as keyof typeof RING_TABLE) === "mention").sort();
-  assert.deepEqual(rings, ["card", "card_failed", "hand_limit", "pin", "report_done", "turn_failed", "turn_interrupted", "unsafe"].sort());
+  assert.deepEqual(rings, ["card", "card_failed", "hand_limit", "pin", "report_done", "signin", "turn_done", "turn_failed", "turn_interrupted", "unsafe"].sort());
   // 枠待ち・進み具合・毎朝の記録・/san の返事・右腕の 1 行の知らせ・古い発言・category の上限は鳴らさない（T2）
   for (const e of ["quota_wait", "progress", "daily", "command", "hand_note", "old_messages", "category_full"] as const) assert.equal(ringOf(e), "quiet", e);
   // オーナーの発言への右腕の返事は mention 無し（通知の抑えも無し）
@@ -24,6 +24,8 @@ test("同じ出来事で 2 か所が鳴らない: 誤り・中断は口の 1 行
   assert.equal(ringOf("report_done"), "mention");
   assert.equal(ringOf("report_done", { followed: false }), "mention");
   assert.equal(ringOf("report_done", { followed: true }), "quiet", "自動で続いている間は鳴らさない");
+  // 終わりは、札の送りのターンなら右腕の報告（report_done）、ほかは口の 1 行（turn_done）の片方だけ（Server の A4 の hand_report で分ける）
+  assert.equal(ringOf("turn_done"), "mention");
 });
 
 test("投稿の形: mention は 1 通目の頭に 1 回だけ（allowed_mentions は owner だけ）。2 通目からと quiet は鳴らさない", () => {

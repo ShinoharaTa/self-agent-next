@@ -1,6 +1,6 @@
 // 毎朝の記録（docs/design/discord.md §6 の 1「毎朝、前日の分類器が通した push・マージ・外への書き込みの数、断った数、カードの答えを 1 通」・§8 の D11）。
 // 数えるのは Server（ここ）。口は出された行を `#右腕` に出すだけ（鳴らさない）。CLI は san report で同じ物を見る。
-// - 時刻: 設定の timezone（null = 機械の時刻帯）の DAILY_HOUR 時（設計に時刻が無いので 08:00）。窓はその時刻の前の 24 時間
+// - 時刻: 設定の timezone（null = 機械の時刻帯）の DAILY_HOUR 時（設計に時刻が無いので 08:00）。窓は前の日の同じ時刻からその時刻まで（暦で。夏時間の境の日は 23・25 時間）
 // - 1 日に 1 行（daily_reports。007-daily）。Server が落ちていて時刻を過ぎた時は、上がった後に最後の時刻の分を 1 回だけ作る（抜けた日は遡らない）。
 //   台帳を作った（入れた）時より前に終わる窓は作らない（最初の記録は入れた後の最初の時刻）
 // - 数え方:
@@ -20,6 +20,7 @@ import type { Ctx } from "./store.ts";
 
 export const DAILY_HOUR = 8;
 export const DAY_MS = 24 * 60 * 60_000;
+export const COMMANDS_KEEP_MS = 7 * DAY_MS;   // discord_commands の行を残す長さ
 const SUMMARY_MAX = 200;   // 道具の行の要約の長さ（runtime/claude/adapter.ts の summarize と同じ）
 const EDITS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
 const PUSH = /(^|[\s;&|(])git\b[^;&|]*\spush\b/;
@@ -84,8 +85,8 @@ export function dueDay(now: number, timezone: string | null): string {
 }
 
 export function windowOf(date: string, timezone: string | null): { from: number; to: number } {
-  const to = localAt(date, DAILY_HOUR, timezone);
-  return { from: to - DAY_MS, to };
+  // 暦で: 前の日の DAILY_HOUR 時 〜 その日の DAILY_HOUR 時（夏時間の境の日は 23・25 時間）
+  return { from: localAt(addDays(date, -1), DAILY_HOUR, timezone), to: localAt(date, DAILY_HOUR, timezone) };
 }
 
 // ---- 数える ----
@@ -216,7 +217,7 @@ export function dailyLines(r: Pick<DailyReport, "date" | "from_at" | "to_at" | "
   return [
     head,
     `セッション ${c.sessions}（新しく ${c.sessions_new}）· ターン ${c.turns}（終わり ${c.ends.done}・誤り ${c.ends.failed}・中断 ${c.ends.interrupted}・止めた ${c.ends.stopped}・枠待ち ${c.ends.quota_wait}）`,
-    `分類器が通した: push ${c.classifier.push} · マージ ${c.classifier.merge} · 作業フォルダの外への書き込み ${c.classifier.outside}（道具の行に判定を掛け直した数）`,
+    `分類器が通した: push ${c.classifier.push} · マージ ${c.classifier.merge} · 作業フォルダの外への書き込み ${c.classifier.outside}（概数。道具の行の要約に判定を掛け直した数。口が捨てた進み具合の投稿は含まない）`,
     `分類器が断った: ${c.classifier.denied}`,
     `カード ${c.cards.total}（質問 ${c.cards.questions}）: 許した ${c.cards.allowed}${paren(by(c.cards.allowed_by))} · 断った ${c.cards.denied}${paren(by(c.cards.denied_by))} · 時間切れ ${c.cards.expired} · 取り消し ${c.cards.cancelled} · 待ち ${c.cards.pending}`,
     `PIN の違い ${c.pin.wrong}（閉じた ${c.pin.locked}）`,
@@ -239,11 +240,13 @@ export function latestReport(ctx: Ctx): DailyReport | null {
   return r ? rowOf(r) : null;
 }
 
-// 今までに来た最後の日の記録が無ければ作る（在れば何もしない = 2 回作らない）。作ったら true
+// 今までに来た最後の日の記録が無ければ作る（在れば何もしない = 2 回作らない）。作ったら true。
+// ついでに /san の interaction の 1 回限りの表（discord_commands）から COMMANDS_KEEP_MS より古い行を消す（interaction の token は 15 分で切れる）
 export function ensureReport(ctx: Ctx, env: RuleEnv, timezone: string | null): boolean {
   const now = ctx.clock.now();
   const date = dueDay(now, timezone);
   return ctx.tx(() => {
+    ctx.db.prepare("DELETE FROM discord_commands WHERE server_id = ? AND at < ?").run(ctx.serverId, now - COMMANDS_KEEP_MS);
     if (storedReport(ctx, date)) return false;
     const w = windowOf(date, timezone);
     // 台帳を作る前に終わった窓の記録は作らない（入れた直後に「動きなし」を出さない。最初の記録は入れた後の最初の時刻）

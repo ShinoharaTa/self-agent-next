@@ -57,8 +57,10 @@ export const HOLD_MS = 10 * 60_000;     // PIN の知らせを送り直し続け
 export const NOTICE_CATCHUP_MS = 24 * 60 * 60_000;   // 繋いだ時に遡って出す知らせの古さ（設計に数が無いので毎朝の記録の窓と同じ 24 時間）
 export const NOTICE_CATCHUP_MAX = 5;                 // 繋いだ時に遡って 1 行ずつ出す数（残りは「ほか N 件」の 1 行）
 // #右腕 に出す知らせの種類 → 鳴らすかの表の出来事
-const NOTICE_RING: Record<string, RingEvent> = { pin: "pin", hand: "hand_limit", failed: "turn_failed", interrupted: "turn_interrupted" };
-const TURN_NOTICE: Record<string, string> = { failed: "誤りで止まった", interrupted: "中断した" };
+const NOTICE_RING: Record<string, RingEvent> = {
+  pin: "pin", hand: "hand_limit", failed: "turn_failed", interrupted: "turn_interrupted", done: "turn_done", signin_expiry: "signin",
+};
+const TURN_NOTICE: Record<string, string> = { failed: "誤りで止まった", interrupted: "中断した", done: "終わった" };
 
 // A17 の形（使う欄だけ）
 export type ApprovalView = {
@@ -68,7 +70,10 @@ export type ApprovalView = {
 };
 type SessionView = { id: string; title: string; project: { id: string; name: string } };
 type Question = { question?: unknown; header?: unknown; options?: unknown; multiSelect?: unknown };
-type NoticeItem = { id: string; kind: string; body: string; created_at: number; session: { id: string; title: string; project?: { name: string } } | null };
+type NoticeItem = { id: string; kind: string; body: string; created_at: number; session: { id: string; title: string; project?: { name: string } } | null; hand_report?: boolean };
+
+// 口が #右腕 に出す知らせか。終わり（done）は Server が「右腕が報告しない」と言った物だけ（欄が無ければ出さない側）
+const ownNotice = (n: NoticeItem): boolean => Object.hasOwn(NOTICE_RING, n.kind) && (n.kind !== "done" || n.hand_report === false);
 
 export type CardsRest = Pick<Rest, "createMessage" | "editMessage" | "channelMessages" | "interactionCallback" | "followup">;
 
@@ -796,8 +801,9 @@ export class Cards {
   }
 
   // Server の知らせ（SSE の notice。Progress から）。PIN の物（kind 'pin'）・右腕の上限の物（kind 'hand'。D9b）・ターンの誤り・中断
-  // （kind 'failed'・'interrupted'。D11）だけを #右腕 に 1 行:「本文 · セッション · 時刻」（PIN・上限の本文は Server が作った物で、PIN も違えた値も入らない。
-  // 誤り・中断は本文（誤りの文）を出さず決まった言葉 + プロジェクト · 題 + スレッドへのリンク）。送れなければ HOLD_MS まで送り直す
+  // （kind 'failed'・'interrupted'。D11）・札の送りで始まっていないターンの終わり（kind 'done' で hand_report が false。D11）・サインインの期限
+  // （kind 'signin_expiry'。#22 の Webhook の代わり。D11）だけを #右腕 に 1 行:「本文 · セッション · 時刻」（PIN・上限・期限の本文は Server が作った物で、
+  // PIN も違えた値も入らない。誤り・中断・終わりは本文（誤りの文・返事）を出さず決まった言葉 + プロジェクト · 題 + スレッドへのリンク）。送れなければ HOLD_MS まで送り直す
   onNotice(n: unknown): void {
     const v = n as { id?: unknown; kind?: unknown; handled?: unknown } | null;
     if (this.#stopped || !v || typeof v.id !== "string" || typeof v.kind !== "string" || !Object.hasOwn(NOTICE_RING, v.kind) || v.handled === true || this.#noticed.has(v.id)) return;
@@ -812,7 +818,7 @@ export class Cards {
   async #catchUpNotices(): Promise<void> {
     const inbox = await this.#call<{ waiting?: NoticeItem[]; info?: NoticeItem[] }>("GET", "/api/inbox");
     const open = [...(inbox.waiting ?? []), ...(inbox.info ?? [])]
-      .filter((n) => Object.hasOwn(NOTICE_RING, n.kind) && this.#now() - n.created_at <= NOTICE_CATCHUP_MS && !this.#o.store.posted(`notice:${n.id}`) && !this.#noticed.has(n.id))
+      .filter((n) => ownNotice(n) && this.#now() - n.created_at <= NOTICE_CATCHUP_MS && !this.#o.store.posted(`notice:${n.id}`) && !this.#noticed.has(n.id))
       .sort((a, b) => b.created_at - a.created_at);
     const shown = open.slice(0, NOTICE_CATCHUP_MAX);
     for (const n of shown) {
@@ -834,9 +840,9 @@ export class Cards {
     let n = known;
     if (!n) {
       const inbox = await this.#call<{ waiting?: NoticeItem[]; info?: NoticeItem[] }>("GET", "/api/inbox");
-      n = [...(inbox.waiting ?? []), ...(inbox.info ?? [])].find((x) => x.id === id && Object.hasOwn(NOTICE_RING, x.kind));
+      n = [...(inbox.waiting ?? []), ...(inbox.info ?? [])].find((x) => x.id === id);
     }
-    if (!n || this.#now() - n.created_at > maxAge) return;
+    if (!n || !ownNotice(n) || this.#now() - n.created_at > maxAge) return;
     const ring = NOTICE_RING[n.kind]!;
     const title = n.session ? outletLine(n.session.title, NAME_MAX).text.replace(/·/g, "･") : null;
     const project = n.session?.project ? outletLine(n.session.project.name, NAME_MAX).text.replace(/·/g, "･") : null;

@@ -65,6 +65,12 @@ test("A10・A13・A14 の via=discord: 押した人が owner・interaction の i
   assert.equal((await port("POST", `/api/sessions/${sid}/stop`, { body: {} })).json.error.code, "discord_mismatch");
   assert.equal((await port("POST", `/api/sessions/${sid}/stop`, { body: proof(OTHER_ID) })).json.error.code, "discord_mismatch");
   assert.equal((await port("POST", `/api/sessions/${sid}/stop`, { body: proof() })).status, 409, "止める物が無い（照合は通った）");
+  // 長すぎる文（6000 字を超える）は 422（照合の後・interaction を使う前）
+  assert.equal((await port("POST", `/api/sessions/${sid}/messages`, { body: { text: "あ".repeat(6001), ...proof() } })).status, 422);
+  assert.equal((await port("POST", `/api/sessions/${sid}/messages`, { body: { text: "あ".repeat(6001), ...proof(OTHER_ID) } })).json.error.code, "discord_mismatch");
+  const done = (a.running.ctx.db.prepare("SELECT target, detail FROM audit WHERE action = 'discord.command' ORDER BY rowid").all() as { target: string; detail: string }[])
+    .map((x) => [x.target, JSON.parse(x.detail).session_id]);
+  assert.deepEqual(done, [["new", sid], ["send", sid]], "動かしたセッションの id を残す（stop は 409 で動かしていない）");
   const acts = a.running.ctx.db.prepare("SELECT action, detail FROM audit WHERE action LIKE 'discord.command%'").all() as { action: string; detail: string }[];
   assert.ok(acts.filter((x) => x.action === "discord.command_refuse").length >= 6);
   for (const x of acts) assert.ok(!x.detail.includes(OTHER_ID) && !x.detail.includes(pr.interaction_id), "id はハッシュの頭だけ");
