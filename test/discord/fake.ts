@@ -6,6 +6,7 @@
 // 消した webhook の実行は 404（10015）、消した channel・スレッドへの物は 404（10003）を返す（D6）。
 // D7: Bot の投稿を覚え（nonce + enforce_nonce は同じ投稿を返す）、編集を当て、消した投稿の編集は 404（10008）。押下（INTERACTION_CREATE）の
 // 中身を作る口（interaction）と、応え（callback）・押した人だけへの返事（followup）の記録を持つ。
+// D8: modal の口（開いた modal を見る modals・送信を作る modalSubmit）。
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
@@ -236,6 +237,17 @@ export class FakeRest {
       message: { id: o.message.id, channel_id: o.message.channel_id, content: o.message.content, author: o.message.author, ...(o.message.webhook_id ? { webhook_id: o.message.webhook_id } : {}) },
       data: { custom_id: o.customId, ...(o.type === 5 ? { components: o.components ?? [] } : { component_type: o.values ? 3 : 2 }), ...(o.values ? { values: o.values } : {}) },
     };
+  }
+
+  // modal の送信（INTERACTION_CREATE の d。type 5）を作る（D8）。fields は text input の custom_id → 打った値（1 行に 1 つ）
+  modalSubmit(o: { message: Pick<FakeMessage, "id" | "channel_id" | "content" | "author">; user: string; customId: string; fields: Record<string, string>; guildId?: string }): any {
+    const components = Object.entries(o.fields).map(([custom_id, value]) => ({ type: 1, components: [{ type: 4, custom_id, value }] }));
+    return this.interaction({ message: o.message, user: o.user, customId: o.customId, type: 5, components, ...(o.guildId ? { guildId: o.guildId } : {}) });
+  }
+
+  // 開いた modal（callback の type 9 の data）。interaction ごと
+  modals(interactionId?: string): any[] {
+    return this.callbacks(interactionId).filter((r) => r.body?.type === 9).map((r) => r.body.data);
   }
 
   // interaction への応え（callback）

@@ -301,3 +301,20 @@ test("003-digest: 版 2 の台帳を上げると、ターンに digest の列が
   assert.ok(db.prepare("SELECT name FROM pragma_table_info('turns')").all().some((r) => r.name === "digest"));
   db.close();
 });
+
+test("005-pin: 版 4 の台帳を上げると、servers に PIN の列（未設定・数 0・開いている）と approvals に違えた数が足される", () => {
+  const d = tmp();
+  const dir = join(d.dir, "upto4");
+  mkdirSync(dir, { recursive: true });
+  for (const m of listMigrations().filter((x) => x.version <= 4)) copyFileSync(m.file, join(dir, basename(m.file)));
+  const v4 = openLedger(d.ledger, { dir });
+  const sv = seedServer(v4);
+  v4.close();
+  const db = openLedger(d.ledger);
+  assert.ok(currentVersion(db) >= 5);
+  assert.deepEqual({ ...db.prepare("SELECT pin_hash, pin_salt, pin_params, pin_set_at, pin_fails, pin_locked_at FROM servers WHERE id = ?").get(sv) },
+    { pin_hash: null, pin_salt: null, pin_params: null, pin_set_at: null, pin_fails: 0, pin_locked_at: null });
+  assert.ok(db.prepare("SELECT name FROM pragma_table_info('approvals')").all().some((r) => r.name === "pin_fails"));
+  assert.throws(() => db.prepare("UPDATE servers SET pin_fails = -1").run(), /CHECK constraint failed/);
+  db.close();
+});

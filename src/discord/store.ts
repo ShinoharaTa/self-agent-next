@@ -26,6 +26,7 @@ export type CardSpec = {
   allow: boolean;                     // 許すボタンを出した（危険の印・伏せ・切った物は出さない）
   deny: boolean;                      // 断るボタンを出した
   question?: { text: string; labels: string[]; multi: boolean; other: boolean };   // 答えられる質問（1 つだけ）。labels は台帳の生の値
+  pin?: { about: string };            // 危険の印の［許す…］（D8。押すと PIN の modal）。about は modal に出す要点（道具・命令の頭・危険の理由）
 };
 export type CardRow = {
   approvalId: string; sessionId: string; channelId: Snowflake; parts: CardPart[]; messageId: Snowflake | null; content: string;

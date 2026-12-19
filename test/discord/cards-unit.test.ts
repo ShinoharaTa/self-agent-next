@@ -127,7 +127,8 @@ test("7200 字を超えたら頭だけ・切ったと書き・許すを出さな
 test("危険の印・名前に伏せた所・厳しい設定・Bot のトークン", () => {
   const danger = cmd("ls", { danger: true });
   assert.equal(danger.spec.allow, false);
-  assert.ok(danger.parts[0]!.includes("危険の印: 2 段目と PIN は次の PR。許すなら CLI で `san approve a1 --danger`"));
+  assert.equal(danger.spec.pin, undefined, "PIN の状態が分からなければ未設定と見る");
+  assert.ok(danger.parts[0]!.includes("危険の印: PIN が未設定なので Discord からは許せない。CLI で `san pin set`。許すなら CLI で `san approve a1 --danger`"));
   const title = buildCard(view(), { ...ctx, title: "password=abcDEF123456ghiJKL789xyz" });
   assert.equal(title.spec.allow, false);
   const strict = buildCard(view({ input: { command: "echo aB3dE6hJ9kM2" } }), { ...ctx, strict: true });
@@ -136,6 +137,40 @@ test("危険の印・名前に伏せた所・厳しい設定・Bot のトーク�
   const tok = cmd(`echo ${ctx.token}`);
   assert.ok(!tok.parts[0]!.includes(ctx.token));
   assert.equal(tok.spec.allow, false);
+});
+
+test("D8 危険の印の 2 段: PIN が決めてあり見せた物が同じ時だけ［許す…］（要点は道具・危険の理由・命令の頭）。未設定・閉じた・伏せ・置き換え・見慣れない指定・7200 字超は出さない", () => {
+  const set = { ...ctx, pin: "set" as const };
+  const ok = buildCard(view({ input: { command: "git push --force origin main" }, danger: true, kinds: ["vcs"] }), set);
+  assert.equal(ok.spec.allow, false, "1 回の押下の［許す］は出さない");
+  assert.deepEqual(ok.spec.pin, { about: "道具: Bash\n危険の理由: vcs・危険の印\n命令の頭:\ngit push --force origin main" });
+  assert.ok(ok.parts[0]!.includes("危険の印: ［許す…］で PIN を打つ（2 段目）。許すなら CLI で `san approve a1 --danger`"), ok.parts[0]);
+  assert.deepEqual(componentsOf("a1", ok.spec)[0]!.components.map((x: any) => [x.label, x.custom_id]), [["許す…（PIN）", "san:p:a1"], ["断る", "san:d:a1"]]);
+  // 命令の頭は 300 字まで
+  const long = buildCard(view({ input: { command: "rm -rf /tmp/x " + "z".repeat(400) }, danger: true }), set);
+  assert.ok(long.spec.pin!.about.endsWith(" …（全 414 字。全文はカード）"), long.spec.pin!.about);
+  // 閉じている・未設定
+  const locked = buildCard(view({ danger: true }), { ...ctx, pin: "locked" });
+  assert.equal(locked.spec.pin, undefined);
+  assert.ok(locked.parts[0]!.includes("PIN を続けて 5 回違えたので、Discord からの危険の許しは閉じてある。CLI の `san pin unlock` で開ける"));
+  assert.equal(buildCard(view({ danger: true }), { ...ctx, pin: "unset" }).spec.pin, undefined);
+  // 見えていない物は許せない（PR #87 の原則）: 伏せ・` の置き換え・見えない字・見慣れない指定・7200 字超
+  const hidden = [
+    view({ input: { command: "curl -H 'Authorization: Bearer abcDEF123456ghiJKL789xyzQRS' x" }, danger: true }),
+    view({ input: { command: "rm -rf `pwd`" }, danger: true }),
+    view({ input: { command: "rm -rf a\u200bb" }, danger: true }),
+    view({ input: { command: "rm -rf x", dangerouslyDisableSandbox: true }, danger: true }),
+    view({ input: { command: "rm -rf " + "y".repeat(CARD_SPLIT_MAX) }, danger: true }),
+  ];
+  for (const a of hidden) {
+    const b = buildCard(a, set);
+    assert.equal(b.spec.pin, undefined, JSON.stringify(a.input).slice(0, 60));
+    assert.equal(b.spec.allow, false);
+    assert.ok(b.parts.at(-1)!.includes("危険の印: 見えていない所が在るので Discord からは許せない。許すなら CLI で `san approve a1 --danger`"), b.parts.at(-1));
+    assert.deepEqual(componentsOf("a1", b.spec)[0]!.components.map((x: any) => x.label), ["断る"]);
+  }
+  // 名前に伏せた所が在る
+  assert.equal(buildCard(view({ danger: true }), { ...set, title: "password=abcDEF123456ghiJKL789xyz" }).spec.pin, undefined);
 });
 
 test("日常の命令の多くは許すが出る", () => {

@@ -174,7 +174,7 @@ test("owner の id が未設定なら、via=discord の承認は全部 403。san
   });
   assert.equal(r.status, 403);
   assert.equal(r.json.error.code, "discord_owner_unset");
-  assert.deepEqual((await app.call("GET", "/api/status", { via: "socket" })).json.discord, { enabled: true, owner_set: false });
+  assert.deepEqual((await app.call("GET", "/api/status", { via: "socket" })).json.discord, { enabled: true, owner_set: false, pin: "unset" });
   const st = await san(app, ["status"]);
   assert.equal(st.code, 0);
   assert.ok(st.out.some((l) => l === "Discord on · オーナーの id 未設定"), st.text);
@@ -183,7 +183,7 @@ test("owner の id が未設定なら、via=discord の承認は全部 403。san
 
   const t = await start();
   app = t.app;
-  assert.deepEqual((await app.call("GET", "/api/status", { via: "socket" })).json.discord, { enabled: false, owner_set: true });
+  assert.deepEqual((await app.call("GET", "/api/status", { via: "socket" })).json.discord, { enabled: false, owner_set: true, pin: "unset" });
   const st2 = await san(app, ["--json", "status"]);
   assert.ok(!st2.text.includes(OWNER_ID));
   assert.equal(st2.json.permission_mode, "auto");
@@ -435,7 +435,7 @@ test("D5b: san status に設定の claude.permission_mode が出る（cards は�
   await app.close();
 });
 
-test("via=discord は危険の印の付いた承認を許せない（confirm:true でも 403 discord_danger・audit に残る）。断るは通る", async () => {
+test("via=discord は PIN が未設定なら危険の印の付いた承認を許せない（confirm 無しは 409・confirm:true でも 403 pin_unset・audit に残る）。断るは通る", async () => {
   const danger: FakeStep[] = [
     { emit: { type: "started", conversationId: "c1" } },
     { emit: { type: "permission_request", requestId: "r1", tool: "Bash", input: { command: "gh repo delete foo/bar --yes" } } },
@@ -447,17 +447,20 @@ test("via=discord は危険の印の付いた承認を許せない（confirm:tru
   const id = await pendingApproval(app);
   assert.equal((await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/card`, { body: CARD })).status, 204);
   const good = { actor_user_id: OWNER_ID, message_id: MESSAGE_ID, input_sha256: inputHash(app, id) };
-  for (const body of [{ behavior: "allow", ...good }, { behavior: "allow", confirm: true, ...good }]) {
+  const noConfirm = await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/decision`, { body: { behavior: "allow", ...good } });
+  assert.equal(noConfirm.status, 409, noConfirm.text);
+  assert.equal(noConfirm.json.error.code, "confirm_required");
+  for (const body of [{ behavior: "allow", confirm: true, ...good }, { behavior: "allow", confirm: true, pin: "246813", ...good }]) {
     const r = await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/decision`, { body });
     assert.equal(r.status, 403, r.text);
-    assert.equal(r.json.error.code, "discord_danger");
+    assert.equal(r.json.error.code, "pin_unset");
   }
   assert.equal((await app.call("GET", `/api/approvals/${id}`, { via: "socket" })).json.status, "pending");
-  const refused = app.running.ctx.db.prepare("SELECT detail FROM audit WHERE target = ? AND action = 'approval.refuse_discord'").all(id) as { detail: string }[];
+  const refused = app.running.ctx.db.prepare("SELECT detail FROM audit WHERE target = ? AND action = 'approval.refuse_pin'").all(id) as { detail: string }[];
   assert.equal(refused.length, 2);
-  assert.ok(refused.every((x) => JSON.parse(x.detail).reasons[0] === "danger"));
-  // confirm は via=discord では受けない（断るでも 422）
-  assert.equal((await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/decision`, { body: { behavior: "deny", confirm: true, ...good } })).status, 422);
+  assert.ok(refused.every((x) => JSON.parse(x.detail).reason === "pin_unset"));
+  // pin は危険の印の allow の時だけ（断るに付ければ 422）
+  assert.equal((await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/decision`, { body: { behavior: "deny", pin: "246813", ...good } })).status, 422);
   const d = await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/decision`, { body: { behavior: "deny", ...good } });
   assert.equal(d.status, 200, d.text);
   assert.equal(d.json.status, "denied");

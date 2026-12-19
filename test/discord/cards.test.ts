@@ -168,9 +168,9 @@ test("通らない押下: 他人・webhook の投稿・登録の無い投稿・�
   const id = await pendingId(c);
   const card = await cardOf(c);
   const conn = await c.fake.gw.conn(0);
-  // 危険の印: 許すボタンを出さない。CLI の案内
+  // 危険の印: PIN が未設定なので許すボタンを出さない。CLI の案内（D8）
   assert.deepEqual(buttons(card).map((b) => b.label), ["断る"]);
-  assert.ok(card.content.includes(`危険の印: 2 段目と PIN は次の PR。許すなら CLI で \`san approve ${id} --danger\``), card.content);
+  assert.ok(card.content.includes(`危険の印: PIN が未設定なので Discord からは許せない。CLI で \`san pin set\`。許すなら CLI で \`san approve ${id} --danger\``), card.content);
   assert.ok(card.content.includes("型 remote_destroy・deploy · 危険の印"), card.content);
 
   const refused = async (o: Parameters<FakeDiscord["rest"]["interaction"]>[0], text: string): Promise<void> => {

@@ -13,6 +13,7 @@ export type Cmd = {
   signal: AbortSignal;  // SIGINT（待つ命令が静かに終わる）
   retryMs: number;      // read --follow の繋ぎ直しの最初の間（失敗のたびに倍）
   width: number;        // 折り返す幅（TTY の桁数。0 = 折り返さない）
+  readSecret?: (prompt: string) => Promise<string>;   // 端末から字を出さずに読む（san pin set。端末でない時は無い）
 };
 
 // 使い方の誤り（終了コード 2）。
