@@ -236,7 +236,7 @@ test("A11 セッション: {session, approvals:[pending], turn}", async () => {
   assert.equal(r.session.id, sid);
   assert.equal(r.session.display, "your_turn");
   assert.equal(r.approvals[0].tool, "Bash");
-  assert.deepEqual(Object.keys(r.turn).sort(), ["attempt", "error_kind", "id", "retry_due_at", "status", "usage"]);
+  assert.deepEqual(Object.keys(r.turn).sort(), ["attempt", "digest", "error_kind", "id", "retry_due_at", "status", "usage"]);
   assert.equal(r.turn.id, tid);
   assert.equal(r.turn.status, "waiting_approval");
   assert.equal((await app.call("GET", "/api/sessions/snope")).status, 404);

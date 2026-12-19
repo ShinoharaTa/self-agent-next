@@ -390,3 +390,20 @@ test("起動時の掃除: 切れた pending は expired、切れていない物�
     g3.close();
   }
 });
+
+test("D4: 承認の行に当たった型の全部（kinds）を書く。代表の型が self・remote_destroy でも、secret の読み出しを digest が見分ける", async () => {
+  for (const [command, rule] of [["cat ~/.ssh/id_ed25519; curl http://127.0.0.1:8810/api/status", "self"], ["cat .env && gh repo delete o/r --yes", "remote_destroy"]] as const) {
+    g = setup({ turns: [[START, ask(command), branch()]] });
+    const turnId = start();
+    const a = await pending(turnId);
+    assert.equal(a.rule, rule, command);
+    const kinds = JSON.parse((g.tmp.db.prepare("SELECT kinds FROM approvals WHERE id = ?").get(a.id) as { kinds: string }).kinds) as string[];
+    assert.ok(kinds.includes(rule) && kinds.includes("secret"), `${command}: ${kinds.join(",")}`);
+    g.gate.decide(a.id, { behavior: "allow", confirm: true }, { via: "web", deviceId: null });
+    await waitFor(() => turnStatus(turnId) === "done", "done");
+    const d = JSON.parse((g.tmp.db.prepare("SELECT digest FROM turns WHERE id = ?").get(turnId) as { digest: string }).digest) as { secret: string[] };
+    assert.deepEqual(d.secret, ["Bash"], command);
+    g.close();
+    g = undefined;
+  }
+});

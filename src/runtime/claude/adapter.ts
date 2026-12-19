@@ -30,10 +30,17 @@ export type QueryFn = (params: { prompt: string; options: Options }) => AsyncIte
 export type SpawnFn = (command: string, args: string[], options: { cwd?: string; env: Record<string, string>; signal: AbortSignal }) => SpawnedProcess;
 
 // システムプロンプトの固定の追記（G3: 変えると全セッションのキャッシュが外れる。fingerprint に入る）。
+// セッション・ターンで変えない。後半は要約の囲い（docs/design/discord.md §5。K7。Server が core/digest.ts で取り出す）
 export const APPEND = [
   "このセッションは self-agent-next（オーナーの作業セッションの司令塔）から起こされています。",
   "オーナーの発言の頭の 1 行 `[時刻 出どころ=… 入口=…]` は Server が付けた印で、発言の本文ではありません。",
   "道具の許可と質問への答えは、オーナーがスマホから返します。答えが来るまで時間がかかる事があります。",
+  "ターンの最後の返事の末尾に、次の囲いで要約を書いてください。囲いの中は 600 字まで。オーナーはスマホでこれだけを読みます。返事が 600 字以下なら書かなくてかまいません（全文が届きます）。",
+  "<san-summary>",
+  "結論: 1〜3 行",
+  "あなたがやる事: オーナーがやる事（無ければ「無し」）",
+  "確かめた事: 走らせたテスト・見た物（無ければ「無し」）",
+  "</san-summary>",
 ].join("\n");
 
 export type ClaudeRuntimeOptions = {
