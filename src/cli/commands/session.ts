@@ -1,13 +1,14 @@
 // session list（A9）・new（A10）・show（A11）、send（A13）・stop（A14）・continue（A15）・retry cancel（A16）。
 import { approvalLines, type Approval } from "./approval.ts";
-import { clip, emit, enc, findProject, hhmm, paint, parse, UsageError, type Cmd } from "./common.ts";
+import { digestStats, type Digest } from "../../core/digest.ts";
+import { block, clip, emit, enc, findProject, hhmm, paint, parse, UsageError, type Cmd } from "./common.ts";
 
 type Session = {
   id: string; title: string; project: { id: string; name: string }; runtime: string;
   status: string; display: string; detail: string | null; status_at: number;
   last_line: { kind: string; body: unknown } | null; pending_approvals: number; retry_due_at?: number;
 };
-type Turn = { id: string; status: string; attempt: number; retry_due_at: number | null; error_kind: string | null };
+type Turn = { id: string; status: string; attempt: number; retry_due_at: number | null; error_kind: string | null; digest?: Digest | null };
 
 const DISPLAY: Record<string, string> = {
   your_turn: "あなたの番", running: "実行中", quota_wait: "利用枠待ち", failed: "失敗", idle: "待機", offline: "オフライン",
@@ -22,6 +23,16 @@ export function displayOf(c: Cmd, s: Pick<Session, "display" | "detail" | "retry
   else if (s.detail && s.display !== "idle" && DETAIL[s.detail] && DETAIL[s.detail] !== t) t += `・${DETAIL[s.detail]}`;
   const color = s.display === "your_turn" ? "yellow" : s.display === "failed" ? "red" : s.display === "running" ? "green" : null;
   return color ? paint(c, color, t) : t;
+}
+
+// ターンの要約（discord.md §5）。頭は「≡ 」。全文は san read
+export function digestLines(c: Cmd, d: Digest, indent = ""): string[] {
+  const src = d.source === "summary" ? "要約" : d.source === "full" ? "返事の全文" : "返事の頭";
+  return [
+    `${indent}${paint(c, "bold", `${src}${d.secret.length ? "・秘密の置き場を読んだ" : ""}`)}`,
+    ...block(d.text, `${indent}≡ `, c.width),
+    paint(c, "dim", `${indent}${digestStats(d)}`),
+  ];
 }
 
 function sessionLines(c: Cmd, s: Session): string[] {
@@ -47,6 +58,7 @@ export async function session(c: Cmd, args: string[]): Promise<void> {
     emit(c, r, () => {
       const out = sessionLines(c, r.session);
       if (r.turn) out.push(`  ターン ${r.turn.status}${r.turn.attempt > 1 ? ` ${r.turn.attempt}回目` : ""}${r.turn.error_kind ? ` ${r.turn.error_kind}` : ""}`);
+      if (r.turn?.digest) out.push(...digestLines(c, r.turn.digest, "  "));
       for (const a of r.approvals) out.push(...approvalLines(c, a, "  "));
       return out;
     });

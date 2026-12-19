@@ -11,6 +11,7 @@ import type { Config } from "../config.ts";
 import { audit, type Actor } from "../core/audit.ts";
 import { discordEnabled, setDiscordEnabled } from "../core/discord-flag.ts";
 import { checkGrant, consumeGrant, endGrant, GRANT_TEXT_MAX, issueGrant, withOriginal } from "../core/grants.ts";
+import { parseDigest, type Digest } from "../core/digest.ts";
 import { ackNotice, type NoticeRow } from "../core/notices.ts";
 import { addProject, type Display, type Places, type Sessions } from "../core/sessions.ts";
 import { CoreError, getProject, getSession, lastTurn, type Ctx, type LineRow, type ProjectRow, type TurnRow } from "../core/store.ts";
@@ -159,8 +160,8 @@ export function projectView(p: ProjectRow): { id: string; name: string; path: st
   return { id: p.id, name: p.name, path: p.path, runtime: p.runtime, policy: json(p.policy) ?? {} };
 }
 
-export function turnView(t: TurnRow): { id: string; status: string; attempt: number; retry_due_at: number | null; error_kind: string | null; usage: unknown } {
-  return { id: t.id, status: t.status, attempt: t.attempt, retry_due_at: t.retry_due_at, error_kind: t.error_kind, usage: json(t.usage) };
+export function turnView(t: TurnRow): { id: string; status: string; attempt: number; retry_due_at: number | null; error_kind: string | null; usage: unknown; digest: Digest | null } {
+  return { id: t.id, status: t.status, attempt: t.attempt, retry_due_at: t.retry_due_at, error_kind: t.error_kind, usage: json(t.usage), digest: parseDigest(t.digest) };
 }
 
 export function approvalView(a: ApprovalRow): Record<string, unknown> {

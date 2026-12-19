@@ -3,7 +3,9 @@
 // --json: --follow 無しは A12 の応答を 1 行、--follow は 1 行ごとに 1 つの JSON（NDJSON）。
 import { setTimeout as sleep } from "node:timers/promises";
 import { ApiError, Unreachable, type Frame } from "../client.ts";
+import type { Digest } from "../../core/digest.ts";
 import { block, clip, enc, paint, parse, visible, type Cmd } from "./common.ts";
+import { digestLines } from "./session.ts";
 
 type Line = { seq: number; turn_id: string | null; kind: string; body: Record<string, unknown> | null; created_at: number };
 
@@ -27,7 +29,12 @@ export async function read(c: Cmd, args: string[]): Promise<void> {
   const first = await c.client.call<{ lines: Line[]; more: boolean }>("GET", path);
   if (!values.follow) {
     if (c.json) c.io.out(JSON.stringify(first));
-    else for (const l of first.lines) for (const x of lineText(c, l)) c.io.out(x);
+    else {
+      for (const l of first.lines) for (const x of lineText(c, l)) c.io.out(x);
+      // 最後のターンの要約（discord.md §5）。全文は上の行
+      const s = await c.client.call<{ turn?: { digest?: Digest | null } }>("GET", `/api/sessions/${enc(sid)}`);
+      if (s.turn?.digest) for (const x of digestLines(c, s.turn.digest)) c.io.out(x);
+    }
     return;
   }
 

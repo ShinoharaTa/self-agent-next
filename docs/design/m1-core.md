@@ -18,14 +18,14 @@ sessions(id PK, server_id ! →servers, project_id ! →projects, runtime !, con
   -- UNIQUE INDEX(server_id,runtime,conversation_id) WHERE conversation_id IS NOT NULL（arch §5.2-1）／INDEX(server_id,status)
 turns(id PK, session_id ! →sessions, status ! in('queued','running','waiting_approval','quota_wait','done','failed','stopped','interrupted','retried'),
   origin ! in('owner','retry'), via !, prompt !, retry_of →turns, attempt int ! DEFAULT 0, retry_due_at int,
-  owner_boot, unit, error_kind, error_raw, usage, created_at int !, started_at int, ended_at int)   -- via（発言の入口）: 'web'|'cli'|'discord'|'hand'（§4.1 の入口）
+  owner_boot, unit, error_kind, error_raw, usage, digest, created_at int !, started_at int, ended_at int)   -- via（発言の入口）: 'web'|'cli'|'discord'|'hand'（§4.1 の入口）。digest = 要約の JSON（D4 の 003-digest。result で終わった時だけ。discord.md §5）
   -- INDEX(session_id,created_at)／INDEX(status)／UNIQUE INDEX(session_id) WHERE status IN ('queued','running','waiting_approval')
 lines(seq int PK AUTOINCREMENT, session_id ! →sessions, turn_id →turns, kind ! in('user','assistant','tool','system'), body !, created_at int !)
   -- INDEX(session_id,seq)。追記だけ。user = 発言（ターンを作った時）／assistant = text／tool = tool の Event／system = 停止・中断・枠待ち・承認の結果・MCP の設定の知らせ（§5.7）。body は {text}、tool だけ {call_id,name,summary,ok}
 approvals(id PK, server_id ! →servers, session_id ! →sessions, turn_id ! →turns, request_id !, kind ! in('permission','question'),
   tool !, input !, summary !, rule !, danger int ! DEFAULT 0, status ! DEFAULT 'pending' in('pending','allowed','denied','expired','cancelled'),
-  answer, expires_at int !, decided_at int, via, device_id →devices, created_at int !, card_message_id, card_content_sha256)
-  -- INDEX(status,expires_at)／INDEX(session_id)。rule = 当たった型の名前（§5.3）。via（決めた入口）: 'web'|'cli'|'discord'|'timer'|'system'。card_* は A26（D2a の 002-discord）
+  answer, expires_at int !, decided_at int, via, device_id →devices, created_at int !, card_message_id, card_content_sha256, kinds)
+  -- INDEX(status,expires_at)／INDEX(session_id)。rule = 当たった型の名前（§5.3）。kinds = 当たった型の全部の JSON の配列（D4 の 003-digest。質問と古い行は NULL）。via（決めた入口）: 'web'|'cli'|'discord'|'timer'|'system'。card_* は A26（D2a の 002-discord）
 quotas(server_id ! →servers, runtime !, account !, window ! DEFAULT '', status ! in('allowed','warning','rejected'), resets_at int, seen_at int !, raw,
   PRIMARY KEY(server_id,runtime,account,window))                  -- account = 設定に書いた名前（メールは持たない）。window = 'five_hour' など（無い基盤は ''）
 notices(id PK, server_id ! →servers, kind ! in('approval','question','failed','interrupted','done','signin_expiry'),
@@ -150,7 +150,7 @@ export interface Bus { emit(e: BusEvent): void; on(fn: (e: BusEvent) => void): (
 ### 3.3 Claude のアダプタ（#18）と、偽の基盤（#17）
 - **対応**【確: 型】: `system/init` → started ／ assistant の text → text ／ tool_result → tool ／ `canUseTool` → permission_request（道具が `AskUserQuestion` なら question。答えは `updatedInput.answers`【確: sdk-tools の型。通るかは【未: #18】】）／ `rate_limit_event` → quota（`resetsAt` 秒 → ms、`rateLimitType` → window）／ result → result か error。`Usage.modelCalls` は result の `num_turns`
 - **前のターンの残りの result**【確: m0 #51】: resume のターンで、こちらの発言の処理より先に、止めた裏の仕事の知らせに対する result（`origin.kind=task-notification`、または成功で `num_turns=0`・assistant の行がまだ無い物）が届く。それはターンの終わりと読まずに次を待つ。assistant・user・result・部分の出力・承認待ちのどれも 5 分来ない・本物の result が来ないまま反復が終わったら `error(kind=runtime)`（「基盤が返事を返さなかった」）
-- **起こし方**: `permissionMode:"default"` 固定・`settings:{disableAllHooks:true, disableSkillShellExecution:true, env:<§5.5 の 6 で作る戻しの表>, enabledPlugins:<§5.5 の 6 の (d)。プロジェクトに在る時だけ>}`（`settingsDelivery:"initialize"`）・`systemPrompt:{type:"preset",preset:"claude_code",append:<固定の文>}`・`settingSources` は渡さない（D9）・`strictMcpConfig:true` 固定（外せない）と `mcpServers:<${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json の直下の mcpServers のうち形の正しい物>`（§5.7。ターンごとに読み直す）・`spawnClaudeCodeProcess` で scope に入れる・`forceAsk` の扱いは §5.5
+- **起こし方**: `permissionMode:"default"` 固定・`settings:{disableAllHooks:true, disableSkillShellExecution:true, env:<§5.5 の 6 で作る戻しの表>, enabledPlugins:<§5.5 の 6 の (d)。プロジェクトに在る時だけ>}`（`settingsDelivery:"initialize"`）・`systemPrompt:{type:"preset",preset:"claude_code",append:<固定の文。D4 から、最後の返事の末尾に `<san-summary>` の囲い（結論・あなたがやる事・確かめた事。600 字まで）を頼む文を含む>}`・`settingSources` は渡さない（D9）・`strictMcpConfig:true` 固定（外せない）と `mcpServers:<${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json の直下の mcpServers のうち形の正しい物>`（§5.7。ターンごとに読み直す）・`spawnClaudeCodeProcess` で scope に入れる・`forceAsk` の扱いは §5.5
 - **発言の頭**（core が付ける）: `[2026-12-15 16:40 +09:00 出どころ=owner 入口=web]` + 改行 + 本文。時刻帯は設定の `timezone`（IANA の名前。既定は null = 機械の時刻帯）。`signin` の日付も同じ時刻帯
 - **multiSelect の答え**: API は `answers:{<問いの文>:[label,…]}`（自由入力は 1 要素）。Runtime の `Answer.answers` は `", "` で繋いだ 1 つの文字列【確: sdk-tools の型のコメント】
 - **終わり方と `ErrorKind`**（`classify.ts`。純関数。上から順に当てる。`subtype` だけでは決めない）:

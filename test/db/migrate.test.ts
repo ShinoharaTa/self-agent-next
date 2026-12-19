@@ -282,5 +282,22 @@ test("004-grants: 版 2 の台帳を上げると札の表が出来る。オー�
   assert.throws(() => add("h3", "owner", null, "x"), /CHECK constraint failed/);
   assert.throws(() => add("h4", "follow", null, null), /CHECK constraint failed/);
   assert.throws(() => db.prepare("UPDATE grants SET uses_left = -1").run(), /CHECK constraint failed/);
+  // 版 2 から 003 → 004 の順に当たる
+  assert.deepEqual(db.prepare("SELECT version FROM schema_migrations ORDER BY version").all().map((r) => r.version).filter((v) => (v as number) <= 4), [1, 2, 3, 4]);
+  db.close();
+});
+
+test("003-digest: 版 2 の台帳を上げると、ターンに digest の列が足される", () => {
+  const d = tmp();
+  const dir = join(d.dir, "upto2");
+  mkdirSync(dir, { recursive: true });
+  for (const m of listMigrations().filter((x) => x.version <= 2)) copyFileSync(m.file, join(dir, basename(m.file)));
+  const v2 = openLedger(d.ledger, { dir });
+  assert.equal(currentVersion(v2), 2);
+  assert.ok(!v2.prepare("SELECT name FROM pragma_table_info('turns')").all().some((r) => r.name === "digest"));
+  v2.close();
+  const db = openLedger(d.ledger);
+  assert.ok(currentVersion(db) >= 3);
+  assert.ok(db.prepare("SELECT name FROM pragma_table_info('turns')").all().some((r) => r.name === "digest"));
   db.close();
 });

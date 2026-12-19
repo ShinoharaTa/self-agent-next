@@ -87,7 +87,10 @@ test("1 周（人向けと --json）: 足す → 作る → 発言 → 行 → �
   assert.match(r.out.at(-1)!, /^許可した a/);
   await idle(app, sid);
   r = await san(app, ["read", sid]);
-  assert.deepEqual(r.out, ["> push して", "  push します", "· 許可しました", "  push しました"]);
+  assert.deepEqual(r.out, ["> push して", "  push します", "· 許可しました", "  push しました", "返事の全文", "≡ push しました", "道具 0 回・変更 0・0 秒・全文 9 字"]);
+  r = await san(app, ["session", "show", sid]);
+  assert.deepEqual(r.out.slice(-3), ["  返事の全文", "  ≡ push しました", "  道具 0 回・変更 0・0 秒・全文 9 字"]);
+  assert.equal((await san(app, ["--json", "session", "show", sid])).json.turn.digest.source, "full");
   r = await san(app, ["approve", aid]);
   assert.equal(r.code, 1, "2 度目は 409");
   assert.equal(r.err.length, 1);
@@ -130,7 +133,7 @@ test("1 周（人向けと --json）: 足す → 作る → 発言 → 行 → �
   assert.ok(r.json.turn.id);
   await idle(app, sid);
   r = await san(app, ["read", sid]);
-  assert.equal(r.out.at(-1), "  続けました");
+  assert.deepEqual(r.out.slice(-4), ["  続けました", "返事の全文", "≡ 続けました", "道具 0 回・変更 0・0 秒・全文 5 字"]);
   r = await san(app, ["retry", "cancel", sid]);
   assert.equal(r.code, 1, "quota_wait でなければ 409");
   assert.equal(r.err.length, 1);

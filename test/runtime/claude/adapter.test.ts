@@ -218,6 +218,16 @@ test("起こし方: permissionMode=default・disableAllHooks・固定の追記�
   assert.deepEqual([o.resume, o.model, o.effort, o.cwd], ["c0", "m1", "high", "/w"]);
 });
 
+test("固定の追記: 要約の囲い（<san-summary>）を頼む文が入り、2 ターンで同じ文字列（キャッシュを外さない。discord.md §5）", async () => {
+  const h = harness(async function* () { yield init; yield success; });
+  await collect(h.rt.run(h.spec));
+  await collect(h.rt.run({ ...h.spec, turnId: "t2", conversationId: "c1", unit: "san-sv1-t2.scope" }));
+  const [a, b] = h.seen.map((o) => (o.systemPrompt as { append: string }).append);
+  assert.equal(a, APPEND);
+  assert.equal(b, a);
+  for (const w of ["<san-summary>", "</san-summary>", "結論", "あなたがやる事", "確かめた事", "600 字"]) assert.ok(APPEND.includes(w), w);
+});
+
 // ---- MCP（§5.7） ----
 
 // user の置き場（CLAUDE_CONFIG_DIR）に .claude.json を置き、cwd にもプロジェクトの MCP の置き場を作る

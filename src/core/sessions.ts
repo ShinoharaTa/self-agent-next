@@ -7,6 +7,7 @@ import { isUnderClaudeDir } from "../paths.ts";
 import type { Ask, Gate, Policy, QuotaPolicy, Scopes, TurnControl } from "../ports.ts";
 import type { Answer, Effort, ErrorKind, Event, McpDegraded, Runtime, RuntimeId, TurnSpec } from "../runtime/types.ts";
 import { audit, type Actor } from "./audit.ts";
+import { makeDigest } from "./digest.ts";
 import { cacheCheck, type CacheCheck } from "./fingerprint.ts";
 import { handleTurnNotices, openNotices } from "./notices.ts";
 import { Queue } from "./queue.ts";
@@ -471,9 +472,12 @@ export class Sessions implements TurnControl {
             this.ctx.emit({ type: "mcp_degraded", reason: ev.reason, sessionId: session.id, turnId });
           }
           break;
-        case "result":
-          applyTurn(this.ctx, this.#d.gate, { to: "done", turnId, set: { usage: JSON.stringify(ev.usage) }, notice: lastText ? clip(lastText) : "完了" });
+        case "result": {
+          // 要約は result で終わった時だけ作る（質問・承認・誤りは要約しない。discord.md §5）
+          const digest = makeDigest(this.ctx, turnId, lastText, getTurn(this.ctx.db, turnId)!.started_at);
+          applyTurn(this.ctx, this.#d.gate, { to: "done", turnId, set: { usage: JSON.stringify(ev.usage), digest: JSON.stringify(digest) }, notice: lastText ? clip(lastText) : "完了" });
           break;
+        }
         case "error":
           if (ev.kind === "stopped") {
             applyTurn(this.ctx, this.#d.gate, { to: "stopped", turnId, line: STOPPED_TEXT });

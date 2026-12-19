@@ -585,3 +585,16 @@ user に入っている plugin 1 つ（user の設定の `enabledPlugins` の鍵
 - **今のアダプタの `canUseTool` は、PreToolUse で pass だった物を入力が同じなら allow で通す。オートモードでは、分類器が 3 回続けて断った後の `canUseTool`（`decisionReasonType:"classifier"`）が pass の物に来るので、そのままだと人に訊く場面を黙って通してしまう**。オートモードに替える時は、`decisionReasonType` が `classifier` の物を覚えで通さずカードにする必要が在る
 - PreToolUse で `allow` を返すと分類器を飛ばせる（遅れ 0）。ただし Claude 側の deny を上書きしうる（#50 の 2）ので、通す型に `allow` を返すかは別に決める
 - 規則は flag 層の `autoMode`（`hard_deny`・`soft_deny`・`allow`・`environment`）で san から渡せ、プロジェクトの設定（信頼していない作業フォルダ）では緩められない。CLAUDE.md の効き目は未確認
+
+# D4 要約の囲い（`<san-summary>`）を実物が書くか（issue #67 の D4）
+
+- 2026-12-18。`scripts/probe/claude-summary.ts`。本物の `ClaudeRuntime`（固定の追記 `APPEND` のまま・scope は `san-probe-d4-<case>.scope`・一時フォルダ）で 1 ターンずつ。道具は使わせない。試しの記録（`~/.claude/projects` の 2 件）と一時フォルダは消した。scope は終わって 0 件
+- 見たのは形だけ（返事の中身は出していない）
+
+| 試し | 返事の字数 | 囲い | 位置 | 囲いの中 | 3 つの見出し | digest |
+|---|---|---|---|---|---|---|
+| 長い返事（800 字以上を頼んだ） | 2,548 | 1 つ・閉じている | 末尾 | 146 字 | 全部在る | 囲いの中（切れ無し） |
+| 短い返事（「1 + 1 は？」） | 81 | 1 つ・閉じている | 末尾 | 45 字 | 全部在る | 囲いの中（切れ無し） |
+
+- 結果: **追記だけで、2 つとも末尾に囲いを書いた（2/2）**。短い返事にも書くので、600 字以下の返事でも digest は囲いの中になる（全文のほうが長い事がある）。割合は 2 件だけの見立て。道具を使う長いターン・resume の後・下請けを使うターンは見ていない【未】
+
