@@ -2,8 +2,12 @@
 // 形は Discord の Webhook の `{content}`（1 行・200 字まで。種類・Server の名前・セッションの題）。知らせの本文（返事の文・失敗の文）は載せない。
 // メンションは鳴らさない（allowed_mentions を空に）。転送には付いて行かない。
 // 送れなくても core は止めない。結果は notices の sent_at / send_error に残す。URL・本文・id はログにも例外の文にも出さない。
+// D11（docs/design/discord.md §8「Webhook の知らせ（#22）を止める」）: Discord の口が有効な間（台帳の旗 discord_enabled = 1）は送らない
+// （知らせは Discord の口が #右腕 に出す）。send_error に discord_on と残し、後で送り直さない。止め手（san discord off）の間だけ今までどおり送る。
+// 設定の webhook_url は残してよい（消さなくても、Discord が有効な間は送らない）
 import type { Bus } from "../ports.ts";
 import type { Ctx } from "../core/store.ts";
+import { discordEnabled } from "../core/discord-flag.ts";
 import type { NoticeKind } from "../core/notices.ts";
 
 export const CONTENT_MAX = 200;
@@ -51,6 +55,10 @@ export function startWebhook(deps: WebhookDeps): Webhook {
        JOIN servers v ON v.id = n.server_id LEFT JOIN sessions s ON s.id = n.session_id WHERE n.id = ?`,
     ).get(noticeId) as Row | undefined;
     if (!row || row.sent_at !== null || stopped) return;
+    if (discordEnabled(ctx)) {
+      ctx.db.prepare("UPDATE notices SET send_error = ? WHERE id = ?").run("discord_on", noticeId);
+      return;
+    }
     const ac = new AbortController();
     aborts.add(ac);
     const cancel = ctx.clock.setTimeout(() => ac.abort(), SEND_TIMEOUT_MS);

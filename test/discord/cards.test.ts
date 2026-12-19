@@ -93,7 +93,9 @@ async function pendingId(c: Ctx): Promise<string> {
 }
 
 const hand = (c: Ctx): string => [...c.fake.rest.channels.values()].find((x) => x.name === HAND_NAME)!.id;
-const handMessages = (c: Ctx): FakeMessage[] => c.fake.rest.channelMessages(hand(c));
+// #右腕 の投稿（CLI で頼んだターンの「終わった」の 1 行（D11）は数えない。それは test/discord/daily.test.ts で見る）
+const doneLine = (m: FakeMessage): boolean => m.content.startsWith(`<@${OWNER_ID}> 終わった: `);
+const handMessages = (c: Ctx): FakeMessage[] => c.fake.rest.channelMessages(hand(c)).filter((m) => !doneLine(m));
 const cardOf = async (c: Ctx): Promise<FakeMessage> => {
   await until(() => handMessages(c).some((m) => (m.components ?? []).length > 0 || m.content.includes("【")), "カード", 10_000);
   await c.port!.cards()!.idle();
@@ -428,8 +430,8 @@ test("公開の置き場で止まった: プロジェクトの channel なら #�
   });
   await startThePort(c);
   await newSession(c, "公開の所");
-  await until(() => c.fake.rest.channelMessages("5002").length === 1, "#右腕 の知らせ", 10_000);
-  const note = c.fake.rest.channelMessages("5002")[0]!;
+  await until(() => c.fake.rest.channelMessages("5002").filter((m) => !doneLine(m)).length === 1, "#右腕 の知らせ", 10_000);
+  const note = c.fake.rest.channelMessages("5002").filter((m) => !doneLine(m))[0]!;
   assert.match(note.content, new RegExp(`^<@${OWNER_ID}> channel #proj が非公開と言えない`));
   assert.equal(c.fake.rest.posts().length, 0, "進み具合は出さない");
 

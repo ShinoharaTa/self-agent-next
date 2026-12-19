@@ -4,7 +4,7 @@
 // 5xx は冪等な method だけ、待ちを延ばしながら上限まで送り直す（POST は誤りで返す）。待ちの秒が読めなければ 1 秒、60 秒を超える 429 は待たない。トークン・webhook の URL・interaction の token はログにも誤りの文にも出さない（redact）。
 import { setTimeout as delay } from "node:timers/promises";
 import type {
-  Channel, CreateChannelBody, CreateMessageBody, Role, GatewayBot, InteractionResponse, Message, MessageBody, Snowflake, StartThreadBody, Webhook, WebhookBody,
+  ApplicationCommand, Channel, CreateChannelBody, CreateMessageBody, Role, GatewayBot, InteractionResponse, Message, MessageBody, Snowflake, StartThreadBody, Webhook, WebhookBody,
 } from "./types.ts";
 import { redact } from "./redact.ts";
 
@@ -258,6 +258,21 @@ export class Rest {
   // interaction への応答（3 秒以内。type 6 など）
   interactionCallback(interactionId: Snowflake, interactionToken: string, body: InteractionResponse): Promise<void> {
     return this.request("POST", `/interactions/${interactionId}/${interactionToken}/callback`, { body, auth: false });
+  }
+
+  // guild の slash command（D11。global にしない）。一覧
+  guildCommands(applicationId: Snowflake, guildId: Snowflake): Promise<ApplicationCommand[]> {
+    return this.request("GET", `/applications/${applicationId}/guilds/${guildId}/commands`);
+  }
+
+  // 同じ名前の command が在れば置き換え、無ければ作る（ほかの command には触らない）
+  createGuildCommand(applicationId: Snowflake, guildId: Snowflake, body: ApplicationCommand): Promise<ApplicationCommand> {
+    return this.request("POST", `/applications/${applicationId}/guilds/${guildId}/commands`, { body });
+  }
+
+  // 待たせた応答（type 5）の中身を書く（元の応答の編集。token は 15 分）
+  editOriginal(applicationId: Snowflake, interactionToken: string, body: MessageBody): Promise<Message> {
+    return this.request("PATCH", `/webhooks/${applicationId}/${interactionToken}/messages/@original`, { body, auth: false });
   }
 
   // 応答の後の followup（token は 15 分）

@@ -1,6 +1,7 @@
 // Discord の口の入口（docs/design/discord.md §1・§6・§8 の D3・D6）。Server とは別の user unit（self-agent-next-discord.service）で動く。
 // 口の設定（トークン）を読み → Server のソケットで有効かを見る → Gateway に繋ぎ → 最初の READY で進み具合（D6。progress.ts）と
-// カード（D7。cards.ts）と右腕との受け渡し（D9a。hand.ts）を始める。押下（INTERACTION_CREATE）はカードへ、オーナーの発言（MESSAGE_CREATE）は右腕へ渡す。
+// カード（D7。cards.ts）と右腕との受け渡し（D9a。hand.ts）と /san（D11。commands.ts。guild の command を登録）と毎朝の記録（D11。daily.ts）を始める。
+// 押下（INTERACTION_CREATE のボタン・modal）はカードへ、/san と候補（type 2・4）は commands へ、オーナーの発言（MESSAGE_CREATE）は右腕へ渡す。
 // 有効かは Server の status の discord.enabled（D2a）。true の時だけ繋ぐ。無い・false なら繋がずに終わる（§6 の止め手）。
 // 進み具合が要る設定（Server の設定の discord.guild_id と owner_user_id。A27）が空なら、進み具合は出さない（Gateway は繋ぐ）。
 // 口の DB（対応表・webhook）は Server の置き場の下の discord.sqlite（store.ts）。
@@ -16,13 +17,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ApiError, Client, Unreachable } from "../cli/client.ts";
 import { resolvePaths } from "../paths.ts";
 import { Cards, ephemeral, REFUSE, type CardsOptions } from "./cards.ts";
+import { Commands, SAY } from "./commands.ts";
+import { DailyPost, type DailyOptions } from "./daily.ts";
 import { Gateway, type WebSocketLike } from "./gateway.ts";
 import { HandLink, type HandLinkOptions } from "./hand.ts";
 import { Progress, type ProgressOptions } from "./progress.ts";
 import { redact } from "./redact.ts";
 import { API_BASE, Rest } from "./rest.ts";
 import { PortStore, portDbPath } from "./store.ts";
-import { InteractionType, type Interaction, type MessageCreate, type Ready } from "./types.ts";
+import { CallbackType, InteractionType, type Interaction, type InteractionResponse, type MessageCreate, type Ready } from "./types.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -102,6 +105,7 @@ export type PortOptions = {
   progress?: Partial<Pick<ProgressOptions, "batchMs" | "retryBaseMs" | "sseRetryBaseMs" | "now" | "sleep">>;   // テストの台
   cards?: Partial<Pick<CardsOptions, "retryBaseMs" | "now" | "sleep">>;   // テストの台
   hand?: Partial<Pick<HandLinkOptions, "pollWaitMs" | "retryBaseMs">>;     // テストの台
+  daily?: Partial<Pick<DailyOptions, "pollMs" | "retryBaseMs" | "now">>;   // テストの台
 };
 
 export type Port = {
@@ -109,13 +113,15 @@ export type Port = {
   done: Promise<number>;
   stop(): void;
   cards(): Cards | null;   // テストの台（出し終えるのを待つ）
+  commands(): Commands | null;   // テストの台（登録を待つ）
+  registered(): Promise<string> | null;   // テストの台（/san の登録の結果）
 };
 
 // 口を起こす。終わるまでの道は done（終了コード）で返す
 export async function startPort(o: PortOptions = {}): Promise<Port> {
   const env = o.env ?? process.env;
   const log = o.log ?? ((l: string) => console.log(l));
-  const end = (code: number): Port => ({ done: Promise.resolve(code), stop() {}, cards: () => null });
+  const end = (code: number): Port => ({ done: Promise.resolve(code), stop() {}, cards: () => null, commands: () => null, registered: () => null });
 
   let settings: PortSettings;
   let socketPath: string;
@@ -171,9 +177,19 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
   let progress: Progress | null = null;
   let cards: Cards | null = null;
   let link: HandLink | null = null;
+  let commands: Commands | null = null;
+  let daily: DailyPost | null = null;
+  let registered: Promise<string> | null = null;
   let stopped = false;
-  // 最初の READY で進み具合を始める（Bot の id は READY から。guild とオーナーの id は Server の設定から）
-  const startProgress = async (botId: string): Promise<void> => {
+  const stopAll = (): void => {
+    link?.stop();
+    cards?.stop();
+    commands?.stop();
+    daily?.stop();
+    progress?.stop();
+  };
+  // 最初の READY で進み具合を始める（Bot の id と application の id は READY から。guild とオーナーの id は Server の設定から）
+  const startProgress = async (botId: string, applicationId: string | null): Promise<void> => {
     let cfg: { owner_user_id?: unknown; guild_id?: unknown };
     try {
       cfg = await server.call("GET", "/api/discord/config");
@@ -195,9 +211,7 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
       return;
     }
     const onDisabled = (): void => {
-      link?.stop();
-      cards?.stop();
-      progress?.stop();
+      stopAll();
       disabled.resolve(EXIT.disabled);
       gateway.stop();
     };
@@ -208,10 +222,15 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
       onUnsafe: () => {
         cards?.stop();
         link?.stop();
+        commands?.stop();
+        daily?.stop();
       },
       onApproval: (a) => cards?.onApproval(a),
       onNotice: (n) => cards?.onNotice(n),
-      onHello: () => cards?.onHello(),
+      onHello: () => {
+        cards?.onHello();
+        void daily?.check();
+      },
       ...o.progress,
     });
     progress = p;
@@ -225,6 +244,13 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
     // 右腕との受け渡し（D9a）: オーナーの発言を右腕へ、右腕の返事を発言の在った場所へ
     link = new HandLink({ server, rest, store, places: p.places, guildId, ownerId, token: settings.token, log: say, onDisabled, ...o.hand });
     link.run().catch((e: unknown) => say(`Discord の口: 右腕の返事の受け取りが止まった: ${e instanceof Error ? e.message : String(e)}`));
+    // /san（D11）: guild の command を登録（今の物と同じなら送らない）。application の id は READY から
+    commands = new Commands({ server, rest, store, places: p.places, guildId, ownerId, token: settings.token, log: say });
+    if (applicationId !== null) registered = commands.register(applicationId);
+    else say("Discord の口: READY に application の id が無いので /san を登録しない");
+    // 毎朝の記録（D11）: Server が作った物を #右腕 に（鳴らさない）
+    daily = new DailyPost({ server, rest, places: p.places, ownerId, token: settings.token, log: say, onDisabled, ...o.daily });
+    daily.run().catch((e: unknown) => say(`Discord の口: 毎朝の記録の見張りが止まった: ${e instanceof Error ? e.message : String(e)}`));
     progress.run().catch((e: unknown) => say(`Discord の口: 進み具合が止まった: ${e instanceof Error ? e.message : String(e)}`));
   };
   let readySeen = false;
@@ -240,15 +266,22 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
         say(`Discord の口: READY（guild ${r.guilds.length} 個）`);
         if (!readySeen) {
           readySeen = true;
-          void startProgress(r.user.id);
+          void startProgress(r.user.id, typeof r.application?.id === "string" ? r.application.id : null);
         }
       } else if (ev.t === "RESUMED") say("Discord の口: RESUMED");
       else if (ev.t === "INTERACTION_CREATE") void onInteraction(ev.d as Interaction);
       else if (ev.t === "MESSAGE_CREATE") void link?.onMessage(ev.d as MessageCreate).catch((e: unknown) => say(`Discord の口: 発言を右腕に渡せない: ${e instanceof Error ? e.message : String(e)}`));
     },
   });
-  // 押下: カードが動いていればカードへ。まだ・もう動いていない時は、押した人にだけ「今は受けられない」（3 秒の内に）
+  // 押下: カードが動いていればカードへ。まだ・もう動いていない時は、押した人にだけ「今は受けられない」（3 秒の内に）。
+  // /san と候補（type 2・4）は commands へ（まだ・もう動いていない時は断り・空の候補）
   const onInteraction = async (i: Interaction): Promise<void> => {
+    if (i.type === InteractionType.ApplicationCommand || i.type === InteractionType.Autocomplete) {
+      if (commands && !(cards?.stopped ?? true)) return commands.onInteraction(i);
+      const b: InteractionResponse = i.type === InteractionType.Autocomplete ? { type: CallbackType.AutocompleteResult, data: { choices: [] } } : ephemeral(SAY.notReady);
+      await rest.interactionCallback(i.id, i.token, b).catch(() => undefined);
+      return;
+    }
     if (cards && !cards.stopped) return cards.onInteraction(i);
     if (i.type !== InteractionType.MessageComponent && i.type !== InteractionType.ModalSubmit) return;
     await rest.interactionCallback(i.id, i.token, ephemeral(REFUSE.notReady)).catch(() => undefined);
@@ -258,20 +291,18 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
   return {
     done: Promise.race([disabled.promise, ended]).then((code) => {
       stopped = true;
-      link?.stop();
-      cards?.stop();
-      progress?.stop();
+      stopAll();
       store?.close();
       return code;
     }),
     stop: () => {
       stopped = true;
-      link?.stop();
-      cards?.stop();
-      progress?.stop();
+      stopAll();
       gateway.stop();
     },
     cards: () => cards,
+    commands: () => commands,
+    registered: () => registered,
   };
 }
 

@@ -9,8 +9,11 @@
 //   押すと押した人にだけ modal（要点 = 道具・命令の頭・危険の理由と、PIN の欄）。送信を受けて A18 に 3 項目 + confirm + pin を付けて送る。
 //   PIN は口のログ・口の DB・応えのどこにも残さない（A18 に渡すだけ）。PIN が未設定か閉じているかは口に見せない（A3 は via=cli だけ）ので、
 //   その時は送信を Server が断り、その文を押した人にだけ返す
-// - PIN の知らせ（Server の notices の kind 'pin'。違えた・閉じた・違いの後に許した）と右腕の上限の知らせ（kind 'hand'。D9b）: SSE で受け、
-//   #右腕 に 1 行。送れなければ HOLD_MS まで送り直す
+// - PIN の知らせ（Server の notices の kind 'pin'。違えた・閉じた・違いの後に許した）と右腕の上限の知らせ（kind 'hand'。D9b）と、
+//   ターンの誤り・中断（kind 'failed'・'interrupted'。D11。§1.1「誤り・中断は #右腕 にも（mention）」）: SSE で受け、#右腕 に 1 行（オーナーを鳴らす）。
+//   送れなければ HOLD_MS まで送り直す。繋いだ（繋ぎ直した）時は、口が落ちていた間に出来た未処理の物を NOTICE_CATCHUP_MS まで遡って出す
+//   （出した物は口の DB に印。新しい方から NOTICE_CATCHUP_MAX 件・残りは数だけ）
+// - 鳴らすかは src/core/ring.ts の表（D11）。1 投稿に mention は 1 回
 // - 質問: 問いが 1 つの時だけ、選択肢のボタン（複数選べる問いは select）と［その他（自由入力）］（modal）。問いが 2 つ以上は CLI
 // - 押下（INTERACTION_CREATE）: 押した人がオーナーか・Bot 自身の投稿（webhook でない）か・口の DB に登録したカードの投稿か・本文の
 //   SHA-256 が合うか・custom_id がそのカードの物か、を見てから type 6 で即応答（3 秒の内）→ A18 に actor_user_id・message_id・
@@ -19,10 +22,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { ApiError, Unreachable } from "../cli/client.ts";
+import type { RingEvent } from "../core/ring.ts";
 import { outlet, outletLine } from "../outlet/outlet.ts";
 import type { Places } from "./places.ts";
 import type { ServerApi } from "./progress.ts";
 import { DiscordHttpError, type Rest } from "./rest.ts";
+import { ringedFor } from "./ring.ts";
 import type { CardPart, CardRow, CardSpec, PortStore } from "./store.ts";
 import {
   ButtonStyle, CallbackType, ComponentType, ErrorCode, InteractionType, MessageFlag, TextInputStyle,
@@ -49,6 +54,13 @@ export const FINISH_TRIES = 5;          // 書き換えの試し（超えたら�
 const PREFIX = "san";
 const CLASSIFIER_LINE = "分類器が止め続けたので訊きます";
 export const HOLD_MS = 10 * 60_000;     // PIN の知らせを送り直し続ける長さ（進み具合の HOLD_MS と同じ）
+export const NOTICE_CATCHUP_MS = 24 * 60 * 60_000;   // 繋いだ時に遡って出す知らせの古さ（設計に数が無いので毎朝の記録の窓と同じ 24 時間）
+export const NOTICE_CATCHUP_MAX = 5;                 // 繋いだ時に遡って 1 行ずつ出す数（残りは「ほか N 件」の 1 行）
+// #右腕 に出す知らせの種類 → 鳴らすかの表の出来事
+const NOTICE_RING: Record<string, RingEvent> = {
+  pin: "pin", hand: "hand_limit", failed: "turn_failed", interrupted: "turn_interrupted", done: "turn_done", signin_expiry: "signin",
+};
+const TURN_NOTICE: Record<string, string> = { failed: "誤りで止まった", interrupted: "中断した", done: "終わった" };
 
 // A17 の形（使う欄だけ）
 export type ApprovalView = {
@@ -58,6 +70,10 @@ export type ApprovalView = {
 };
 type SessionView = { id: string; title: string; project: { id: string; name: string } };
 type Question = { question?: unknown; header?: unknown; options?: unknown; multiSelect?: unknown };
+type NoticeItem = { id: string; kind: string; body: string; created_at: number; session: { id: string; title: string; project?: { name: string } } | null; hand_report?: boolean };
+
+// 口が #右腕 に出す知らせか。終わり（done）は Server が「右腕が報告しない」と言った物だけ（欄が無ければ出さない側）
+const ownNotice = (n: NoticeItem): boolean => Object.hasOwn(NOTICE_RING, n.kind) && (n.kind !== "done" || n.hand_report === false);
 
 export type CardsRest = Pick<Rest, "createMessage" | "editMessage" | "channelMessages" | "interactionCallback" | "followup">;
 
@@ -286,7 +302,7 @@ function buildQuestion(a: ApprovalView, c: CardContext, head: string, count: { m
   const r = outlet(lines.join("\n"), { strict: c.strict, max: Number.MAX_SAFE_INTEGER, secrets: [c.token] });
   count.masked += r.masked;
   const at = r.masked > 0 ? r.text.lastIndexOf("\n（伏せた") : -1;
-  let text = at >= 0 ? r.text.slice(0, at) : r.text;
+  let text = plainText(at >= 0 ? r.text.slice(0, at) : r.text);
   const q = qs[0];
   const options = q ? optionsOf(q) : [];
   const shown = options.map((o) => outletLine(o.label, LABEL_MAX).text);
@@ -310,6 +326,11 @@ function buildQuestion(a: ApprovalView, c: CardContext, head: string, count: { m
     ...(answerable && q ? { question: { text: q.question as string, labels: options.map((o) => o.label), multi: q.multiSelect === true, other: true } } : {}),
   };
   return { parts: [[head, text, ...notes].join("\n")], spec };
+}
+
+// 質問の本文（``` の外）の記法の残り（親の宿題。D11）: 太字・斜体の * は全角に、行頭の >（引用）は全角に、裸の URL は [:] で押せない形に
+export function plainText(s: string): string {
+  return s.replace(/\*/g, "＊").replace(/^([ \t]*)>/gm, "$1＞").replace(/\b(https?|ftp):\/\//gi, "$1[:]//");
 }
 
 // ボタンの付く行（spec から。custom_id は san:<動き>:<承認の id>[:<選択肢の番号>]）
@@ -391,10 +412,12 @@ export class Cards {
     else this.#chain(a.id, () => this.#finish(a));
   }
 
-  // 繋いだ（繋ぎ直した）: 決まっていないカードを確かめ、カードの無い承認待ちに出す（SSE は状態を出し直さない）
+  // 繋いだ（繋ぎ直した）: 決まっていないカードを確かめ、カードの無い承認待ちに出す（SSE は状態を出し直さない）。
+  // 口が落ちていた間の知らせ（PIN・上限・誤り・中断）も出す（D11）
   onHello(): void {
     if (this.#stopped) return;
     void this.#catchUp().catch((e: unknown) => this.#o.log(`Discord の口: カードを確かめ直せない（${why(e)}）`));
+    void this.#catchUpNotices().catch((e: unknown) => this.#o.log(`Discord の口: 知らせを確かめ直せない（${why(e)}）`));
   }
 
   // 終わるまで待つ（テストの台）
@@ -539,7 +562,7 @@ export class Cards {
   async #failed(a: ApprovalView): Promise<void> {
     const text = `カードを出せなかった。CLI で \`san approval show ${a.id}\``;
     this.#o.onFailed?.(a, text);
-    await this.#say(text);
+    await this.#say(text, "card_failed");
   }
 
   // 分けたカードの前の通（本体）が全部まだ在るか（押下の時に 1 回だけ GET。最初の通より後の投稿を 100 まで）
@@ -565,10 +588,12 @@ export class Cards {
       const p = parts[i]!;
       if (p.id !== null) continue;
       if (!this.#o.places.inGuild(row.channelId)) throw new Error("#右腕 が設定の guild の置き場でない");
+      // 鳴らすのはカードの頭のオーナーだけ（§4・D11。頭の <@owner> は buildCard が付ける。2 通目からは鳴らさない）
+      const ring = ringedFor("card", this.#o.ownerId, p.text, { first: i === 0 });
       const msg = await rest.createMessage(row.channelId, {
         content: p.text,
-        allowed_mentions: i === 0 ? { parse: [], users: [this.#o.ownerId] } : { parse: [] },   // 鳴らすのはカードの頭のオーナーだけ（§4）
-        flags: MessageFlag.SuppressEmbeds,
+        allowed_mentions: ring.allowed_mentions,
+        flags: ring.flags,
         nonce: p.nonce, enforce_nonce: true,
         ...(i === last ? { components: componentsOf(row.approvalId, row.spec) } : {}),
       });
@@ -764,39 +789,73 @@ export class Cards {
     }
   }
 
-  // #右腕 に 1 行（オーナーを鳴らす）。投げない
-  async #say(text: string): Promise<void> {
-    await this.#post1(text).catch(() => undefined);
+  // #右腕 に 1 行（鳴らすかは表の出来事で）。投げない
+  async #say(text: string, e: RingEvent): Promise<void> {
+    await this.#post1(text, e).catch(() => undefined);
   }
 
-  async #post1(text: string): Promise<void> {
+  async #post1(text: string, e: RingEvent): Promise<void> {
     const hand = this.#o.places.hand;
     if (hand === null || !this.#o.places.inGuild(hand)) throw new Retry("#右腕 がまだ無い");
-    await this.#o.rest.createMessage(hand, {
-      content: `<@${this.#o.ownerId}> ${text}`, allowed_mentions: { parse: [], users: [this.#o.ownerId] }, flags: MessageFlag.SuppressEmbeds,
-    });
+    await this.#o.rest.createMessage(hand, ringedFor(e, this.#o.ownerId, text));
   }
 
-  // Server の知らせ（SSE の notice。Progress から）。PIN の物（kind 'pin'）と右腕の上限の物（kind 'hand'。D9b）だけを #右腕 に 1 行:
-  // 「本文 · セッション · 時刻」（本文は Server が作った物で、PIN も違えた値も入らない）。送れなければ HOLD_MS まで送り直す
+  // Server の知らせ（SSE の notice。Progress から）。PIN の物（kind 'pin'）・右腕の上限の物（kind 'hand'。D9b）・ターンの誤り・中断
+  // （kind 'failed'・'interrupted'。D11）・札の送りで始まっていないターンの終わり（kind 'done' で hand_report が false。D11）・サインインの期限
+  // （kind 'signin_expiry'。#22 の Webhook の代わり。D11）だけを #右腕 に 1 行:「本文 · セッション · 時刻」（PIN・上限・期限の本文は Server が作った物で、
+  // PIN も違えた値も入らない。誤り・中断・終わりは本文（誤りの文・返事）を出さず決まった言葉 + プロジェクト · 題 + スレッドへのリンク）。送れなければ HOLD_MS まで送り直す
   onNotice(n: unknown): void {
     const v = n as { id?: unknown; kind?: unknown; handled?: unknown } | null;
-    if (this.#stopped || !v || typeof v.id !== "string" || (v.kind !== "pin" && v.kind !== "hand") || v.handled === true || this.#noticed.has(v.id)) return;
+    if (this.#stopped || !v || typeof v.id !== "string" || typeof v.kind !== "string" || !Object.hasOwn(NOTICE_RING, v.kind) || v.handled === true || this.#noticed.has(v.id)) return;
     const id = v.id;
     this.#noticed.add(id);
     if (this.#noticed.size > 1000) this.#noticed.delete(this.#noticed.values().next().value!);
-    this.#chain(`notice:${id}`, () => this.#notice(id));
+    this.#chain(`notice:${id}`, () => this.#notice(id, HOLD_MS));
   }
 
-  async #notice(id: string): Promise<void> {
-    const inbox = await this.#call<{ info?: { id: string; kind: string; body: string; created_at: number; session: { title: string } | null }[] }>("GET", "/api/inbox");
-    const n = (inbox.info ?? []).find((x) => x.id === id && (x.kind === "pin" || x.kind === "hand"));
-    if (!n || this.#now() - n.created_at > HOLD_MS) return;
-    const text = [outletLine(n.body, 200).text, ...(n.session ? [outletLine(n.session.title, NAME_MAX).text.replace(/·/g, "･")] : []), `<t:${Math.floor(n.created_at / 1000)}:t>`].join(" · ");
+  // 繋いだ（繋ぎ直した）時: 口が落ちていた間・SSE が切れていた間に出来た未処理の知らせ（SSE は知らせを出し直さない）。
+  // NOTICE_CATCHUP_MS より古い物・出した印の在る物は出さない。新しい方から NOTICE_CATCHUP_MAX 件、残りは数だけ 1 行（鳴らさない）
+  async #catchUpNotices(): Promise<void> {
+    const inbox = await this.#call<{ waiting?: NoticeItem[]; info?: NoticeItem[] }>("GET", "/api/inbox");
+    const open = [...(inbox.waiting ?? []), ...(inbox.info ?? [])]
+      .filter((n) => ownNotice(n) && this.#now() - n.created_at <= NOTICE_CATCHUP_MS && !this.#o.store.posted(`notice:${n.id}`) && !this.#noticed.has(n.id))
+      .sort((a, b) => b.created_at - a.created_at);
+    const shown = open.slice(0, NOTICE_CATCHUP_MAX);
+    for (const n of shown) {
+      this.#noticed.add(n.id);
+      this.#chain(`notice:${n.id}`, () => this.#notice(n.id, NOTICE_CATCHUP_MS, n));
+    }
+    const rest = open.slice(NOTICE_CATCHUP_MAX);
+    if (rest.length > 0) {
+      for (const n of rest) {
+        this.#noticed.add(n.id);
+        this.#o.store.markPosted(`notice:${n.id}`);
+      }
+      this.#chain("notice:rest", () => this.#say(`口が止まっていた間の知らせ ほか ${rest.length} 件は san inbox で`, "progress"));
+    }
+  }
+
+  async #notice(id: string, maxAge: number, known?: NoticeItem): Promise<void> {
+    if (this.#o.store.posted(`notice:${id}`)) return;
+    let n = known;
+    if (!n) {
+      const inbox = await this.#call<{ waiting?: NoticeItem[]; info?: NoticeItem[] }>("GET", "/api/inbox");
+      n = [...(inbox.waiting ?? []), ...(inbox.info ?? [])].find((x) => x.id === id);
+    }
+    if (!n || !ownNotice(n) || this.#now() - n.created_at > maxAge) return;
+    const ring = NOTICE_RING[n.kind]!;
+    const title = n.session ? outletLine(n.session.title, NAME_MAX).text.replace(/·/g, "･") : null;
+    const project = n.session?.project ? outletLine(n.session.project.name, NAME_MAX).text.replace(/·/g, "･") : null;
+    const th = n.session ? this.#o.store.thread(n.session.id) : null;
+    const text = TURN_NOTICE[n.kind] !== undefined
+      ? [`${TURN_NOTICE[n.kind]}: ${project ?? "?"} · ${title ?? "?"}`, `<t:${Math.floor(n.created_at / 1000)}:t>`].join(" · ") + (th ? ` → <#${th.threadId}>` : "")
+      : [outletLine(n.body, 200).text, ...(title !== null ? [title] : []), `<t:${Math.floor(n.created_at / 1000)}:t>`].join(" · ");
     const first = this.#now();
     for (let k = 0; !this.#stopped; k++) {
       try {
-        return await this.#post1(text);
+        await this.#post1(text, ring);
+        this.#o.store.markPosted(`notice:${id}`);
+        return;
       } catch (e) {
         const retry = e instanceof Retry || (e instanceof DiscordHttpError && (e.status === 0 || e.status === 429 || e.status >= 500));
         if (!retry || this.#now() - first >= HOLD_MS) {

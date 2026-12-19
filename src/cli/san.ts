@@ -13,6 +13,7 @@ import { pin, readHidden } from "./commands/pin.ts";
 import { ack, inbox } from "./commands/inbox.ts";
 import { project } from "./commands/project.ts";
 import { read } from "./commands/read.ts";
+import { report } from "./commands/report.ts";
 import { cont, retry, send, session, stop } from "./commands/session.ts";
 import { cacheCheck, status } from "./commands/status.ts";
 
@@ -21,7 +22,7 @@ type Env = Record<string, string | undefined>;
 export const EXIT = { ok: 0, fail: 1, usage: 2, marked: 3, interrupted: 130 } as const;
 
 const COMMANDS: Record<string, (c: Cmd, args: string[]) => Promise<void>> = {
-  status, inbox, ack, project, session, send, read, stop, continue: cont, retry, approval, approve, deny, answer, device, discord, pin, "cache-check": cacheCheck,
+  status, inbox, ack, project, session, send, read, stop, continue: cont, retry, approval, approve, deny, answer, device, discord, pin, report, "cache-check": cacheCheck,
 };
 
 export const USAGE = [
@@ -42,6 +43,7 @@ export const USAGE = [
   "  device pair|list|revoke <id>",
   "  discord off|on",
   "  pin set|clear|status|unlock",
+  "  report [--date YYYY-MM-DD]",
   "  cache-check",
   "- で始まる値は --message=-x の形で",
 ].join("\n");

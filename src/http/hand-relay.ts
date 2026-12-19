@@ -28,8 +28,8 @@ export type HandReply = {
   reply_to: string; channel_id?: string; text?: string; unavailable?: Unavailable;
   to?: "hand"; session_id?: string; head?: string; mention?: boolean;
 };
-// 出来事起点の報告の覚え（返事の出し方）。mention: always = 鳴らす・never = 鳴らさない・unless_follow = 続きを送らなかった時だけ鳴らす
-export type HandEvent = { sessionId: string; head: string; mention: "always" | "unless_follow" };
+// 出来事起点の報告の覚え（返事の出し方）。ring は鳴らすかの表（src/core/ring.ts）の出来事。A37 が続きを送ったかを見て決める（D11）
+export type HandEvent = { sessionId: string; head: string; ring: "report_done" | "report_failed" | "report_interrupted" };
 
 type Waiter<T> = { resolve: (items: T[]) => void };
 

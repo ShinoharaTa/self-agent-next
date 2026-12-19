@@ -17,6 +17,7 @@ import { defaultPeerCheck, type PeerCheck, type PeerOrigin } from "../os/peer.ts
 import { allowedOrigins, COOKIE, Devices, hostOk, originOk, ownerOk, OWNER_HEADER, Pairing, parseCookies, TURN_HEADER, type Device } from "./auth.ts";
 import { buildRoutes, hubViews, type AppDeps, type Level, type Reply, type Route, type Via } from "./routes.ts";
 import { HandRelay } from "./hand-relay.ts";
+import { DailyReports } from "../core/daily.ts";
 import { HandReports } from "./hand-reports.ts";
 import { EventHub } from "./sse.ts";
 
@@ -165,6 +166,7 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
   let peerState: PeerState = "skipped";
   const relay = new HandRelay(ctx.clock);   // 口と右腕の受け渡し（D9a）
   const reports = new HandReports({ ctx, bus: deps.bus, sink: relay });   // 右腕への報告の配り（D9b）
+  const daily = new DailyReports({ ctx, env: deps.ruleEnv, timezone: deps.config.timezone });   // 毎朝の記録（D11。口が #右腕 に出す）
   const routes = buildRoutes({ ...deps, devices, pairing, hub, relay, port: () => port, peerCheck: () => peerState });
   let origins = allowedOrigins(deps.config.public_origin, port);
   const peer = o.peer === undefined ? defaultPeerCheck() : o.peer;
@@ -284,10 +286,12 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
       peerState = await selfCheck(unix, o.socketPath, peer);
       if (peerState === "broken") console.error("http: 要求元の見分けが働いていない。ソケットの要求は health・status・discord off のほかを断り、Discord と右腕も断る（退き先: deploy/install.md）");
     }
+    daily.start();   // 落ちていて時刻を過ぎた時は、ここで 1 回だけ作る
   } catch (e) {
     hub.close();
     reports.close();
     relay.close();
+    daily.close();
     await closeServer(tcp);
     await closeServer(unix);
     throw e;
@@ -304,6 +308,7 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
         hub.close();
         reports.close();
         relay.close();
+        daily.close();
         await Promise.all([closeServer(tcp), closeServer(unix)]);
         try {
           unlinkSync(o.socketPath);

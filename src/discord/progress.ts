@@ -6,7 +6,7 @@
 // - 流さない物: 返事の途中の文（assistant の行）・道具の出力・ファイルの中身。道具の行は道具の名前と、Bash は命令の頭（here-doc の中身は
 //   出さない）・Read / Write / Edit はパス・WebFetch は URL の origin と道だけ（toolLine）。ホームのパスは ~ に
 // - 出す文は全部、出口の関数（src/outlet）を通す。厳しい設定か・頼んだ人は、投稿のターンの覚えで引く（送る時の今のターンでなく）。
-//   allowed_mentions は空・鳴らさない・URL の先読みをしない
+//   allowed_mentions は空・鳴らさない・URL の先読みをしない（鳴らすかの表は src/core/ring.ts。スレッドは全部 quiet）
 // - 落ちても進む: Discord が落ちている・429・5xx は待って送り直す。途中の行は POST_TRIES 回まで、終わりと誤りの知らせは HOLD_MS まで持つ。
 //   捨てた数は、戻った時に 1 通だけ知らせる。webhook の実行には nonce を付けて重なりを減らす。webhook が消えた（10015）・channel や
 //   スレッドが消えた（10003）は口の DB から忘れて作り直す。溜めるのは OUTBOX_MAX 通まで。Server は口を待たない
@@ -22,8 +22,9 @@ import { outlet, outletLine } from "../outlet/outlet.ts";
 import { decisionWords } from "./cards.ts";
 import { CategoryFull, CHECK_EVERY_MS, Places, Unsafe, type PlacesRest } from "./places.ts";
 import { DiscordHttpError, type Rest } from "./rest.ts";
+import { ringedFor } from "./ring.ts";
 import type { PortStore } from "./store.ts";
-import { ErrorCode, MessageFlag, type Snowflake } from "./types.ts";
+import { ErrorCode, type Snowflake } from "./types.ts";
 
 export { COMMAND_MAX, LINE_MAX, tildeHome, toolLine };
 
@@ -216,11 +217,8 @@ export class Progress {
     this.#o.onUnsafe?.(e.message);
     const hand = this.#places.hand;
     if (e.home || hand === null || !this.#places.inGuild(hand)) return;
-    void this.#o.rest.createMessage(hand, {
-      content: `<@${this.#o.ownerId}> ${outlet(`${e.message}。権限を直して口を上げ直してください（それまでカードも出ない。CLI で答える）`).text}`,
-      allowed_mentions: { parse: [], users: [this.#o.ownerId] },
-      flags: MessageFlag.SuppressEmbeds,
-    }).catch(() => undefined);
+    void this.#o.rest.createMessage(hand, ringedFor("unsafe", this.#o.ownerId, outlet(`${e.message}。権限を直して口を上げ直してください（それまでカードも出ない。CLI で答える）`).text))
+      .catch(() => undefined);
   }
 
   // スレッドに 1 行（カードを出せなかった時など。key で重ねない）
@@ -623,10 +621,8 @@ export class Progress {
 
   async #post(hook: { webhookId: Snowflake; token: string }, threadId: Snowflake, content: string, username: string, nonce: string): Promise<void> {
     await this.#o.rest.executeWebhook(hook.webhookId, hook.token, {
-      content,
+      ...ringedFor("progress", this.#o.ownerId, content),   // スレッドは鳴らさない（枠待ち・誤り・中断の行も。§4・T2）
       username,
-      allowed_mentions: { parse: [] },
-      flags: MessageFlag.SuppressNotifications | MessageFlag.SuppressEmbeds,
       nonce,
       enforce_nonce: true,
     }, { threadId, wait: true });
@@ -641,11 +637,8 @@ export class Progress {
     const hand = this.#places.hand;
     if (hand === null) return;
     const name = project ? outletLine(project.name, 80).text : "?";
-    await this.#o.rest.createMessage(hand, {
-      content: outlet(`category の中の channel が上限に達したので、プロジェクト「${name}」の進み具合を出せません。使わない channel を消してください`).text,
-      allowed_mentions: { parse: [] },
-      flags: MessageFlag.SuppressNotifications | MessageFlag.SuppressEmbeds,
-    }).catch(() => undefined);
+    await this.#o.rest.createMessage(hand, ringedFor("category_full", this.#o.ownerId,
+      outlet(`category の中の channel が上限に達したので、プロジェクト「${name}」の進み具合を出せません。使わない channel を消してください`).text)).catch(() => undefined);
   }
 
   // Server で有効か（送る前に毎回）。無効なら Disabled を投げる
