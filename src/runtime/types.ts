@@ -14,17 +14,24 @@ export type TurnSpec = {
   env: Record<string, string>;     // Server が足す印（SAN_TURN）
   unit: string;                    // 入れ物の名前（§8）
   judge: (tool: string, input: Record<string, unknown>) => "ask" | "pass";  // san の判定。ask の物は、基盤の側の設定で通る物でも必ず permission_request にする（§5.5 の 8）
+  card?: (tool: string, input: Record<string, unknown>) => boolean;          // カードに残す 4 種（危険の印・self・remote_destroy・secret）に当たるか。オートモードで使う（discord.md §3.2）。無ければ judge の ask をカードにする
 };
+// オートモードで canUseTool に来た物の理由（discord.md §3.5）。reasonType は基盤の decisionReasonType（hook・classifier など。無ければ ""）。
+// unchecked は分類器が見ていない（autoModeUnchecked）。在る permission_request は、san の判定が通すでも必ずカードにする
+export type AutoAsk = { reasonType: string; reason: string; unchecked: boolean };
+// ターンを止めた訳（オートモード。discord.md §3.5）: 起きたモードが auto でない ／「断り続けた」カードの上限
+export type AutoStop = "not_auto" | "card_limit";
 export type Event =
   | { type: "started"; conversationId: string }
   | { type: "text"; text: string }                                         // 返事の文（メッセージ単位。M1 は 1 字ずつは流さない）
   | { type: "tool"; callId: string; name: string; summary: string; ok: boolean }   // 道具が終わった時に 1 回
-  | { type: "permission_request"; requestId: string; tool: string; input: Record<string, unknown>; title?: string }
+  | { type: "permission_request"; requestId: string; tool: string; input: Record<string, unknown>; title?: string; auto?: AutoAsk }
+  | { type: "auto_denied"; callId: string; tool: string; summary: string; reasonType: string; reason: string }   // 分類器などが人を通さずに断った（オートモード。discord.md §3.1）
   | { type: "question"; requestId: string; questions: Question[] }
   | { type: "quota"; status: "allowed" | "warning" | "rejected"; window: string; resetsAt: number | null; raw: unknown }  // resetsAt は ms。window が無い基盤は ""
   | { type: "notice"; kind: "mcp_degraded"; reason: McpDegraded; count: number }   // MCP の設定を読めずに MCP 無しで起こした（count は 0）・一部を渡さなかった（count は数）。始めの前に出る。名前・値は載せない（#50）
   | { type: "result"; conversationId: string; usage: Usage }
-  | { type: "error"; kind: ErrorKind; message: string; resetsAt?: number | null; raw: unknown };   // resetsAt は kind=quota のとき（ms）
+  | { type: "error"; kind: ErrorKind; message: string; resetsAt?: number | null; raw: unknown; cause?: AutoStop };   // resetsAt は kind=quota のとき（ms）。cause はオートモードで止めた訳
 export type Answer = { requestId: string } & ({ behavior: "allow"; answers?: Record<string, string> } | { behavior: "deny"; message: string });  // answers は question のとき（問いの文 → 答え）
 export interface Runtime {
   readonly id: RuntimeId;

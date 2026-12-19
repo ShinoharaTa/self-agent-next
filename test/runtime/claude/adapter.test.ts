@@ -20,12 +20,14 @@ const noUserDir = join(tmp.dir, "no-user");
 type Ctx = {
   options: Options;
   // Claude Code の許可の流れを模す: PreToolUse の呼び戻し → ask なら canUseTool。何も返らず allow の設定に当たれば canUseTool を呼ばずに通す
-  tool(name: string, input: Record<string, unknown>, o?: { allowedBySettings?: boolean; id?: string }): Promise<PermissionResult | null | "allowed-by-settings">;
+  // permissionMode=auto の時は分類器の役も模す（classifier の答え。続けて 3 回断ると 3 回目から canUseTool に classifier の理由で来る。D1 Q4）
+  tool(name: string, input: Record<string, unknown>, o?: { allowedBySettings?: boolean; id?: string; agentId?: string }): Promise<PermissionResult | null | "allowed-by-settings" | "allowed-by-classifier" | "denied-by-classifier" | "denied-by-hook">;
   killed: Promise<void>;   // scope が止められた（子が SIGTERM を受けた）
 };
 type Script = (ctx: Ctx) => AsyncGenerator<unknown>;
 
-function harness(script: Script, o: { judge?: TurnSpec["judge"]; parentEnv?: Record<string, string>; lateSpawn?: boolean; cwd?: string; envAllow?: string[]; staleWaitMs?: number } = {}) {
+type Classifier = (name: string, input: Record<string, unknown>) => "allow" | "deny" | "unchecked";
+function harness(script: Script, o: { judge?: TurnSpec["judge"]; card?: TurnSpec["card"]; permissionMode?: "auto" | "cards"; classifier?: Classifier; parentEnv?: Record<string, string>; lateSpawn?: boolean; cwd?: string; envAllow?: string[]; staleWaitMs?: number } = {}) {
   const stops: string[] = [];
   const logs: string[] = [];
   const abortedAtStop: boolean[] = [];   // scope を止めた時に、abort が先に済んでいたか
@@ -35,6 +37,7 @@ function harness(script: Script, o: { judge?: TurnSpec["judge"]; parentEnv?: Rec
   const scopes: Scopes = { list: async () => [], stop: async (u) => { stops.push(u); abortedAtStop.push(seen.at(-1)?.abortController?.signal.aborted ?? false); kill(); } };
   const spawn: SpawnFn = (command, args, so) => (spawns.push({ command, args, env: so.env }), {} as SpawnedProcess);
   const seen: Options[] = [];
+  let blocked = 0;   // 分類器が続けて断った数
   const query: QueryFn = ({ options }) => {
     seen.push(options);
     // SDK は子を起こす時に options.env に自分の印を足して spawn に渡す（lateSpawn なら台本が自分で起こす）
@@ -45,10 +48,24 @@ function harness(script: Script, o: { judge?: TurnSpec["judge"]; parentEnv?: Rec
       async tool(name, input, t = {}) {
         const id = t.id ?? `toolu_${name}`;
         const hook = options.hooks!.PreToolUse![0]!.hooks[0] as HookCallback;
-        const out = await hook({ hook_event_name: "PreToolUse", tool_name: name, tool_input: input, tool_use_id: id, session_id: "c1", transcript_path: "", cwd: "/w" } as never, id, { signal: new AbortController().signal });
-        const ask = (out as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision === "ask";
+        const out = await hook({ hook_event_name: "PreToolUse", tool_name: name, tool_input: input, tool_use_id: id, session_id: "c1", transcript_path: "", cwd: "/w", ...(t.agentId ? { agent_id: t.agentId } : {}) } as never, id, { signal: new AbortController().signal });
+        const decision = (out as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } }).hookSpecificOutput;
+        const ask = decision?.permissionDecision === "ask";
+        if (decision?.permissionDecision === "deny") return "denied-by-hook";
+        const base = { signal: new AbortController().signal, toolUseID: id, requestId: `req_${id}`, ...(t.agentId ? { agentID: t.agentId } : {}) };
+        if (options.permissionMode === "auto") {
+          if (ask) return options.canUseTool!(name, input, { ...base, decisionReasonType: "hook", decisionReason: decision?.permissionDecisionReason } as never);
+          const c = o.classifier?.(name, input) ?? "allow";
+          if (c === "unchecked") return options.canUseTool!(name, input, { ...base, autoModeUnchecked: true } as never);
+          if (c === "allow") { blocked = 0; return "allowed-by-classifier"; }
+          blocked++;
+          if (blocked >= 3) return options.canUseTool!(name, input, { ...base, decisionReasonType: "classifier", decisionReason: `${blocked} consecutive actions were blocked.` } as never);
+          const denied = options.hooks?.PermissionDenied?.[0]?.hooks[0] as HookCallback | undefined;
+          await denied?.({ hook_event_name: "PermissionDenied", tool_name: name, tool_input: input, tool_use_id: id, reason: "分類器の理由", session_id: "c1", transcript_path: "", cwd: "/w" } as never, id, { signal: new AbortController().signal });
+          return "denied-by-classifier";
+        }
         if (!ask && t.allowedBySettings) return "allowed-by-settings";
-        return options.canUseTool!(name, input, { signal: new AbortController().signal, toolUseID: id, requestId: `req_${id}` });
+        return options.canUseTool!(name, input, base);
       },
     };
     return script(ctx) as AsyncIterable<SDKMessage>;
@@ -57,11 +74,13 @@ function harness(script: Script, o: { judge?: TurnSpec["judge"]; parentEnv?: Rec
     scopes, limits: { memoryMax: "2G", tasksMax: 256 }, query, spawn,
     parentEnv: { CLAUDE_CONFIG_DIR: noUserDir, ...(o.parentEnv ?? { PATH: "/usr/bin" }) }, log: (l) => logs.push(l),
     ...(o.envAllow ? { envAllow: o.envAllow } : {}),
+    ...(o.permissionMode ? { permissionMode: o.permissionMode } : {}),
     ...(o.staleWaitMs !== undefined ? { staleWaitMs: o.staleWaitMs } : {}),
   });
   const spec: TurnSpec = {
     turnId: "t1", sessionId: "s1", cwd: o.cwd ?? "/w", model: null, effort: null, conversationId: null,
     prompt: "やって", env: { SAN_TURN: "t1" }, unit: "san-sv1-t1.scope", judge: o.judge ?? (() => "pass"),
+    ...(o.card ? { card: o.card } : {}),
   };
   return { rt, spec, stops, spawns, seen, logs, abortedAtStop };
 }
@@ -743,4 +762,222 @@ test("#51: 読み飛ばした後に system の知らせだけが届いても、�
   const events = await collect(h.rt.run({ ...h.spec, conversationId: "c0" }));
   const last = events.at(-1)!;
   assert.deepEqual(last.type === "error" && [last.kind, last.message], ["runtime", NO_REPLY_TEXT]);
+});
+
+// ---- D5b オートモード（docs/design/discord.md §3.1・§3.5）----
+
+const initAuto = { type: "system", subtype: "init", session_id: "c1", permissionMode: "auto" };
+// カードに残す 4 種の偽: 命令に CARD を含む物だけ
+const cardOf: TurnSpec["card"] = (_tool, input) => JSON.stringify(input).includes("CARD");
+const autoOpts = (o: Partial<Parameters<typeof harness>[1]> = {}) => ({ permissionMode: "auto" as const, card: cardOf, judge: () => "ask" as const, ...o });
+const answerAll = (h: ReturnType<typeof harness>, behavior: "allow" | "deny") => (e: Event) => {
+  if (e.type === "permission_request") h.rt.answer("t1", behavior === "allow" ? { requestId: e.requestId, behavior } : { requestId: e.requestId, behavior, message: "だめ" });
+  if (e.type === "question") h.rt.answer("t1", { requestId: e.requestId, behavior: "allow", answers: {} });
+};
+
+test("D5b: auto は permissionMode=auto・askWhenAutoModeCannotCheck・flag 層の hard_deny・PermissionDenied の呼び戻しを渡す", async () => {
+  const h = harness(async function* () { yield initAuto; yield success; }, autoOpts());
+  await collect(h.rt.run(h.spec));
+  const o = h.seen[0]!;
+  assert.equal(o.permissionMode, "auto");
+  assert.equal(o.askWhenAutoModeCannotCheck, true);
+  const settings = o.settings as { autoMode?: { hard_deny?: string[] }; disableSkillShellExecution?: boolean };
+  assert.equal(settings.autoMode?.hard_deny?.[0], "$defaults");
+  assert.equal(settings.autoMode?.hard_deny?.length, 5);
+  assert.equal(settings.disableSkillShellExecution, true);
+  assert.equal(o.hooks!.PermissionDenied!.length, 1);
+  assert.equal(o.strictMcpConfig, true);
+});
+
+test("D5b: cards（既定）は今までどおり permissionMode=default で、autoMode も PermissionDenied も渡さない", async () => {
+  const h = harness(async function* () { yield init; yield success; });
+  await collect(h.rt.run(h.spec));
+  const o = h.seen[0]!;
+  assert.equal(o.permissionMode, "default");
+  assert.equal(o.askWhenAutoModeCannotCheck, undefined);
+  assert.equal((o.settings as { autoMode?: unknown }).autoMode, undefined);
+  assert.equal(o.hooks!.PermissionDenied, undefined);
+});
+
+test("D5b: auto で 4 種（card）はカード、ほかは PreToolUse が何も返さず分類器が通す（git push・gh pr merge・cwd の外への書き込みはカードにならない）", async () => {
+  const results: unknown[] = [];
+  const judged: string[] = [];
+  const h = harness(async function* (ctx) {
+    yield initAuto;
+    results.push(await ctx.tool("Bash", { command: "rm -rf / CARD" }, { id: "u1" }));
+    results.push(await ctx.tool("Bash", { command: "git push" }, { id: "u2" }));
+    results.push(await ctx.tool("Bash", { command: "gh pr merge 1" }, { id: "u3" }));
+    results.push(await ctx.tool("Write", { file_path: "/elsewhere/x", content: "x" }, { id: "u4" }));
+    results.push(await ctx.tool("Bash", { command: "ls" }, { id: "u5", agentId: "sub1" }));   // 下請けの中も同じ判定
+    results.push(await ctx.tool("Read", { file_path: "/w/.env CARD" }, { id: "u6", agentId: "sub1" }));
+    yield success;
+  }, autoOpts({ card: (tool, input) => (judged.push(tool), JSON.stringify(input).includes("CARD")) }));
+  const events = await collect(h.rt.run(h.spec), answerAll(h, "allow"));
+  const asks = events.filter((e) => e.type === "permission_request");
+  assert.deepEqual(asks.map((e) => e.type === "permission_request" && [e.requestId, e.auto?.reasonType]), [["u1", "hook"], ["u6", "hook"]]);
+  assert.deepEqual(results, [
+    { behavior: "allow", updatedInput: { command: "rm -rf / CARD" } }, "allowed-by-classifier", "allowed-by-classifier", "allowed-by-classifier", "allowed-by-classifier",
+    { behavior: "allow", updatedInput: { file_path: "/w/.env CARD" } },
+  ]);
+  assert.equal(judged.length, 6);
+  assert.deepEqual(await preToolUse(h, "Bash", { command: "git push" }), {});
+  assert.equal(events.at(-1)!.type, "result");
+});
+
+test("D5b: auto で card が無い TurnSpec は judge の ask をカードにし、判定が投げたらカードにする", async () => {
+  const h = harness(async function* () { yield initAuto; yield success; }, { permissionMode: "auto", judge: (_t, input) => {
+    if (input.command === "boom") throw new Error("x");
+    return input.command === "ls" ? "pass" : "ask";
+  } });
+  await collect(h.rt.run(h.spec));
+  // 流れが終わった後でも modeOk は残る（このターンの覚え）
+  assert.deepEqual(await preToolUse(h, "Bash", { command: "ls" }), {});
+  assert.deepEqual(await preToolUse(h, "Bash", { command: "node -e 1" }), ASK);
+  assert.deepEqual(await preToolUse(h, "Bash", { command: "boom" }), ASK);
+});
+
+test("D5b: auto で san が断る物（init の前の呼び出し）は deny のまま", async () => {
+  const h = harness(async function* (ctx) {
+    const r = await ctx.tool("Bash", { command: "ls" }, { id: "u0" });
+    assert.equal(r, "denied-by-hook");
+    yield initAuto;
+    yield { ...success, permission_denials: [{ tool_name: "Bash", tool_use_id: "u0", tool_input: { command: "ls" } }] };
+  }, autoOpts());
+  const events = await collect(h.rt.run(h.spec));
+  assert.equal(events.filter((e) => e.type === "auto_denied").length, 0);   // san が断った物は分類器の断りに数えない
+  assert.equal(events.at(-1)!.type, "result");
+});
+
+test("D5b: 質問（AskUserQuestion）は auto でも PreToolUse で ask にし、canUseTool で question にする", async () => {
+  const h = harness(async function* (ctx) {
+    yield initAuto;
+    await ctx.tool("AskUserQuestion", { questions: [{ question: "どれ?", header: "h", multiSelect: false, options: [] }] }, { id: "q1" });
+    yield success;
+  }, autoOpts());
+  const events = await collect(h.rt.run(h.spec), answerAll(h, "allow"));
+  assert.equal(events.filter((e) => e.type === "question").length, 1);
+  assert.equal(events.filter((e) => e.type === "permission_request").length, 0);
+});
+
+test("D5b: init.permissionMode が auto でなければ、道具を走らせずに error(runtime・cause=not_auto) で止める", async () => {
+  let toolRan = false;
+  const h = harness(async function* (ctx) {
+    yield { ...initAuto, permissionMode: "default" };
+    toolRan = (await ctx.tool("Bash", { command: "ls" })) !== "denied-by-hook";
+    yield success;
+  }, autoOpts());
+  const events = await collect(h.rt.run(h.spec));
+  assert.equal(toolRan, false);
+  const last = events.at(-1)!;
+  assert.deepEqual(last.type === "error" && [last.kind, last.cause, last.message, last.raw], ["runtime", "not_auto", "オートモードで起きなかった", { permissionMode: "default" }]);
+  assert.equal(events.filter((e) => e.type === "result").length, 0);
+  assert.equal(h.stops.length, 1);
+});
+
+test("D5b: init に permissionMode が無い（知らない形）時も止める", async () => {
+  const h = harness(async function* () { yield init; yield success; }, autoOpts());
+  const events = await collect(h.rt.run(h.spec));
+  const last = events.at(-1)!;
+  assert.equal(last.type === "error" && last.cause, "not_auto");
+});
+
+test("D5b: PreToolUse で pass だった物が canUseTool に来たら、覚えで通さずカードにする（classifier の理由つき・3 回目から）", async () => {
+  const results: unknown[] = [];
+  const h = harness(async function* (ctx) {
+    yield initAuto;
+    for (let i = 1; i <= 3; i++) results.push(await ctx.tool("Bash", { command: `echo B${i}` }, { id: `u${i}` }));
+    yield success;
+  }, autoOpts({ classifier: () => "deny" }));
+  const events = await collect(h.rt.run(h.spec), answerAll(h, "deny"));
+  const asks = events.filter((e) => e.type === "permission_request");
+  assert.deepEqual(asks.map((e) => e.type === "permission_request" && [e.requestId, e.auto]), [["u3", { reasonType: "classifier", reason: "3 consecutive actions were blocked.", unchecked: false }]]);
+  assert.deepEqual(results, ["denied-by-classifier", "denied-by-classifier", { behavior: "deny", message: "だめ" }]);
+});
+
+test("D5b: 分類器が見ていない物（autoModeUnchecked）もカードにする", async () => {
+  const h = harness(async function* (ctx) {
+    yield initAuto;
+    await ctx.tool("Bash", { command: "ls" }, { id: "u1" });
+    yield success;
+  }, autoOpts({ classifier: () => "unchecked" }));
+  const events = await collect(h.rt.run(h.spec), answerAll(h, "allow"));
+  const asks = events.filter((e) => e.type === "permission_request");
+  assert.deepEqual(asks.map((e) => e.type === "permission_request" && e.auto), [{ reasonType: "", reason: "", unchecked: true }]);
+});
+
+test("D5b: 分類器が止め続けたカードは 1 ターン 5 枚まで。6 枚目で断り、error(runtime・cause=card_limit) で止める", async () => {
+  const results: unknown[] = [];
+  const h = harness(async function* (ctx) {
+    yield initAuto;
+    for (let i = 1; i <= 8; i++) results.push(await ctx.tool("Bash", { command: `echo B${i}` }, { id: `u${i}` }));
+    await untilAborted(ctx);
+    throw abortError();
+  }, autoOpts({ classifier: () => "deny" }));
+  const events = await collect(h.rt.run(h.spec), answerAll(h, "deny"));
+  assert.equal(events.filter((e) => e.type === "permission_request").length, 5);   // u3〜u7
+  assert.deepEqual(results.slice(7), [{ behavior: "deny", message: "分類器が止め続けたカードが 1 ターン 5 枚を超えた" }]);
+  const last = events.at(-1)!;
+  assert.deepEqual(last.type === "error" && [last.kind, last.cause], ["runtime", "card_limit"]);
+  assert.equal(h.stops.length, 1);
+});
+
+test("D5b: san の ask（hook の理由）のカードは 5 枚の上限に数えない", async () => {
+  const h = harness(async function* (ctx) {
+    yield initAuto;
+    for (let i = 1; i <= 7; i++) await ctx.tool("Bash", { command: `CARD ${i}` }, { id: `u${i}` });
+    yield success;
+  }, autoOpts());
+  const events = await collect(h.rt.run(h.spec), answerAll(h, "deny"));
+  assert.equal(events.filter((e) => e.type === "permission_request").length, 7);
+  assert.equal(events.at(-1)!.type, "result");
+});
+
+test("D5b: 分類器の断り（PermissionDenied・system/permission_denied・result の permission_denials）を 1 回ずつ auto_denied にする。カードで断った物は入れない", async () => {
+  const h = harness(async function* (ctx) {
+    yield initAuto;
+    yield toolUse("u1", "Bash", { command: "echo B1" });
+    await ctx.tool("Bash", { command: "echo B1" }, { id: "u1" });   // PermissionDenied の呼び戻し
+    yield { type: "system", subtype: "permission_denied", tool_name: "Bash", tool_use_id: "u1", decision_reason_type: "classifier", decision_reason: "同じ", message: "m" };
+    yield toolUse("u2", "Bash", { command: "echo B2" });
+    yield { type: "system", subtype: "permission_denied", tool_name: "Bash", tool_use_id: "u2", decision_reason_type: "classifier", decision_reason: "外へ送る", message: "m" };
+    await ctx.tool("Bash", { command: "CARD" }, { id: "u3" });   // カードで断る
+    yield { ...success, permission_denials: [
+      { tool_name: "Bash", tool_use_id: "u1", tool_input: { command: "echo B1" } },
+      { tool_name: "Bash", tool_use_id: "u2", tool_input: { command: "echo B2" } },
+      { tool_name: "Bash", tool_use_id: "u3", tool_input: { command: "CARD" } },
+      { tool_name: "WebFetch", tool_use_id: "u4", tool_input: { url: "https://x.invalid/" }, auto_mode_unchecked: "no_verdict" },
+    ] };
+  }, autoOpts({ classifier: () => "deny" }));
+  const events = await collect(h.rt.run(h.spec), answerAll(h, "deny"));
+  const denied = events.filter((e) => e.type === "auto_denied");
+  assert.deepEqual(denied, [
+    { type: "auto_denied", callId: "u1", tool: "Bash", summary: "echo B1", reasonType: "", reason: "分類器の理由" },
+    { type: "auto_denied", callId: "u2", tool: "Bash", summary: "echo B2", reasonType: "classifier", reason: "外へ送る" },
+    { type: "auto_denied", callId: "u4", tool: "WebFetch", summary: "https://x.invalid/", reasonType: "unchecked", reason: "no_verdict" },
+  ]);
+  // result の前に出る（core は result の後の Event を写さない）
+  assert.ok(events.findIndex((e) => e.type === "auto_denied" && e.callId === "u4") < events.findIndex((e) => e.type === "result"));
+});
+
+test("D5b: カードを deny した後もターンは続き、result で終わる", async () => {
+  const h = harness(async function* (ctx) {
+    yield initAuto;
+    await ctx.tool("Bash", { command: "CARD" }, { id: "u1" });
+    await ctx.tool("Bash", { command: "ls" }, { id: "u2" });
+    yield text("続けた");
+    yield success;
+  }, autoOpts());
+  const events = await collect(h.rt.run(h.spec), answerAll(h, "deny"));
+  assert.ok(events.some((e) => e.type === "text"));
+  assert.equal(events.at(-1)!.type, "result");
+});
+
+test("D5b: fingerprint は auto の時だけ変わる（hard_deny の文がモデルに見える）。cards は今までと同じ値", () => {
+  const scopes: Scopes = { list: async () => [], stop: async () => {} };
+  const plain = new ClaudeRuntime({ scopes, limits: { memoryMax: "2G", tasksMax: 256 } });
+  const cards = new ClaudeRuntime({ scopes, limits: { memoryMax: "2G", tasksMax: 256 }, permissionMode: "cards" });
+  const auto = new ClaudeRuntime({ scopes, limits: { memoryMax: "2G", tasksMax: 256 }, permissionMode: "auto" });
+  const spec = { model: null, effort: null };
+  assert.equal(plain.fingerprint(spec), cards.fingerprint(spec));
+  assert.notEqual(auto.fingerprint(spec), cards.fingerprint(spec));
 });

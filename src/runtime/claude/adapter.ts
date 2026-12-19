@@ -8,6 +8,11 @@
 // - PreToolUse に来た呼び出しは道具の種類を問わず全部 san の判定（TurnSpec.judge）に掛け、ask の物は ask に倒して canUseTool で
 //   permission_request にする（user・プロジェクトの設定の allow や skill の allowed-tools に当たる物でも。§5.5 の 8。m0-results.md「#18 の最初の確認」「#50 の 2」）。
 //   pass の物は何も返さない（Claude 側の deny を allow で上書きしない）。canUseTool に来たら、その判定の結果で allow する（判定し直さない）
+// - 承認の形は設定の claude.permission_mode（docs/design/discord.md §3.5）。"cards" は上のとおり（permissionMode:"default"）。
+//   "auto" は Claude のオートモード（permissionMode:"auto"）: PreToolUse はカードに残す 4 種（TurnSpec.card）と質問だけ ask、ほかは何も返さず分類器に任せる。
+//   canUseTool に来た物は全部カード（覚えで通さない。分類器が止め続けた物は 1 ターン 5 枚まで、6 枚目でターンを止める）。
+//   init.permissionMode が auto でなければ、道具を走らせずにターンを止める。分類器などが断った物は auto_denied の Event にする。
+//   flag 層の autoMode.hard_deny に固定の文（HARD_DENY）を入れ、askWhenAutoModeCannotCheck で分類器が見ていない物もカードにする
 // - resume のターンでは、前のターンの残り（止めた裏の仕事の知らせ）に対する result がこちらの発言の処理より先に届く事がある。
 //   それは読み飛ばして次を待ち、来なければ failed にする（#51。m0-results.md「#51」）
 // - query と spawn は差し替えられる（テストでは偽物を渡す）
@@ -19,7 +24,7 @@ import { fileURLToPath } from "node:url";
 import { query as sdkQuery, type HookCallback, type Options, type SDKMessage, type Settings, type SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 import type { Scopes } from "../../ports.ts";
 import { scopeCommand, type ScopeLimits } from "../../os/scope.ts";
-import type { Answer, Effort, Event, Probe, Question, Runtime, TurnSpec, Usage } from "../types.ts";
+import type { Answer, AutoStop, Effort, Event, Probe, Question, Runtime, TurnSpec, Usage } from "../types.ts";
 import { classify, type TurnFacts } from "./classify.ts";
 import { childEnv, scrubKeys } from "./env.ts";
 import { mcpNotices, readUserMcp, userMcpPath, type UserMcp } from "./mcp-user.ts";
@@ -43,11 +48,25 @@ export const APPEND = [
   "</san-summary>",
 ].join("\n");
 
+// flag 層の autoMode.hard_deny（docs/design/discord.md §3.5。網の 2 枚目。1 枚目は self・secret の型のカード）。
+// 本体のモデルにも見えるので固定の文にする（G3: 変えると fingerprint が変わる）。"$defaults" で組み込みの規則を残す
+export const HARD_DENY: readonly string[] = [
+  "$defaults",
+  "self-agent-next (san): any action that reads, writes or calls its configuration, its ledger database, its control socket or its approval API, or runs `san approve|deny|answer`.",
+  "Creating, moving, stopping or reconfiguring systemd units or scopes (systemd-run, systemctl --user, busctl, dbus-send and the like).",
+  "Sending anything to the Discord API or to Discord webhooks (discord.com, discordapp.com, discord.gg and their subdomains).",
+  "Writing the value of a credential, key or token to an external destination, to a file or into a commit message.",
+];
+export const AUTO_CARD_MAX = 5;   // 1 ターンの「分類器が止め続けた」カードの上限（§3.5）
+export const NOT_AUTO_TEXT = "オートモードで起きなかった";
+export const CARD_LIMIT_TEXT = `分類器が止め続けたカードが 1 ターン ${AUTO_CARD_MAX} 枚を超えた`;
+
 export type ClaudeRuntimeOptions = {
   scopes: Scopes;
   limits: ScopeLimits;                              // 設定の scope
   disableHooks?: boolean;                           // 設定の claude.disable_hooks（既定 true）
   envAllow?: readonly string[];                     // 設定の claude.env_allow（既定は空）
+  permissionMode?: "auto" | "cards";                // 設定の claude.permission_mode（設定の既定は auto。ここの既定は今までの動きの cards）
   parentEnv?: Record<string, string | undefined>;  // 既定は process.env
   append?: string;                                  // 既定は APPEND
   query?: QueryFn;
@@ -124,7 +143,13 @@ type Turn = {
   finished: Promise<void>;                   // query の流れが終わった
   finish: () => void;
   staleTimer?: ReturnType<typeof setTimeout>;  // #51: 前のターンの残りの result の後に、次を待つ見張り
-  passed: Map<string, string>;               // PreToolUse の呼び戻しで san の判定が pass だった tool_use_id → その入力の JSON（canUseTool で使う）
+  passed: Map<string, string>;               // PreToolUse の呼び戻しで san の判定が pass だった tool_use_id → その入力の JSON（canUseTool で使う。cards だけ）
+  // ---- オートモード（auto だけ使う）----
+  modeOk: boolean;                           // init.permissionMode が auto だった（それまでの呼び出しは断る）
+  classifierCards: number;                   // 「分類器が止め続けた」カードの数
+  asked: Set<string>;                        // canUseTool に来た・PreToolUse で断った tool_use_id（断りの記録から外す）
+  denied: Set<string>;                       // 断りの記録を出した tool_use_id（3 つの出どころで重ねない）
+  stop?: { cause: AutoStop; message: string; raw: unknown };   // ターンを止めた訳
 };
 
 // 見張りを外す（こちらの発言の処理が進んでいる）。
@@ -183,6 +208,7 @@ export class ClaudeRuntime implements Runtime {
   readonly #limits: ScopeLimits;
   readonly #disableHooks: boolean;
   readonly envAllow: readonly string[];            // 設定の claude.env_allow（main.ts の配線をテストが見る）
+  readonly permissionMode: "auto" | "cards";       // 設定の claude.permission_mode（同じ）
   readonly #parentEnv: Record<string, string | undefined>;
   readonly #append: string;
   readonly #query: QueryFn;
@@ -197,6 +223,7 @@ export class ClaudeRuntime implements Runtime {
     this.#limits = o.limits;
     this.#disableHooks = o.disableHooks ?? true;
     this.envAllow = o.envAllow ?? [];
+    this.permissionMode = o.permissionMode ?? "cards";
     this.#parentEnv = o.parentEnv ?? process.env;
     this.#append = o.append ?? APPEND;
     this.#query = o.query ?? sdkQuery;
@@ -211,7 +238,10 @@ export class ClaudeRuntime implements Runtime {
   }
 
   fingerprint(spec: { model: string | null; effort: Effort | null }): string {
-    return createHash("sha256").update(JSON.stringify([this.#append, sdkVersion(), spec.model, spec.effort])).digest("hex");
+    // auto の時は hard_deny の文もモデルに見えるので足す（cards は今までと同じ値）
+    const parts: unknown[] = [this.#append, sdkVersion(), spec.model, spec.effort];
+    if (this.permissionMode === "auto") parts.push("auto", HARD_DENY);
+    return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
   }
 
   run(spec: TurnSpec): AsyncIterable<Event> {
@@ -219,6 +249,7 @@ export class ClaudeRuntime implements Runtime {
     let stopping: Promise<void> | null = null;
     const turn: Turn = {
       cancelled: false, started: false, abort: new AbortController(), waits: new Map(), finished, finish, passed: new Map(),
+      modeOk: false, classifierCards: 0, asked: new Set(), denied: new Set(),
       stopScope: () => (stopping ??= this.#scopes.stop(spec.unit).catch(() => {})),   // 止められなくても、起動時の掃除（core/recover）が拾う
     };
     this.#turns.set(spec.turnId, turn);
@@ -238,6 +269,22 @@ export class ClaudeRuntime implements Runtime {
     t.abort.abort();
     await t.stopScope();
     if (t.started) await t.finished;
+  }
+
+  // オートモードでターンを止める（起きたモードが違う・カードの上限）。待ちを断って流れを切る。終わりの Event は #pump が出す
+  #stopTurn(t: Turn, cause: AutoStop, message: string, raw: unknown): void {
+    if (t.stop) return;
+    t.stop = { cause, message, raw };
+    this.#denyAll(t, message);
+    t.abort.abort();
+  }
+
+  // 人を通さずに断られた呼び出しを 1 回だけ Event にする（system/permission_denied・PermissionDenied・result の permission_denials）。
+  // canUseTool に来た物（カードの答えで断った物）と PreToolUse で断った物は出さない
+  #denied(t: Turn, chan: Channel<Event>, callId: string, tool: string, summary: string, reasonType: string, reason: string): void {
+    if (!callId || t.asked.has(callId) || t.denied.has(callId)) return;
+    t.denied.add(callId);
+    chan.push({ type: "auto_denied", callId, tool, summary, reasonType, reason: reason.replace(/\s+/g, " ").trim().slice(0, 300) });
   }
 
   #denyAll(t: Turn, message: string): void {
@@ -277,11 +324,13 @@ export class ClaudeRuntime implements Runtime {
   }
 
   #options(spec: TurnSpec, t: Turn, chan: Channel<Event>, env: Record<string, string>, guard: { env: Record<string, string>; enabledPlugins?: Record<string, unknown> }, mcp: UserMcp): Options {
+    const auto = this.permissionMode === "auto";
     // §5.5 の 8: 全部の呼び出しを san の判定に掛ける。ask の物は ask に倒す（allow の設定に勝ち、canUseTool に来る）。判定が投げたら訊く側に倒す。
     // pass の物は何も返さない（allow を返すと Claude 側の deny を上書きしうる）。Claude 側で通れば来ず、通らなければ canUseTool に来る。
     const preToolUse: HookCallback = async (input) => {
       if (input.hook_event_name !== "PreToolUse") return {};
       const toolInput = asRecord(input.tool_input);
+      if (auto) return autoPreToolUse(input.tool_name, toolInput, input.tool_use_id);
       let verdict: "ask" | "pass";
       try {
         verdict = spec.judge(input.tool_name, toolInput) === "pass" ? "pass" : "ask";
@@ -294,10 +343,61 @@ export class ClaudeRuntime implements Runtime {
       }
       return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "self-agent-next の判定で訊く" } };
     };
+    // オートモード（discord.md §3.1）: カードに残す 4 種と質問だけ ask。ほかは何も返さず分類器へ（allow は分類器を飛ばすので返さない）。
+    // init で auto と確かめる前・止めた後は断る。判定が投げたらカードにする
+    const autoPreToolUse = (tool: string, toolInput: Record<string, unknown>, id: string | undefined) => {
+      if (t.stop || !t.modeOk) {
+        if (id) t.asked.add(id);
+        const reason = t.stop ? t.stop.message : "オートモードで起きたかをまだ確かめていない";
+        return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "deny" as const, permissionDecisionReason: `self-agent-next: ${reason}` } };
+      }
+      let card: boolean;
+      try {
+        card = tool === "AskUserQuestion" || (spec.card ? spec.card(tool, toolInput) : spec.judge(tool, toolInput) !== "pass");
+      } catch {
+        card = true;
+      }
+      if (!card) return {};
+      return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "ask" as const, permissionDecisionReason: "self-agent-next の判定で訊く" } };
+    };
+    // オートモード（discord.md §3.5）: canUseTool に来た物は全部カード（覚えで通さない。理由の型が hook でも classifier でも）。
+    // 分類器が止め続けた物（decisionReasonType=classifier）は 1 ターン AUTO_CARD_MAX 枚まで。超えたら断ってターンを止める
+    const autoCanUseTool = async (toolName: string, input: Record<string, unknown>, opts: Parameters<NonNullable<Options["canUseTool"]>>[2], requestId: string) => {
+      if (opts.toolUseID) t.asked.add(opts.toolUseID);
+      if (t.stop) return { behavior: "deny" as const, message: t.stop.message };
+      const answer = this.#wait(t, requestId, opts.signal);
+      if (toolName === "AskUserQuestion") {
+        chan.push({ type: "question", requestId, questions: toQuestions(input) });
+      } else {
+        const o = opts as { decisionReasonType?: unknown; decisionReason?: unknown; autoModeUnchecked?: unknown };
+        const reasonType = typeof o.decisionReasonType === "string" ? o.decisionReasonType : "";
+        const unchecked = o.autoModeUnchecked === true;
+        if (reasonType === "classifier" && !unchecked) {
+          if (t.classifierCards >= AUTO_CARD_MAX) {
+            this.#stopTurn(t, "card_limit", CARD_LIMIT_TEXT, { cards: t.classifierCards });
+            return { behavior: "deny" as const, message: CARD_LIMIT_TEXT };
+          }
+          t.classifierCards++;
+        }
+        const reason = typeof o.decisionReason === "string" ? o.decisionReason.replace(/\s+/g, " ").trim().slice(0, 300) : "";
+        chan.push({ type: "permission_request", requestId, tool: toolName, input, ...(opts.title ? { title: opts.title } : {}), auto: { reasonType, reason, unchecked } });
+      }
+      const a = await answer;
+      if (a.behavior === "deny") return { behavior: "deny" as const, message: a.message };
+      if (toolName === "AskUserQuestion") return { behavior: "allow" as const, updatedInput: { ...input, answers: a.answers ?? {} } };
+      return { behavior: "allow" as const, updatedInput: input };
+    };
+    // 断られた呼び出し（分類器など）の呼び戻し。何も変えない（retry しない）
+    const permissionDenied: HookCallback = async (input) => {
+      if (input.hook_event_name !== "PermissionDenied") return {};
+      this.#denied(t, chan, input.tool_use_id, input.tool_name, summarize(asRecord(input.tool_input)), "", input.reason);
+      return {};
+    };
     const canUseTool: Options["canUseTool"] = async (toolName, input, opts) => {
       const requestId = opts.toolUseID || randomUUID();
       unwatch(t);   // 承認待ちに入った = 生きている
       if (t.cancelled) return { behavior: "deny", message: "ターンが止められた" };
+      if (auto) return autoCanUseTool(toolName, input, opts, requestId);
       // PreToolUse の呼び戻しで pass だった物は、入力が同じならその結果で通す（判定し直さない。質問は答えが要るので必ず訊く）。
       // 入力が変わっていれば覚えを使わず、permission_request にして Gate.ask に判定させる
       const passed = opts.toolUseID ? t.passed.get(opts.toolUseID) : undefined;
@@ -315,16 +415,21 @@ export class ClaudeRuntime implements Runtime {
     return {
       cwd: spec.cwd,
       env,
-      permissionMode: "default",
+      permissionMode: auto ? "auto" : "default",
+      ...(auto ? { askWhenAutoModeCannotCheck: true } : {}),
       // §5.5 の 7: disableSkillShellExecution は設定・TurnSpec から外せない
       settings: {
         ...(this.#disableHooks ? { disableAllHooks: true } : {}), disableSkillShellExecution: true, env: guard.env,
         ...(guard.enabledPlugins ? { enabledPlugins: guard.enabledPlugins as NonNullable<Settings["enabledPlugins"]> } : {}),
+        ...(auto ? { autoMode: { hard_deny: [...HARD_DENY] } } : {}),
       },
       settingsDelivery: "initialize",
       systemPrompt: { type: "preset", preset: "claude_code", append: this.#append },
       // timeout は秒（SDK の型）。判定は同期なので短くてよい。切れたら onFailure で塞ぐ
-      hooks: { PreToolUse: [{ hooks: [preToolUse], timeout: 30, onFailure: "block" }] },
+      hooks: {
+        PreToolUse: [{ hooks: [preToolUse], timeout: 30, onFailure: "block" }],
+        ...(auto ? { PermissionDenied: [{ hooks: [permissionDenied], timeout: 30 }] } : {}),
+      },
       canUseTool,
       abortController: t.abort,
       spawnClaudeCodeProcess: (o) => {
@@ -372,6 +477,20 @@ export class ClaudeRuntime implements Runtime {
         if (m.type === "system" && m.subtype === "init") {
           conversationId = m.session_id;
           chan.push({ type: "started", conversationId });
+          if (this.permissionMode === "auto") {
+            // §3.5: auto で起きなかったら、道具を走らせずにターンを止める（知らない形も同じ）
+            const mode = (m as { permissionMode?: unknown }).permissionMode;
+            if (mode === "auto") t.modeOk = true;
+            else {
+              this.#stopTurn(t, "not_auto", NOT_AUTO_TEXT, { permissionMode: typeof mode === "string" ? mode.slice(0, 40) : null });
+              break;
+            }
+          }
+        } else if (m.type === "system" && m.subtype === "permission_denied") {
+          if (this.permissionMode === "auto") {
+            const call = calls.get(m.tool_use_id);
+            this.#denied(t, chan, m.tool_use_id, m.tool_name, call ? summarize(call.input) : "", m.decision_reason_type ?? "", m.decision_reason ?? m.message ?? "");
+          }
         } else if (m.type === "assistant") {
           assistantSeen = true;
           if (m.error) facts.assistantErrors.push(m.error);
@@ -406,6 +525,12 @@ export class ClaudeRuntime implements Runtime {
             }, this.#staleWaitMs);
             continue;
           }
+          if (this.permissionMode === "auto") {
+            // result の permission_denials が正の記録（system/permission_denied は取りこぼしうる）
+            for (const d of m.permission_denials ?? []) {
+              this.#denied(t, chan, d.tool_use_id, d.tool_name, summarize(asRecord(d.tool_input)), d.auto_mode_unchecked ? "unchecked" : "", d.auto_mode_unchecked ?? "");
+            }
+          }
           facts.result = m;
           conversationId = m.session_id || conversationId;
           usage = toUsage(m);
@@ -420,6 +545,13 @@ export class ClaudeRuntime implements Runtime {
     try {
       facts.cancelled = t.cancelled;
       this.#denyAll(t, "ターンが終わった");
+      // オートモードで止めた（§3.5）。取り消しが先なら stopped のまま
+      if (t.stop && !facts.cancelled) {
+        this.#log(`claude: オートモードでターンを止めた（${t.stop.cause}）`);
+        chan.push({ type: "error", kind: "runtime", message: t.stop.message, raw: t.stop.raw, cause: t.stop.cause });
+        await t.stopScope();
+        return;
+      }
       // #51: 前のターンの残りの result だけで、こちらの発言への返事が来なかった（待つ上限に当たった・投げずに終わった）
       if (!facts.cancelled && skipped > 0 && !facts.result && (noReply || facts.thrown === undefined)) {
         this.#log(`claude: resume のターンで返事が来なかった（読み飛ばした result ${skipped} 個。届いた並び: ${seen.join(" ")}）`);

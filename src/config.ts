@@ -14,11 +14,16 @@ export type Config = {
   approval_timeout_min: number;
   accounts: Record<string, string>; // 基盤 → 設定に書いた名前
   webhook_url: string; // 空なら送らない。ログに出さない
-  claude: { disable_hooks: boolean; model: string | null; effort: string | null; env_allow: string[] }; // env_allow: user の設定の env で子に渡す名前
+  // env_allow: user の設定の env で子に渡す名前。permission_mode: 承認の形（docs/design/discord.md §3.5）。
+  // "auto" = Claude のオートモード + カードに残す 4 種だけカード ／ "cards" = 今の判定のまま全部カード（オートモードを使わない退き先）
+  claude: { disable_hooks: boolean; model: string | null; effort: string | null; env_allow: string[]; permission_mode: PermissionModeSetting };
   scope: { memory_max: string; tasks_max: number };
   // Discord（docs/design/discord.md §3.4）。オーナーとサーバーの id。空なら未設定（via=discord の承認は全部 403）。API から書けない
   discord: { owner_user_id: string; guild_id: string };
 };
+
+export type PermissionModeSetting = "auto" | "cards";
+export const PERMISSION_MODES: readonly PermissionModeSetting[] = ["auto", "cards"];
 
 const DEFAULTS: Omit<Config, "server_name"> = {
   port: 8810,
@@ -28,7 +33,7 @@ const DEFAULTS: Omit<Config, "server_name"> = {
   approval_timeout_min: 15,
   accounts: { claude: "main" },
   webhook_url: "",
-  claude: { disable_hooks: true, model: null, effort: null, env_allow: [] },
+  claude: { disable_hooks: true, model: null, effort: null, env_allow: [], permission_mode: "auto" },
   scope: { memory_max: "2G", tasks_max: 256 },
   discord: { owner_user_id: "", guild_id: "" },
 };
@@ -123,6 +128,9 @@ export function parseConfig(raw: unknown): Config {
     if (locked.has(n.toUpperCase())) fail("claude.env_allow", `${n} は認証・行き先・置き場の名前なので入れられない`);
   }
 
+  const permission_mode = str(claudeRaw, "permission_mode", "claude.", DEFAULTS.claude.permission_mode);
+  if (!PERMISSION_MODES.includes(permission_mode as PermissionModeSetting)) fail("claude.permission_mode", "\"auto\" か \"cards\" でない");
+
   const scopeRaw = sub(raw, "scope");
   refuseUnknown(scopeRaw, Object.keys(DEFAULTS.scope), "scope.");
   const memory_max = str(scopeRaw, "memory_max", "scope.", DEFAULTS.scope.memory_max);
@@ -152,6 +160,7 @@ export function parseConfig(raw: unknown): Config {
       model: strOrNull(claudeRaw, "model", "claude.", DEFAULTS.claude.model),
       effort: strOrNull(claudeRaw, "effort", "claude.", DEFAULTS.claude.effort),
       env_allow,
+      permission_mode: permission_mode as PermissionModeSetting,
     },
     scope: {
       memory_max,
