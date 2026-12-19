@@ -32,11 +32,25 @@ const MCP_WHY: Record<McpDegraded, string> = {
 };
 const MCP_DROPPED: McpDegraded[] = ["bad-name", "bad-shape", "too-many"];
 
-export function mcpLine(ev: Extract<Event, { type: "notice" }>): string {
+export function mcpLine(ev: Extract<Event, { type: "notice"; kind: "mcp_degraded" }>): string {
   return MCP_DROPPED.includes(ev.reason)
     ? `MCP の ${ev.count} 個を渡さなかった（理由: ${MCP_WHY[ev.reason]}）`
     : `MCP の設定を読めなかったので、MCP 無しで起こした（理由: ${MCP_WHY[ev.reason]}）`;
 }
+
+// オートモードの層の notice の行（#85）。数と道具の名前だけ。規則の文・値は書かない
+export function autoSettingsLine(ev: Extract<Event, { type: "notice"; kind: "auto_settings" }>): string {
+  switch (ev.reason) {
+    case "auto-soft-deny": return `オートモードの soft_deny に規則が ${ev.count} 件在る（既定の規則は残した）`;
+    case "additional-directories": return `作業フォルダの外の許し（permissions.additionalDirectories）が ${ev.count} 件在る。オートモードでは、その中の操作が分類器を通らずに走りうる`;
+    case "auto-environment": return `プロジェクト側の設定にオートモードの environment が ${ev.count} 件在る（分類器の信頼先を広げうる）`;
+    case "permissions-allow": {
+      const names = [...ev.tools, ...(ev.other > 0 ? [`ほか ${ev.other} 件`] : [])].join("・");
+      return `許可の一覧（permissions.allow）に Bash・PowerShell 以外が ${ev.count} 件在る（道具: ${names || "不明"}）。オートモードでは分類器を飛ばしうる`;
+    }
+  }
+}
+const noticeKey = (ev: Extract<Event, { type: "notice" }>): string => `${ev.kind}:${ev.reason}`;
 
 export type Display = "your_turn" | "running" | "quota_wait" | "failed" | "idle" | "offline";
 export type SessionView = {
@@ -128,9 +142,10 @@ export class Sessions implements TurnControl {
   readonly #runtimes: Map<string, Runtime>;
   readonly #queue: Queue;
   readonly #active = new Map<string, string>();   // 走らせているターン → プロジェクト。scope を止め終えるまで（台帳が終わっていても）同じ cwd を塞ぐ
-  // MCP の notice（#50）。行は、セッションの前のターンに無かった理由の時だけ。知らせ（BusEvent）は、この起動中に初めての理由の時だけ
-  readonly #mcpLast = new Map<string, Set<McpDegraded>>();   // セッション → MCP を読んだ最後のターンの理由
-  readonly #mcpNotified = new Set<McpDegraded>();
+  // MCP・オートモードの層の notice（#50・#85）。行は、セッションの前のターンに無かった理由の時だけ。
+  // 知らせ（MCP は BusEvent、オートモードの層は journal だけ）は、この起動中に初めての理由の時だけ。理由は「kind:reason」
+  readonly #mcpLast = new Map<string, Set<string>>();   // セッション → 設定を読んだ最後のターンの理由
+  readonly #mcpNotified = new Set<string>();
   #closed = false;
 
   constructor(deps: SessionsDeps) {
@@ -433,8 +448,8 @@ export class Sessions implements TurnControl {
     };
     let ended = false;
     let lastText = "";
-    const mcpPrev = this.#mcpLast.get(session.id) ?? new Set<McpDegraded>();
-    const mcpNow = new Set<McpDegraded>();
+    const mcpPrev = this.#mcpLast.get(session.id) ?? new Set<string>();
+    const mcpNow = new Set<string>();
     const onEvent = (ev: Event): void => {
       if (ev.type === "result" || ev.type === "error") ended = true;
       if (!this.#live(turnId)) return;   // 止めた・終わった後に来た物は写さない（止めると終わりの競合は先に書いた方が勝つ）
@@ -477,16 +492,20 @@ export class Sessions implements TurnControl {
         case "quota":
           this.#d.quota.seen(rt.id, ev);
           break;
-        case "notice":
-          mcpNow.add(ev.reason);
+        case "notice": {
+          const key = noticeKey(ev);
+          mcpNow.add(key);
           this.#mcpLast.set(session.id, mcpNow);
-          if (!mcpPrev.has(ev.reason)) appendLine(this.ctx, session.id, turnId, "system", { text: mcpLine(ev) });
-          if (!this.#mcpNotified.has(ev.reason)) {
-            this.#mcpNotified.add(ev.reason);
-            console.error(`core: MCP の設定の知らせ（理由: ${ev.reason}・セッション ${session.id}）`);   // journal に残す。値は出さない
-            this.ctx.emit({ type: "mcp_degraded", reason: ev.reason, sessionId: session.id, turnId });
+          if (!mcpPrev.has(key)) appendLine(this.ctx, session.id, turnId, "system", { text: ev.kind === "mcp_degraded" ? mcpLine(ev) : autoSettingsLine(ev) });
+          if (!this.#mcpNotified.has(key)) {
+            this.#mcpNotified.add(key);
+            if (ev.kind === "mcp_degraded") {
+              console.error(`core: MCP の設定の知らせ（理由: ${ev.reason}・セッション ${session.id}）`);   // journal に残す。値は出さない
+              this.ctx.emit({ type: "mcp_degraded", reason: ev.reason, sessionId: session.id, turnId });
+            } else console.error(`core: オートモードの層の知らせ（理由: ${ev.reason}・${ev.count} 件・セッション ${session.id}）`);
           }
           break;
+        }
         case "result": {
           // 要約は result で終わった時だけ作る（質問・承認・誤りは要約しない。discord.md §5）
           const digest = makeDigest(this.ctx, turnId, lastText, getTurn(this.ctx.db, turnId)!.started_at);

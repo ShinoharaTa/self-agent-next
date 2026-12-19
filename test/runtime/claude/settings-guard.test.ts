@@ -277,3 +277,78 @@ test("local の syncClaudeAiPlugins は断る（同期した plugin をその wo
     assert.ok(!r.message.includes("false"), r.message);
   }
 });
+
+// ---- #85: オートモードの層 ----
+
+const autoOf = (r: GuardResult) => {
+  assert.ok(r.ok, r.ok ? "" : r.message);
+  return r.auto;
+};
+
+test("#85: auto でなければ autoMode・permissions.allow を見ない（auto を返さず、allow が在っても断らない）", () => {
+  const p = place({ user: { autoMode: { allow: ["x"] }, permissions: { allow: ["Bash"] } } });
+  assert.equal(autoOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [])), undefined);
+});
+
+test("#85: auto で autoMode.allow に $defaults 以外の規則が在れば断る（user・project・local のどれでも）。文にファイルの場所が入り、規則の文は入らない", () => {
+  for (const where of ["user", "project", "local"] as const) {
+    const p = place({ [where]: { autoMode: { allow: ["$defaults", "leak-secret-rule"] } } });
+    const r = guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [], true);
+    assert.ok(!r.ok, where);
+    assert.ok(r.message.includes("autoMode.allow"), where);
+    assert.ok(!r.message.includes("leak-secret-rule"), where);
+  }
+  const p = place({ user: { autoMode: { allow: ["$defaults"] } } });
+  assert.deepEqual(autoOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [], true)), { notices: [] });
+  const q = place({ user: { autoMode: { allow: ["x"] } } });
+  const r = guardSettingsEnv(settingsFiles(q.cwd, q.parentEnv), {}, [], true);
+  assert.ok(!r.ok && r.message.endsWith("（直し方: その規則を外すか、設定 claude.permission_mode を cards にする）"));
+});
+
+test("#85: auto で autoMode がオブジェクトでない・allow・soft_deny が配列でなければ断る", () => {
+  for (const user of [{ autoMode: [] }, { autoMode: { allow: "x" } }, { autoMode: { soft_deny: { a: 1 } } }, { autoMode: { environment: "e" } }]) {
+    const p = place({ user });
+    const r = guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [], true);
+    assert.ok(!r.ok, JSON.stringify(user));
+  }
+});
+
+test("#85: auto で soft_deny が在れば知らせ（数だけ。$defaults が在っても）。user の environment・hard_deny は知らせない", () => {
+  const p = place({ user: { autoMode: { soft_deny: ["a", "b"], environment: ["e"], hard_deny: ["h"] } }, local: { autoMode: { soft_deny: ["c"] } } });
+  assert.deepEqual(autoOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [], true)),
+    { notices: [{ reason: "auto-soft-deny", count: 3, tools: [], other: 0 }] });
+  const q = place({ user: { autoMode: { soft_deny: ["$defaults", "a"] } } });
+  assert.deepEqual(autoOf(guardSettingsEnv(settingsFiles(q.cwd, q.parentEnv), {}, [], true)),
+    { notices: [{ reason: "auto-soft-deny", count: 1, tools: [], other: 0 }] });
+  const e = place({ user: { autoMode: { environment: ["e"] } } });
+  assert.deepEqual(autoOf(guardSettingsEnv(settingsFiles(e.cwd, e.parentEnv), {}, [], true)), { notices: [] });
+});
+
+test("#85: auto で project・local の autoMode.environment は数だけ知らせる（信頼先を広げうる。断らない）", () => {
+  const p = place({ project: { autoMode: { environment: ["leak-secret-env", "$defaults"] } }, local: { autoMode: { environment: ["b"] } } });
+  const a = autoOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [], true))!;
+  assert.deepEqual(a.notices, [{ reason: "auto-environment", count: 2, tools: [], other: 0 }]);
+  assert.ok(!JSON.stringify(a).includes("leak-secret"));
+});
+
+test("#85: auto で permissions.additionalDirectories は数だけ知らせる（パスは出さない。断らない）", () => {
+  const p = place({ user: { permissions: { additionalDirectories: ["/leak-secret-a"] } }, local: { permissions: { additionalDirectories: ["/b", "/c"] } } });
+  const a = autoOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [], true))!;
+  assert.deepEqual(a.notices, [{ reason: "additional-directories", count: 3, tools: [], other: 0 }]);
+  assert.ok(!JSON.stringify(a).includes("leak-secret"));
+});
+
+test("#85: auto で shell 以外の permissions.allow を、全部の層の数と道具の名前（括弧の前・名前の形に合う物だけ・重ねない・10 個まで）で知らせる。合わない物は other", () => {
+  const many = Array.from({ length: 12 }, (_, i) => `T${i}`);
+  const p = place({
+    user: { permissions: { allow: ["Bash(gh pr merge:*)", "PowerShell", "Read", "Write(/x)", "WebFetch(domain:leak-secret.invalid)"] } },
+    project: { permissions: { allow: ["Bash(leak-secret:*)", "mcp__x__y", "bad name/leak-secret", "x".repeat(65), ...many] } },
+  });
+  const a = autoOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [], true))!;
+  assert.equal(a.notices.length, 1);
+  assert.equal(a.notices[0]!.reason, "permissions-allow");
+  assert.equal(a.notices[0]!.count, 18);
+  assert.equal(a.notices[0]!.other, 2);
+  assert.deepEqual(a.notices[0]!.tools, ["Read", "Write", "WebFetch", "mcp__x__y", ...many.slice(0, 6)]);
+  assert.ok(!JSON.stringify(a).includes("leak-secret"));
+});

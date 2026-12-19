@@ -64,13 +64,16 @@ async function setup(): Promise<Ctx> {
   const fake = await FakeDiscord.start();
   setDiscordEnabled(app.running.ctx, true, { via: "cli", deviceId: null });
   mode.port = true;
-  cur = { app, fake, port: null, logs: [], projectId: p.id, conn: null };
+  // 口の止めの後にも、待ちを外れた非同期（右腕の返事の長い待ちなど）がログを書く事がある。afterEach で cur を外した後でも落ちないように、
+  // ログの置き場はこの試しの物を直に持つ
+  const logs: string[] = [];
+  cur = { app, fake, port: null, logs, projectId: p.id, conn: null };
   const settings = join(app.tmp.dir, "discord.json");
   writeFileSync(settings, JSON.stringify({ token: TOKEN }));
   chmodSync(settings, 0o600);
   cur.port = await startPort({
     env: { ...app.env, SAN_DISCORD_CONFIG: settings, SAN_DISCORD_API: fake.apiBase },
-    log: (l) => cur!.logs.push(l),
+    log: (l) => logs.push(l),
     progress: { batchMs: 200, retryBaseMs: 20, sseRetryBaseMs: 20 },
     cards: { retryBaseMs: 20 },
     hand: { pollWaitMs: 200, retryBaseMs: 20 },
