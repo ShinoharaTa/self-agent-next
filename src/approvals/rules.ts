@@ -399,6 +399,19 @@ const GLOBAL: Record<string, OptSpec> = {
 };
 // git の大域オプションのうち、作業する場所や実行の元を差し替える物（通す側に当てない）
 const GIT_MOVE = ["-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--exec-path", "--attr-source"];
+// git の設定のうち、後で自動で走る物・取ってくる先を差し替える鍵（小文字で比べる。git config・git -c・--config-env で guard。#85）。alias は値が ! で始まる物だけ
+const GIT_GUARD_KEYS = [/^core\.(hookspath|sshcommand|fsmonitor|editor|pager)$/, /^credential\.(.+\.)?helper$/, /^filter\..+\.(clean|smudge|process)$/,
+  /^diff\..+\.(textconv|command)$/, /^url\..+\.(pushinsteadof|insteadof)$/, /^include\.path$/, /^includeif\..+\.path$/];
+function gitGuardKey(key: string, value: string | undefined): boolean {
+  const k = key.toLowerCase();
+  if (k.startsWith("alias.")) return value === undefined || value.trimStart().startsWith("!");   // 値の分からない alias（--config-env）も
+  return GIT_GUARD_KEYS.some((r) => r.test(k));
+}
+// git config の読むだけの形（--get・-l など）と、値を取るオプション
+const GIT_CONFIG_READ = ["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "-l", "--list", "--show-origin", "--show-scope", "--name-only"];
+const GIT_CONFIG_VALS = ["-f", "--file", "--blob", "--type", "--default", "--comment", "--value"];
+// 前置きの VAR=値 のうち、git・npm の設定と ssh の命令を差し替える物（#85）
+const GUARD_ENV = /^(GIT_CONFIG[A-Z0-9_]*|GIT_SSH|GIT_SSH_COMMAND|npm_config_[A-Za-z0-9_]*)\+?=/i;
 // 副コマンドで命令を受ける物。語が展開なら opaque（副コマンドやオプションを読めない）
 const SUBCMD_CMDS = ["git", "gh", "npm", "pnpm", "yarn", "npx", "docker", "tailscale", "systemctl", "loginctl", "kubectl", "helm", "terraform",
   "fly", "flyctl", "vercel", "wrangler", "netlify", "firebase", "coolify", "san", "san.ts", "pkill", "killall", "pgrep", "find", "rg", "sed", "xargs"];
@@ -520,7 +533,8 @@ const SENSITIVE_NAMES = [".env", ".env.local", ".envrc", ".git", ".claude", ".hu
   ".npmrc", ".git-credentials", ".docker", ".kube", ".config", ".codex", ".credentials.json", "id_rsa", "id_ed25519", "x.pem", "x.key"];
 // ホームの下の秘密（フォルダかファイル）
 const HOME_SECRETS = [".ssh", ".gnupg", ".aws", ".netrc", ".npmrc", ".git-credentials", ".docker/config.json", ".kube", ".config/gh", ".codex",
-  ".bash_history", ".zsh_history", ".python_history", ".node_repl_history", ".psql_history", ".claude.json", ".claude/backups"];
+  ".bash_history", ".zsh_history", ".python_history", ".node_repl_history", ".psql_history", ".claude.json", ".claude/backups",
+  ".claude/projects", ".claude/history.jsonl", ".claude/todos", ".claude/shell-snapshots"];   // Claude の会話の記録・入力の履歴・todo・シェルの写し（#85）
 
 type Where = {
   cwd: string; tmp: string; home: string; b: Budget;
@@ -1667,7 +1681,10 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   for (;;) {
     let k = 0;
     while (k < ws.length && isAssign(ws[k]!)) k++;
-    if (k > 0) { wrapped = true; ws = ws.slice(k); }
+    if (k > 0) {
+      if (ws.slice(0, k).some((w) => GUARD_ENV.test(w.uq))) hit(acc, "guard");
+      wrapped = true; ws = ws.slice(k);
+    }
     if (ws.length === 0) {
       if (wrapped) acc.taint = true;   // VAR=値 だけの区切りは後ろに効く
       return false;
@@ -1730,7 +1747,11 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     if (ROOT_CMDS.includes(name)) hit(acc, "priv", true);
     opaque(`${name} の中身を読まない`);
   }
-  if (TAINT_CMDS.includes(name)) { acc.taint = true; return false; }
+  if (TAINT_CMDS.includes(name)) {
+    if (args.some((w) => GUARD_ENV.test(w.uq))) hit(acc, "guard");   // export GIT_SSH_COMMAND=… も前置きと同じ
+    acc.taint = true;
+    return false;
+  }
   if (name === "cd" || name === "pushd") {
     const to = texts.find((t) => t === "-" || !t.startsWith("-"));
     if (to === "-") opaque("cd -");
@@ -1763,6 +1784,21 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
   if (name === "git") {
     const g = read.globals.map((w) => w.text);
     if (g.some((t) => /^-c/.test(t) || t === "--config-env" || t.startsWith("--config-env=") || t.startsWith("--exec-path="))) hit(acc, "exec");
+    g.forEach((t, k) => {   // -c 鍵=値・-c鍵=値・--config-env=鍵=環境変数（値は読めない）
+      const c = t === "-c" ? g[k + 1] : /^-c./.test(t) ? t.slice(2) : null;
+      const e = t === "--config-env" ? g[k + 1] : t.startsWith("--config-env=") ? t.slice(13) : null;
+      const kv = c ?? e;
+      if (kv === null || kv === undefined) return;
+      const eq = kv.indexOf("=");
+      if (gitGuardKey(eq < 0 ? kv : kv.slice(0, eq), e !== null ? undefined : eq < 0 ? "" : kv.slice(eq + 1))) hit(acc, "guard");
+    });
+    if (sub === "config") {   // git config [--global|--file x] [set|--add|--replace-all] 鍵 値（--get・-l などの読むだけは外す）
+      const cpos = positional(after, GIT_CONFIG_VALS);
+      const verb = ["set", "unset", "get", "list", "edit", "rename-section", "remove-section"].includes(cpos[0] ?? "") ? cpos.shift() : undefined;
+      const reads = verb === "get" || verb === "list" || after.some((t) => GIT_CONFIG_READ.includes(t.split("=")[0]!) || shortHas(t, "l"));
+      const unset = verb === "unset" || after.some((t) => t.startsWith("--unset"));   // 外すのも先を差し替える（alias を外すのは当てない）
+      if (!reads && cpos[0] !== undefined && (cpos[1] !== undefined || unset) && gitGuardKey(cpos[0], unset ? "" : cpos[1])) hit(acc, "guard");
+    }
     if (g.some((t) => GIT_MOVE.includes(t.split("=")[0]!))) notPass = true;   // 場所を差し替えた git は通さない
     if (g.some((t) => t === "-p" || longIs(t, "paginate"))) notPass = true;   // ページャを走らせる
     if (g.some((t) => t === "-h" || longIs(t, "help")) || sub === "help") notPass = true;   // 手引きはページャ・ブラウザを開く
@@ -1816,6 +1852,13 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     if (sub === "npm" && sub2 === "publish") hit(acc, "deploy");
     if ((sub === "run" || sub === "run-script") && sub2 !== undefined && /^deploy/.test(sub2)) hit(acc, "deploy");
     if (rest.some((t) => longIs(t, "script-shell"))) hit(acc, "exec");
+    // package.json の scripts と .npmrc（script-shell・node-options など命令を差し替える鍵が在る）を書く形は guard。資格の鍵は secret も（#85）
+    if (sub === "pkg" && sub2 === "set" && positional(after).slice(1).some((t) => /^scripts([.[=]|$)/.test(t))) hit(acc, "guard");
+    const cset = sub === "set" ? positional(after) : (sub === "config" || sub === "c") && sub2 === "set" ? positional(after).slice(1) : null;
+    if (cset) {
+      hit(acc, "guard");
+      if (cset.some((t) => /(^|:)_(auth|authToken|password)\b/i.test(t))) hit(acc, "secret");
+    }
     if ((sub === "exec" || sub === "x" || sub === "dlx") && rest.some((t) => t === "-c" || longIs(t, "call"))) opaque("exec -c");
   } else if (name === "npx") {
     if (texts.some((t) => t === "-c" || longIs(t, "call"))) opaque("npx -c");

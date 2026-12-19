@@ -8,7 +8,8 @@ import { makeTmpDir } from "../helpers/tmp-db.ts";
 import { bashItemProblem, effectivePolicy, toolItemProblem } from "../../src/approvals/policy.ts";
 import { AUTORUN_CASES, AUTORUN_TOOL_CASES, BASH_CASES, BASH_CASES_2, GLOB_CASES, ITEM_422, ITEM_OK, POLICY_CASES, POLICY_CASES_2, POLICY_ITEMS_2, SCOPE_CASES, SCOPE_ITEM_422, SCOPE_ITEM_OK, SCOPE_TOOL_CASES,
   TOOL_CASES, TOOL_CASES_2, TOOL_ITEM_422, TOOL_ITEM_OK, REMOTE_MCP_CASES, REMOTE_CLI_CASES, DISCORD_CASES, DISCORD_TOOL_CASES, REMOTE_ITEM_OK, REMOTE_ITEM_422,
-  REMOTE_TOOL_ITEM_OK, REMOTE_TOOL_ITEM_422, REVIEW_BASH_CASES, REVIEW_TOOL_CASES, SELF_BODY_CASES, RECHECK_BASH_CASES, RECHECK_TOOL_CASES } from "./cases.ts";
+  REMOTE_TOOL_ITEM_OK, REMOTE_TOOL_ITEM_422, REVIEW_BASH_CASES, REVIEW_TOOL_CASES, SELF_BODY_CASES, RECHECK_BASH_CASES, RECHECK_TOOL_CASES,
+  GUARD_GAP_BASH_CASES, GUARD_GAP_TOOL_CASES } from "./cases.ts";
 
 const tmp = makeTmpDir();
 after(() => tmp.cleanup());
@@ -177,6 +178,19 @@ test(`解釈系・シェルの本文で scope の外へ出る形（${SELF_BODY_C
   assert.deepEqual(bad, []);
 });
 
+test(`#85 の guard と secret の穴（Bash ${GUARD_GAP_BASH_CASES.length} 件・道具 ${GUARD_GAP_TOOL_CASES.length} 件）`, () => {
+  const bad: string[] = [];
+  for (const [cmd, want] of GUARD_GAP_BASH_CASES) {
+    const got = b(place(cmd));
+    if (got !== want) bad.push(`${JSON.stringify(cmd)}: ${got}（期待 ${want}）`);
+  }
+  for (const [name, input, want] of GUARD_GAP_TOOL_CASES) {
+    const got = t(name, JSON.parse(place(input)));
+    if (got !== want) bad.push(`${name} ${input}: ${got}（期待 ${want}）`);
+  }
+  assert.deepEqual(bad, []);
+});
+
 test(`PR #74 の再確認（Bash ${RECHECK_BASH_CASES.length} 件・道具 ${RECHECK_TOOL_CASES.length} 件）`, () => {
   const bad: string[] = [];
   for (const [cmd, want] of RECHECK_BASH_CASES) {
@@ -337,7 +351,7 @@ test("Blocker 1: 場所を差し替えた git は通さない", () => {
     assert.equal(b(cmd), "ask:default", cmd);
     assert.equal(b(cmd, { bash_allow: ["git status", "git diff"] }), "ask:default", cmd);
   }
-  assert.equal(b("git -ccore.fsmonitor=x status"), "MUST:exec");
+  assert.equal(b("git -ccore.fsmonitor=x status"), "MUST:guard");   // exec にも当たる（kinds）
 });
 
 test("Blocker 1: 裸のリポジトリの形を作る書き込みは guard", () => {
