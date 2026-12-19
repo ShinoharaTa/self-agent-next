@@ -165,13 +165,14 @@ export class ApprovalGate implements Gate {
 
   // 通す物は行を作らずに allow。訊く物は approvals + notices の行を作り、答えを待つ。質問は必ず訊く。
   // オートモードで canUseTool に来た物（req.auto）は、判定が通すでも行を作る（discord.md §3.5。覚えや判定で黙って通さない）。
-  // その時の rule は、判定が訊くなら判定の型、通すなら来た理由（分類器が止め続けた = classifier・分類器が見ていない = auto_unchecked・ほか = auto）
+  // その時の rule は、判定が訊くなら判定の型、通すなら来た理由（分類器が止め続けた = classifier・分類器が見ていない・理由が見分けられない = auto_unchecked・ほか = auto）
   ask(req: Ask): { pending: boolean; answer: Promise<Answer> } {
     let verdict: { ask: boolean; rule: string; danger: boolean; kinds?: MustRule[] } = req.kind === "question"
       ? { ask: true, rule: "question", danger: false }
       : this.#verdict(req.cwd, req.policy, req.tool, req.input);
     if (req.auto && !verdict.ask) {
-      verdict = { ...verdict, ask: true, rule: req.auto.unchecked ? "auto_unchecked" : req.auto.reasonType === "classifier" ? "classifier" : "auto" };
+      verdict = { ...verdict, ask: true, rule: req.auto.reasonType === "classifier" && !req.auto.unchecked ? "classifier"
+      : req.auto.unchecked || req.auto.reasonType === "" ? "auto_unchecked" : "auto" };
     }
     if (!verdict.ask) return { pending: false, answer: Promise.resolve({ requestId: req.requestId, behavior: "allow" }) };
     const ctx = this.#ctx;

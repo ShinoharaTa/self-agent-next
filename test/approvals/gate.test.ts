@@ -469,3 +469,19 @@ test("D5b: オートモードで止めた error（cause）は failed にし、�
   const row = g.tmp.db.prepare("SELECT detail FROM audit WHERE target = ? AND action = 'turn.auto_stop'").get(turnId) as { detail: string };
   assert.deepEqual(JSON.parse(row.detail), { cause: "not_auto" });
 });
+
+test("D5b: auto_denied の行は出口の伏せ（src/outlet）を通す。理由の型の見分けられないカードは auto_unchecked", async () => {
+  const token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+  const ev: Event = { type: "auto_denied", callId: "u1", tool: "Bash", summary: `git push https://x:${token}@github.com/o/r`, reasonType: "classifier", reason: "外へ送る" };
+  const unknown: Event = { type: "permission_request", requestId: "r1", tool: "Bash", input: { command: "ls" }, auto: { reasonType: "", reason: "?", unchecked: false } };
+  g = setup({ turns: [[START, { emit: ev }, { emit: unknown }, branch()]] });
+  const turnId = start();
+  const a = await pending(turnId);
+  assert.equal(a.rule, "auto_unchecked");
+  const lines = texts(turnId);
+  assert.ok(!lines.some((t) => t.includes(token)), lines.join("\n"));
+  assert.ok(lines.some((t) => t.startsWith("分類器が止めた: Bash: git push") && t.includes("伏せ")), lines.join("\n"));
+  assert.ok(lines.includes("訊かれた理由が分からないので訊きます"));
+  g.gate.decide(a.id, { behavior: "deny" }, { via: "cli" });
+  await waitFor(() => turnStatus(turnId) === "done", "done");
+});

@@ -19,8 +19,8 @@ export type TurnSpec = {
 // オートモードで canUseTool に来た物の理由（discord.md §3.5）。reasonType は基盤の decisionReasonType（hook・classifier など。無ければ ""）。
 // unchecked は分類器が見ていない（autoModeUnchecked）。在る permission_request は、san の判定が通すでも必ずカードにする
 export type AutoAsk = { reasonType: string; reason: string; unchecked: boolean };
-// ターンを止めた訳（オートモード。discord.md §3.5）: 起きたモードが auto でない ／「断り続けた」カードの上限
-export type AutoStop = "not_auto" | "card_limit";
+// ターンを止めた訳（オートモード。discord.md §3.5）: 起きたモード・途中のモードが auto でない ／「断り続けた」カードの上限 ／ カードの全部の上限
+export type AutoStop = "not_auto" | "card_limit" | "card_total";
 export type Event =
   | { type: "started"; conversationId: string }
   | { type: "text"; text: string }                                         // 返事の文（メッセージ単位。M1 は 1 字ずつは流さない）

@@ -219,10 +219,11 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 | 分類器が判定できない・落ちた | `askWhenAutoModeCannotCheck:true`【確: 型】→ `autoModeUnchecked` の印でカード（「分類器が見ていない」と書く）。黙って通さない・黙って断らない。実物の出方は【未】 |
 | 起きたモードが違う | `init.permissionMode` が `"auto"` でなければ、道具を 1 つも走らせずにターンを止める（`error(kind=runtime)`「オートモードで起きなかった」）。使えない時の誤りの形は【未】なので、知らない形は failed |
 | 分類器が断り続けてカードが溜まる | 1 ターンに「断り続けた」カードは 5 枚まで。6 枚目でターンを止め、あなたの番に 1 行。カードの時間切れは今のまま 15 分で拒否 |
+| カードの嵐（設計の決め。D5b のレビュー） | 1 ターンのカード（4 種 + 分類器の理由の合計。質問は除く）が 20 枚を超えたら、21 枚目を断ってターンを止める（理由を行と audit に）。5 枚の上限はそのまま |
 | 戻すスイッチ | 設定の鍵 1 つ `claude.permission_mode`: `"auto"`（D5b の後の既定）/ `"cards"`（オートモードを切り、今の判定のまま全部カード。`permissionMode:"default"`）。変えるのは設定ファイル + Server の上げ直し（CLI の側）。走っているターンには効かない |
 | san が入れておく `autoMode.hard_deny`（flag 層。`"$defaults"` + 固定の文。コードの定数） | (1) san の設定・台帳・ソケット・承認の口に触れる (2) systemd の unit・scope を作る・移す・止める (3) Discord の API・webhook へ送る (4) 資格情報・鍵・トークンの値を、外の宛先・ファイル・commit の文に書き出す。**網の 2 枚目**（1 枚目は `self`・`secret` の型のカード。カードの答えは分類器に勝つ【確: D1】ので、オーナーが許せば走る） |
 
-- 実装で決めた事（D5b。#81）: `hard_deny` の文は英語の固定の 4 文（adapter の `HARD_DENY`）／AskUserQuestion はオートモードでも PreToolUse で ask（分類器に通させず、必ずカード）／init で auto と確かめる前の呼び出しは deny／5 枚に数えるのは `decisionReasonType=classifier` の物だけ（san の ask・`autoModeUnchecked` は数えない）／判定が通すのにカードにした物の rule は `classifier`・`auto_unchecked`・`auto`／fingerprint に auto と `hard_deny` を足す。実物の 1 回は m0-results の「D5b」
+- 実装で決めた事（D5b。#81）: `hard_deny` の文は英語の固定の 4 文（adapter の `HARD_DENY`）／AskUserQuestion はオートモードでも PreToolUse で ask（分類器に通させず、必ずカード）／init で auto と確かめる前の呼び出しは deny／5 枚に数えるのは分類器の理由の物（`decisionReasonType=classifier`。SDK の公開の型に無いので、無い時は理由の文「consecutive actions were blocked」でも見分ける）と、どちらでも見分けられない物（rule `auto_unchecked`）。san の ask・`autoModeUnchecked` は数えない／途中の `system/status` で `permissionMode` が auto から外れたら init と同じく止める／判定が通すのにカードにした物の rule は `classifier`・`auto_unchecked`・`auto`／fingerprint に auto と `hard_deny` を足す。実物の 1 回は m0-results の「D5b」
 - 注意【確: D1 Q6】: 足した文は本体のモデルにも見える。文は固定にする（キャッシュの規則）。`hard_deny` は道具の呼び出しにだけ効き、返事の文には効かない → 返事への秘密の書き出しは §5 の出口で受ける。名指しで頼まれても `hard_deny` は解けない【確: D1 Q6】が、`python3 -c` の中などの形には弱い【推】
 
 ## 4. 進み具合の Webhook（K3）
