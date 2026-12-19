@@ -324,8 +324,10 @@ test("A17 承認: §4.2 の形。無い id は 404", async () => {
   await until(async () => (await app!.call("GET", "/api/inbox")).json.waiting.length === 1, "承認待ち");
   const id = (await app.call("GET", "/api/inbox")).json.waiting[0].approval.id;
   const a = (await app.call("GET", `/api/approvals/${id}`)).json;
-  assert.deepEqual(Object.keys(a).sort(), ["danger", "decided_at", "expires_at", "id", "input", "input_sha256", "kind", "rule", "session_id", "status", "summary", "tool", "via"]);
+  assert.deepEqual(Object.keys(a).sort(), ["danger", "decided_at", "expires_at", "id", "input", "input_sha256", "kind", "kinds", "rule", "session_id", "status", "summary", "tool", "turn_id", "via"]);
   assert.equal(a.status, "pending");
+  assert.ok(Array.isArray(a.kinds) && a.kinds.includes(a.rule), "kinds は当たった型の全部（代表の型を含む）");
+  assert.match(a.turn_id, /^t/);
   assert.equal(a.danger, false);
   assert.deepEqual(a.input, { command: "git push" });
   assert.match(a.input_sha256, /^[0-9a-f]{64}$/);

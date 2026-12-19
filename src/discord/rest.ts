@@ -4,7 +4,7 @@
 // 5xx は冪等な method だけ、待ちを延ばしながら上限まで送り直す（POST は誤りで返す）。待ちの秒が読めなければ 1 秒、60 秒を超える 429 は待たない。トークン・webhook の URL・interaction の token はログにも誤りの文にも出さない（redact）。
 import { setTimeout as delay } from "node:timers/promises";
 import type {
-  Channel, CreateChannelBody, Role, GatewayBot, InteractionResponse, Message, MessageBody, Snowflake, StartThreadBody, Webhook, WebhookBody,
+  Channel, CreateChannelBody, CreateMessageBody, Role, GatewayBot, InteractionResponse, Message, MessageBody, Snowflake, StartThreadBody, Webhook, WebhookBody,
 } from "./types.ts";
 import { redact } from "./redact.ts";
 
@@ -209,8 +209,13 @@ export class Rest {
     return this.request("GET", "/gateway/bot");
   }
 
-  createMessage(channelId: Snowflake, body: MessageBody): Promise<Message> {
+  createMessage(channelId: Snowflake, body: CreateMessageBody): Promise<Message> {
     return this.request("POST", `/channels/${channelId}/messages`, { body });
+  }
+
+  // channel の投稿（after より後を古い順に。limit は 100 まで）
+  channelMessages(channelId: Snowflake, o: { after: Snowflake; limit: number }): Promise<Message[]> {
+    return this.request("GET", `/channels/${channelId}/messages`, { query: { after: o.after, limit: o.limit } });
   }
 
   editMessage(channelId: Snowflake, messageId: Snowflake, body: MessageBody): Promise<Message> {

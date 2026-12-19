@@ -18,6 +18,20 @@ export function portDbPath(dataDir: string): string {
 export type Hook = { channelId: Snowflake; webhookId: Snowflake; token: string };
 export type ThreadRow = { sessionId: string; channelId: Snowflake; threadId: Snowflake; turnId: string | null; strict: boolean; updatedAt: number };
 
+// カード（D7。003-cards）。parts は分けた通（最後の通にボタン）、spec は押せる物
+export type CardState = "posting" | "live" | "dead" | "final";
+export type CardPart = { text: string; nonce: string; id: Snowflake | null };
+export type CardSpec = {
+  kind: "permission" | "question";
+  allow: boolean;                     // 許すボタンを出した（危険の印・伏せ・切った物は出さない）
+  deny: boolean;                      // 断るボタンを出した
+  question?: { text: string; labels: string[]; multi: boolean; other: boolean };   // 答えられる質問（1 つだけ）。labels は台帳の生の値
+};
+export type CardRow = {
+  approvalId: string; sessionId: string; channelId: Snowflake; parts: CardPart[]; messageId: Snowflake | null; content: string;
+  contentSha256: string | null; inputSha256: string; spec: CardSpec; state: CardState; createdAt: number;
+};
+
 export class PortStore {
   readonly db: DatabaseSync;
   readonly #now: () => number;
@@ -26,6 +40,7 @@ export class PortStore {
     this.db = openLedger(path, { dir: PORT_MIGRATIONS, now });
     this.#now = now;
     this.db.prepare("DELETE FROM posted WHERE at < ?").run(now() - POSTED_KEEP_MS);
+    this.db.prepare("DELETE FROM cards WHERE updated_at < ?").run(now() - POSTED_KEEP_MS);
   }
 
   close(): void {
@@ -131,5 +146,59 @@ export class PortStore {
 
   markPosted(key: string): void {
     this.db.prepare("INSERT OR IGNORE INTO posted (key, at) VALUES (?, ?)").run(key, this.#now());
+  }
+
+  // ---- カード（D7） ----
+
+  #cardOf(r: Record<string, unknown> | undefined): CardRow | null {
+    if (!r) return null;
+    return {
+      approvalId: r.approval_id as string, sessionId: r.session_id as string, channelId: r.channel_id as string,
+      parts: JSON.parse(r.parts as string) as CardPart[], messageId: (r.message_id as string | null) ?? null, content: r.content as string,
+      contentSha256: (r.content_sha256 as string | null) ?? null, inputSha256: r.input_sha256 as string,
+      spec: JSON.parse(r.spec as string) as CardSpec, state: r.state as CardState, createdAt: r.created_at as number,
+    };
+  }
+
+  card(approvalId: string): CardRow | null {
+    return this.#cardOf(this.db.prepare("SELECT * FROM cards WHERE approval_id = ?").get(approvalId) as Record<string, unknown> | undefined);
+  }
+
+  // 押された投稿のカード（ボタンの付く通の id で）
+  cardByMessage(messageId: Snowflake): CardRow | null {
+    return this.#cardOf(this.db.prepare("SELECT * FROM cards WHERE message_id = ?").get(messageId) as Record<string, unknown> | undefined);
+  }
+
+  // 決まっていないカード（上がり直しで出し切る・書き換える）
+  openCards(): CardRow[] {
+    return (this.db.prepare("SELECT * FROM cards WHERE state != 'final' ORDER BY created_at").all() as Record<string, unknown>[]).map((r) => this.#cardOf(r)!);
+  }
+
+  // 出す前に 1 行を作る。在れば作らない（false。同じ承認に 2 枚目を出さない）
+  addCard(c: Omit<CardRow, "messageId" | "content" | "contentSha256" | "state" | "createdAt">): boolean {
+    const now = this.#now();
+    return this.db.prepare(
+      `INSERT OR IGNORE INTO cards (approval_id, session_id, channel_id, parts, input_sha256, spec, state, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'posting', ?, ?)`,
+    ).run(c.approvalId, c.sessionId, c.channelId, JSON.stringify(c.parts), c.inputSha256, JSON.stringify(c.spec), now, now).changes === 1;
+  }
+
+  setCardParts(approvalId: string, parts: CardPart[]): void {
+    this.db.prepare("UPDATE cards SET parts = ?, updated_at = ? WHERE approval_id = ?").run(JSON.stringify(parts), this.#now(), approvalId);
+  }
+
+  // ボタンの付く通を出した（まだ登録の前）
+  setCardMessage(approvalId: string, messageId: Snowflake, content: string, contentSha256: string): void {
+    this.db.prepare("UPDATE cards SET message_id = ?, content = ?, content_sha256 = ?, updated_at = ? WHERE approval_id = ?")
+      .run(messageId, content, contentSha256, this.#now(), approvalId);
+  }
+
+  setCardState(approvalId: string, state: CardState, content?: { text: string; sha256: string }): void {
+    if (content) {
+      this.db.prepare("UPDATE cards SET state = ?, content = ?, content_sha256 = ?, updated_at = ? WHERE approval_id = ?")
+        .run(state, content.text, content.sha256, this.#now(), approvalId);
+    } else {
+      this.db.prepare("UPDATE cards SET state = ?, updated_at = ? WHERE approval_id = ?").run(state, this.#now(), approvalId);
+    }
   }
 }

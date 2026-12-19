@@ -53,7 +53,7 @@ test("identify: /gateway/bot の URL に繋ぎ、設計の intents で identify 
   const id = await fake.gw.received(c, 2);
   assert.equal(id.d.token, TOKEN);
   assert.equal(id.d.intents, INTENTS);
-  assert.equal(INTENTS, (1 << 0) | (1 << 9) | (1 << 15));   // GUILDS・GUILD_MESSAGES・MESSAGE_CONTENT
+  assert.equal(INTENTS, 1 << 0);   // GUILDS だけ（D7。発言と特権の MESSAGE_CONTENT は D9a で足す）
   await until(() => names().includes("READY"), "READY");
   c.dispatch("MESSAGE_CREATE", { id: "5", channel_id: "20", content: "やあ", author: { id: "2", username: "owner" } });
   await until(() => names().includes("MESSAGE_CREATE"), "MESSAGE_CREATE");

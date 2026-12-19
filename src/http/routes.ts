@@ -165,12 +165,15 @@ export function turnView(t: TurnRow): { id: string; status: string; attempt: num
   return { id: t.id, status: t.status, attempt: t.attempt, retry_due_at: t.retry_due_at, error_kind: t.error_kind, usage: json(t.usage), digest: parseDigest(t.digest), origin: t.origin, via: t.via };
 }
 
+// kinds は当たった型の全部（質問と古い行は null。D4 の 003-digest）・turn_id は承認のターン（どちらも D7 で足した。口の厳しさの見分けとカードの理由）
 export function approvalView(a: ApprovalRow): Record<string, unknown> {
   const input = (json(a.input) ?? {}) as Record<string, unknown>;
+  const kinds = json((a as ApprovalRow & { kinds?: string | null }).kinds ?? null);
   return {
-    id: a.id, kind: a.kind, session_id: a.session_id, tool: a.tool, summary: a.summary, input,
+    id: a.id, kind: a.kind, session_id: a.session_id, turn_id: a.turn_id, tool: a.tool, summary: a.summary, input,
     ...(a.kind === "question" ? { questions: input.questions ?? [] } : {}),
-    rule: a.rule, danger: a.danger === 1, status: a.status, expires_at: a.expires_at, decided_at: a.decided_at, via: a.via,
+    rule: a.rule, kinds: Array.isArray(kinds) ? kinds : null,
+    danger: a.danger === 1, status: a.status, expires_at: a.expires_at, decided_at: a.decided_at, via: a.via,
     input_sha256: inputSha256(a),   // 口はこれをカードに持たせて A18 に返すだけ（自分で正規化しない。discord.md §3.4）
   };
 }
@@ -464,8 +467,16 @@ export function buildRoutes(d: RouteDeps): Route[] {
       id: "A18", method: "POST", path: /^\/api\/approvals\/([a-z0-9]+)\/decision$/, level: 2, marked: "gate",
       handle: (req, [id]) => {
         const PROOF = ["actor_user_id", "message_id", "input_sha256"];
-        keys(req.body, ["behavior", "confirm", "answers", "message", ...(req.via === "discord" ? PROOF : [])]);
         const b = req.body;
+        // via=discord は危険の印の付いた承認を許せない（confirm を受けない。PIN の 2 段は D8 が開ける）。断った事は audit に残す
+        if (req.via === "discord" && b.behavior === "allow") {
+          const row = getApproval(ctx, id!);
+          if (row && row.danger === 1) {
+            audit(ctx, actorOf(req), "approval.refuse_discord", id!, { reasons: ["danger"] });
+            throw new CoreError(403, "discord_danger", "危険の印の付いた承認は Discord から許せない（CLI で san approve <id> --danger）");
+          }
+        }
+        keys(req.body, ["behavior", "answers", "message", ...(req.via === "discord" ? PROOF : ["confirm"])]);
         // via=discord は押した人・カードの投稿・input のハッシュが必須（discord.md §3.4）。欠け・形違いも gate が 403 にして audit に残す
         let discord: DiscordProof | undefined;
         if (req.via === "discord") {

@@ -227,7 +227,7 @@ test("記法の無害化: @everyone・<@id>・偽のリンクが投稿に生で�
   for (const t of contents(c)) {
     assert.ok(!/@everyone|@here|<@\d|\]\(/.test(t), t);
   }
-  assert.ok(contents(c).some((t) => t.includes("安全（https://evil.test/x）")));
+  assert.ok(contents(c).some((t) => t.includes("［安全］（https://evil.test/x）")));
 });
 
 test("429 は待って 1 回だけ、5xx は送り直して 1 回だけ、webhook が消えた（404）は作り直して出す", async () => {

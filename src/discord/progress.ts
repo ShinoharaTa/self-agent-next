@@ -2,7 +2,7 @@
 // Server の出来事は SSE（A19。via=discord で読める）で受け、要る中身は読む API（A3・A11）で引く。口は書く API を使わない。
 // セッションが始まったら、プロジェクトの channel に Bot がスレッドを作り、以後は webhook が thread_id で足す（編集しない・足すだけ）。
 // - 流す物: 開始（頼んだ人・原文）／道具と system の行（分類器が止めた・MCP 無し・許した / 断った・誤り・中断・枠待ち）を BATCH_MS ごとに
-//   1 通（BATCH_LINES 行まで・「ほか N 件」）／承認待ちの 1 行／終わり（要約 + 機械の控え。秘密を読んだターンは §3.2 の 1 行を頭に）
+//   1 通（BATCH_LINES 行まで・「ほか N 件」）／承認待ちの 1 行と決まった 1 行（D7）／終わり（要約 + 機械の控え。秘密を読んだターンは §3.2 の 1 行を頭に）
 // - 流さない物: 返事の途中の文（assistant の行）・道具の出力・ファイルの中身。道具の行は道具の名前と、Bash は命令の頭（here-doc の中身は
 //   出さない）・Read / Write / Edit はパス・WebFetch は URL の origin と道だけ（toolLine）。ホームのパスは ~ に
 // - 出す文は全部、出口の関数（src/outlet）を通す。厳しい設定か・頼んだ人は、投稿のターンの覚えで引く（送る時の今のターンでなく）。
@@ -19,6 +19,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ApiError, Unreachable, type Frame } from "../cli/client.ts";
 import { digestStats, type Digest } from "../core/digest.ts";
 import { outlet, outletLine } from "../outlet/outlet.ts";
+import { decisionWords } from "./cards.ts";
 import { CategoryFull, CHECK_EVERY_MS, Places, Unsafe, type PlacesRest } from "./places.ts";
 import { DiscordHttpError, type Rest } from "./rest.ts";
 import type { PortStore } from "./store.ts";
@@ -38,9 +39,13 @@ export const STALE_MS = 10 * 60_000;    // 上がり直した時、これより�
 export const CATCHUP_DELAY_MS = 500;   // 繋いでから、開いているターンを訊き直すまで（出し直しの行を先に受ける）
 export const SSE_RETRY_BASE_MS = 1_000;
 export const SSE_RETRY_MAX_MS = 30_000;
-// 許した承認の代表の型がこれなら、そのターンを厳しい設定にする（secret の読み出しは kinds に secret が在る物。代表の型は
-// remote_destroy・self・secret を先にするので、secret が在ればこのどれか。伏せる側に倒す）
+// 許した承認の kinds（当たった型の全部。A17 の kinds）に secret が在れば、その承認のターン（turn_id）を厳しい設定にする（§3.2）。
+// kinds の無い古い行は代表の型で見る（代表の型は remote_destroy・self・secret を先にするので、secret が在ればこのどれか。伏せる側に倒す）
 export const STRICT_RULES = new Set(["secret", "self", "remote_destroy"]);
+export function strictApproval(a: { rule?: unknown; kinds?: unknown }): boolean {
+  if (Array.isArray(a.kinds)) return a.kinds.includes("secret");
+  return typeof a.rule === "string" && STRICT_RULES.has(a.rule);
+}
 const LIVE = new Set(["queued", "running", "waiting_approval"]);
 // 誤り・中断・止めた・枠待ちの system の行（HOLD_MS まで持つ知らせ）
 const ALERT = /^(失敗（|Server の再起動で中断|止めました|利用枠の上限)/;
@@ -63,6 +68,8 @@ export type ProgressOptions = {
   log: (line: string) => void;
   onDisabled: () => void;                // Server で無効と分かった
   onUnsafe?: (why: string) => void;      // 置き場が非公開でないと分かった（出さずに止まった）
+  onApproval?: (a: unknown) => void;     // 承認の出来事（カードへ。D7）
+  onHello?: () => void;                  // Server の出来事を読み始めた・読み直した（カードの確かめ直し。D7）
   home?: string;                         // ~ に直すホーム
   now?: () => number;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -217,7 +224,7 @@ export class Progress {
         break;
       } catch (e) {
         if (e instanceof Disabled) return this.#disable();
-        if (e instanceof Unsafe) return this.#unsafe(e.message);
+        if (e instanceof Unsafe) return this.#unsafe(e);
         this.#o.log(`Discord の口: 置き場を確かめられない（${this.#why(e)}）。待って試し直す`);
         if (!await this.#sleep(Math.min(RETRY_MAX_MS, (this.#o.retryBaseMs ?? RETRY_BASE_MS) * 2 ** Math.min(n, 10)))) return;
       }
@@ -259,12 +266,31 @@ export class Progress {
     this.#o.onDisabled();
   }
 
-  // 置き場が非公開でない: 出さずに止まる。知らせる道（Server へ）はまだ無いのでログに 1 行
-  #unsafe(why: string): void {
+  // 置き場が非公開でない: 出さずに止まる。ログに 1 行。止まったのがプロジェクトの channel なら #右腕 に 1 通（鳴らす）。
+  // category か #右腕 自身が公開なら、#右腕 には出さない
+  #unsafe(e: Unsafe): void {
     if (this.#stopped) return;
-    this.#o.log(`Discord の口: ${why}`);
+    this.#o.log(`Discord の口: ${e.message}`);
     this.stop();
-    this.#o.onUnsafe?.(why);
+    this.#o.onUnsafe?.(e.message);
+    const hand = this.#places.hand;
+    if (e.home || hand === null || !this.#places.inGuild(hand)) return;
+    void this.#o.rest.createMessage(hand, {
+      content: `<@${this.#o.ownerId}> ${outlet(`${e.message}。権限を直して口を上げ直してください（それまでカードも出ない。CLI で答える）`).text}`,
+      allowed_mentions: { parse: [], users: [this.#o.ownerId] },
+      flags: MessageFlag.SuppressEmbeds,
+    }).catch(() => undefined);
+  }
+
+  // スレッドに 1 行（カードを出せなかった時など。key で重ねない）
+  note(sessionId: string, turnId: string | null, key: string, text: string): void {
+    this.#flush(sessionId);
+    this.#enqueue({ sessionId, turnId, seqs: [], key, hold: true, start: false, build: () => text });
+  }
+
+  // そのターンが厳しい設定か（カードの出口。知らないターンは厳しい側）
+  strictOf(turnId: string | null): boolean {
+    return this.#memo(turnId).strict;
   }
 
   async #recheck(): Promise<void> {
@@ -272,7 +298,7 @@ export class Progress {
     try {
       await this.#places.recheck();
     } catch (e) {
-      if (e instanceof Unsafe) this.#unsafe(e.message);
+      if (e instanceof Unsafe) this.#unsafe(e);
       // Discord に訊けない時は次の回に
     }
   }
@@ -323,6 +349,7 @@ export class Progress {
         this.#setCursor(stored === null || stored > lineSeq ? lineSeq : stored);
         this.#maxSeq = Math.max(this.#maxSeq, this.#cursor!);
         void this.#catchUp();
+        this.#o.onHello?.();
         return;
       }
       case "reset": {
@@ -440,18 +467,28 @@ export class Progress {
     this.#enqueue({ sessionId, turnId: live.batchTurn, seqs, hold, start: false, build: () => body });
   }
 
+  // 承認の出来事: 承認待ちの 1 行・決まった 1 行（「承認待ち（道具） → 許した（オーナー · Discord）」の類。D7）・厳しさ（承認のターンで）
   #onApproval(a: any): void {
     if (typeof a?.session_id !== "string" || typeof a.id !== "string") return;
+    this.#o.onApproval?.(a);
     const live = this.#liveOf(a.session_id);
+    const turnId = typeof a.turn_id === "string" ? a.turn_id : live.turnId;
+    const what = a.kind === "question" ? "質問待ち" : "承認待ち";
+    const tool = typeof a.tool === "string" && a.kind !== "question" ? `（${clip(a.tool, 60)}）` : "";
     if (a.status === "pending") {
       this.#flush(a.session_id);
-      const what = a.kind === "question" ? "質問待ち" : "承認待ち";
-      const tool = typeof a.tool === "string" && a.kind !== "question" ? `（${clip(a.tool, 60)}）` : "";
-      this.#enqueue({ sessionId: a.session_id, turnId: live.turnId, seqs: [], key: `wait:${a.id}`, hold: false, start: false, build: () => `${what}${tool} → #右腕 のカード` });
-    } else if (a.status === "allowed" && STRICT_RULES.has(a.rule)) {
-      if (live.turnId === null) live.strictNext = true;   // 捨てずに次の行のターンへ
-      this.#memo(live.turnId).strict = true;
-      if (this.#o.store.thread(a.session_id)) this.#o.store.setTurn(a.session_id, live.turnId, true);
+      this.#enqueue({ sessionId: a.session_id, turnId, seqs: [], key: `wait:${a.id}`, hold: false, start: false, build: () => `${what}${tool} → #右腕 のカード` });
+      return;
+    }
+    if (a.status === "allowed" && strictApproval(a)) {
+      if (turnId === null) live.strictNext = true;   // 捨てずに次の行のターンへ
+      this.#memo(turnId).strict = true;
+      if (this.#o.store.thread(a.session_id) && turnId === live.turnId) this.#o.store.setTurn(a.session_id, live.turnId, true);
+    }
+    if (["allowed", "denied", "expired", "cancelled"].includes(a.status)) {
+      const { what: did, who } = decisionWords(a);
+      this.#flush(a.session_id);
+      this.#enqueue({ sessionId: a.session_id, turnId, seqs: [], key: `decided:${a.id}`, hold: false, start: false, build: () => `${what}${tool} → ${did}（${who}）` });
     }
   }
 
@@ -602,7 +639,7 @@ export class Progress {
         return "drop";
       }
       if (e instanceof Unsafe) {
-        this.#unsafe(e.message);
+        this.#unsafe(e);
         return "drop";
       }
       if (e instanceof CategoryFull) {

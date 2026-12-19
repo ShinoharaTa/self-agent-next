@@ -203,7 +203,7 @@ test("channel の名前: Discord の形に先に直す・空と重なりは p-<i
   assert.equal(projectChannelName({ id: "p123456789", name: "!!!" }), "p-p1234567");
   assert.equal(projectChannelName({ id: "p123456789", name: "日本語 プロジェクト" }), "日本語-プロジェクト");
   assert.equal([...projectChannelName({ id: "p1", name: "x".repeat(150) })].length, 100);
-  assert.equal(threadName({ id: "s1", title: "```\n@everyone [公式](https://evil.test)\n" }), "＠everyone 公式（https://evil.test）");
+  assert.equal(threadName({ id: "s1", title: "```\n@everyone [公式](https://evil.test)\n" }), "＠everyone ［公式］（https://evil.test）");
   assert.equal(threadName({ id: "s1", title: "\n​" }), "(無題)");
   assert.equal(threadName({ id: "s1", title: "a‮b" }), "ab");
 });
