@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { after, test } from "node:test";
 import { openLedger } from "../../src/db/open.ts";
+import { PORT_MIGRATIONS, PortStore } from "../../src/discord/store.ts";
 import { currentVersion, listMigrations, migrate } from "../../src/db/migrate.ts";
 import { newId } from "../../src/lib/id.ts";
 import { makeTmpDir, openTmpDb, type TmpDir } from "../helpers/tmp-db.ts";
@@ -183,7 +184,7 @@ test("DB の版がコードより新しければ、何もせずに例外（版�
   const db = openLedger(d.ledger);
   db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, 'future', 1)").run(LATEST + 5);
   db.close();
-  assert.throws(() => openLedger(d.ledger), (e: Error) => e.message === `台帳の版 ${LATEST + 5} がコードの版 ${LATEST} より新しい`);
+  assert.throws(() => openLedger(d.ledger), (e: Error) => e.message === `台帳の版 ${LATEST + 5} がコードの版 ${LATEST} より新しい（コードを上げる。台帳は変えていない）`);
   assert.deepEqual(backups(d), []);
 });
 
@@ -345,4 +346,62 @@ test("006-reports: 版 5 の台帳を上げると、grant_uses に turn_id・han
   db.prepare("INSERT INTO hand_uses (server_id, kind, at) VALUES (?, 'event', 1)").run(sv);
   assert.throws(() => db.prepare("INSERT INTO hand_uses (server_id, kind, at) VALUES (?, 'approve', 1)").run(sv), /CHECK constraint failed/);
   db.close();
+});
+
+test("移行の番号に抜け・重なり・大文字の拡張子が在れば、何も当てずに例外", () => {
+  const d = tmp();
+  const gap = migrationsWith(d, { [`${String(LATEST + 2).padStart(3, "0")}-gap.sql`]: "SELECT 1;" });
+  assert.throws(() => listMigrations(gap), (e: Error) => e.message.startsWith(`移行の番号が抜けている: ${NEXT} が無い`));
+  assert.throws(() => openLedger(d.ledger, { dir: gap }), /移行の番号が抜けている/);
+  const e = tmp();
+  const dup = migrationsWith(e, { [`${NEXT}-a.sql`]: "SELECT 1;", [`${NEXT}-b.sql`]: "SELECT 1;" });
+  assert.throws(() => listMigrations(dup), /移行の番号が重なっている.*ブランチを確かめる/);
+  const f = tmp();
+  const upper = migrationsWith(f, { [`${NEXT}-upper.SQL`]: "SELECT 1;" });
+  assert.throws(() => listMigrations(upper), /NNN-名前\.sql でない: .*-upper\.SQL/);
+});
+
+test("同じ番号で名前の違う移行（別のブランチの混ざったコード）は、台帳を変えずに例外", () => {
+  const d = tmp();
+  const last = listMigrations().at(-1)!;
+  const dir = join(d.dir, "migrations");
+  mkdirSync(dir, { recursive: true });
+  for (const m of listMigrations()) if (m.version !== last.version) copyFileSync(m.file, join(dir, basename(m.file)));
+  writeFileSync(join(dir, `${String(last.version).padStart(3, "0")}-other.sql`), "CREATE TABLE other (id INTEGER PRIMARY KEY) STRICT;");
+  openLedger(d.ledger).close();
+  assert.throws(() => openLedger(d.ledger, { dir }), (e: Error) =>
+    e.message === `当てた移行の名前が台帳と違う: ${String(last.version).padStart(3, "0")}-other.sql（台帳は ${basename(last.file, ".sql")}）（ブランチを確かめる。台帳は変えていない）`);
+  const check = new DatabaseSync(d.ledger, { readOnly: true });
+  assert.equal(currentVersion(check), LATEST);
+  assert.ok(!tables(check).includes("other"));
+  check.close();
+  assert.deepEqual(backups(d), []);
+});
+
+test("台帳の版より小さい番号で当てた記録の無い移行が在れば、何もせずに例外（黙って飛ばさない）", () => {
+  const d = tmp();
+  openLedger(d.ledger).close();
+  const db = new DatabaseSync(d.ledger);
+  db.prepare("DELETE FROM schema_migrations WHERE version = 2").run();
+  db.close();
+  assert.throws(() => openLedger(d.ledger), (e: Error) => e.message === `台帳の版 ${LATEST} より小さい移行に、当てた記録が無い: 002-discord.sql（ブランチを確かめる。台帳は変えていない）`);
+  assert.deepEqual(backups(d), []);
+  // 足した移行も当てていない（版は元のまま）
+  const dir = migrationsWith(d, { [EXTRA]: "CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;" });
+  assert.throws(() => openLedger(d.ledger, { dir }), /当てた記録が無い/);
+  const check = new DatabaseSync(d.ledger, { readOnly: true });
+  assert.equal(currentVersion(check), LATEST);
+  assert.ok(!tables(check).includes("extra"));
+  check.close();
+});
+
+test("口の DB（PortStore）も同じ守り: 当てた記録の無い移行が在れば、開かずに例外", () => {
+  const d = tmp();
+  const path = join(d.dir, "discord.sqlite");
+  new PortStore(path).close();
+  assert.ok(listMigrations(PORT_MIGRATIONS).length >= 2);
+  const db = new DatabaseSync(path);
+  db.prepare("DELETE FROM schema_migrations WHERE version = 1").run();
+  db.close();
+  assert.throws(() => new PortStore(path), /当てた記録が無い: 001-port\.sql（ブランチを確かめる。台帳は変えていない）/);
 });
