@@ -4,6 +4,8 @@
 // Gateway は筋書き（hello・ack を返さない・op 7・op 9・close の番号・resume の成功 / 失敗）を演じ、受けた物を記録する。
 // REST は要求を記録し、差し込んだ応答（429・5xx・ヘッダ）を返す。channel・スレッド・webhook は作った物を覚え（一覧・消す）、
 // 消した webhook の実行は 404（10015）、消した channel・スレッドへの物は 404（10003）を返す（D6）。
+// D7: Bot の投稿を覚え（nonce + enforce_nonce は同じ投稿を返す）、編集を当て、消した投稿の編集は 404（10008）。押下（INTERACTION_CREATE）の
+// 中身を作る口（interaction）と、応え（callback）・押した人だけへの返事（followup）の記録を持つ。
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
@@ -197,6 +199,7 @@ type Rule = { match: (r: RestRecord) => boolean; reply: RestReply | ((r: RestRec
 // REST の筋書き
 export type FakeChannel = { id: string; type: number; guild_id?: string; name?: string; parent_id?: string | null; permission_overwrites?: unknown[] };
 export type FakeHook = { id: string; token: string; channel_id: string; name: string };
+export type FakeMessage = { id: string; channel_id: string; content: string; components?: any[]; author: { id: string; username: string; bot?: boolean }; webhook_id?: string; edits: number };
 
 export class FakeRest {
   readonly requests: RestRecord[] = [];
@@ -207,6 +210,37 @@ export class FakeRest {
   roles: { id: string; name?: string; tags?: { bot_id?: string } }[] = [{ id: "7000", name: "fake-bot", tags: { bot_id: "1" } }];   // 役割（Bot の管理の役割）
   readonly gone = new Set<string>();                    // 消した channel・スレッド・webhook の id
   readonly #nonces = new Map<string, unknown>();        // webhook の実行の nonce → 返した投稿（enforce_nonce の時は同じ物を返し、出さない）
+  readonly messages = new Map<string, FakeMessage>();   // Bot の投稿（channel の投稿の作成で出た物。編集を当てる）
+  readonly #msgNonces = new Map<string, FakeMessage>(); // channel の投稿の nonce → 出した投稿
+  appId = "777";                                        // application の id（followup の道 /webhooks/<appId>/<token>）
+  #interaction = 0;
+
+  // channel に出した Bot の投稿（作った順）
+  channelMessages(channelId?: string): FakeMessage[] {
+    return [...this.messages.values()].filter((m) => channelId === undefined || m.channel_id === channelId);
+  }
+
+  // 押下（INTERACTION_CREATE の d）を作る。既定はオーナーでない人・ボタン（type 3）
+  interaction(o: { message: Pick<FakeMessage, "id" | "channel_id" | "content" | "author"> & { webhook_id?: string }; user: string; customId: string; type?: number; values?: string[]; components?: unknown[]; guildId?: string; channelId?: string }): any {
+    const n = ++this.#interaction;
+    return {
+      id: String(800000 + n), application_id: this.appId, type: o.type ?? 3, token: `fake-interaction-token-${n}`,
+      guild_id: o.guildId ?? "90004", channel_id: o.channelId ?? o.message.channel_id,
+      member: { user: { id: o.user, username: `user-${o.user}` } },
+      message: { id: o.message.id, channel_id: o.message.channel_id, content: o.message.content, author: o.message.author, ...(o.message.webhook_id ? { webhook_id: o.message.webhook_id } : {}) },
+      data: { custom_id: o.customId, ...(o.type === 5 ? { components: o.components ?? [] } : { component_type: o.values ? 3 : 2 }), ...(o.values ? { values: o.values } : {}) },
+    };
+  }
+
+  // interaction への応え（callback）
+  callbacks(interactionId?: string): RestRecord[] {
+    return this.requests.filter((r) => r.method === "POST" && /^\/api\/v10\/interactions\/\w+\/[\w-]+\/callback$/.test(r.path) && (interactionId === undefined || r.path.split("/")[4] === interactionId));
+  }
+
+  // 押した人だけへの返事（followup）
+  followups(): RestRecord[] {
+    return this.requests.filter((r) => r.method === "POST" && r.path.startsWith(`/api/v10/webhooks/${this.appId}/`));
+  }
 
   // 作った物を消す（Discord の側で消された）
   remove(id: string): void {
@@ -218,7 +252,7 @@ export class FakeRest {
 
   // webhook の実行で出た投稿（通った物だけ。thread_id と本文）
   posts(): { webhook: string; thread: string | null; body: any; at: number }[] {
-    return this.requests.filter((r) => r.method === "POST" && /^\/api\/v10\/webhooks\/\w+\/[\w-]+$/.test(r.path) && (r.status === 200 || r.status === 204) && r.dup !== true)
+    return this.requests.filter((r) => r.method === "POST" && /^\/api\/v10\/webhooks\/\w+\/[\w-]+$/.test(r.path) && !r.path.startsWith(`/api/v10/webhooks/${this.appId}/`) && (r.status === 200 || r.status === 204) && r.dup !== true)
       .map((r) => ({ webhook: r.path.split("/")[4]!, thread: r.query.get("thread_id"), body: r.body, at: r.at }));
   }
   gatewayUrl = "";
@@ -245,8 +279,26 @@ export class FakeRest {
     if (r.method === "GET" && p === "/gateway/bot") {
       return { status: 200, body: { url: this.gatewayUrl, shards: 1, session_start_limit: this.startLimit } };
     }
-    if ((m = /^\/channels\/(\w+)\/messages(?:\/(\w+))?$/.exec(p)) && (r.method === "POST" || r.method === "PATCH")) {
-      return { status: 200, body: { id: m[2] ?? this.#nextId(), channel_id: m[1], content: r.body?.content ?? "", author: { id: "1", username: "fake-bot", bot: true } } };
+    if ((m = /^\/channels\/(\w+)\/messages$/.exec(p)) && r.method === "POST") {
+      if (this.gone.has(m[1]!)) return { status: 404, body: { code: 10003, message: "Unknown Channel" } };
+      const key = typeof r.body?.nonce === "string" && r.body?.enforce_nonce === true ? `${m[1]}:${r.body.nonce}` : null;
+      if (key !== null && this.#msgNonces.has(key)) {
+        r.dup = true;
+        return { status: 200, body: this.#msgNonces.get(key) };
+      }
+      const msg: FakeMessage = { id: this.#nextId(), channel_id: m[1]!, content: r.body?.content ?? "", ...(r.body?.components ? { components: r.body.components } : {}), author: { id: "1", username: "fake-bot", bot: true }, edits: 0 };
+      this.messages.set(msg.id, msg);
+      if (key !== null) this.#msgNonces.set(key, msg);
+      return { status: 200, body: msg };
+    }
+    if ((m = /^\/channels\/(\w+)\/messages\/(\w+)$/.exec(p)) && r.method === "PATCH") {
+      if (this.gone.has(m[2]!)) return { status: 404, body: { code: 10008, message: "Unknown Message" } };
+      const msg = this.messages.get(m[2]!);
+      if (!msg) return { status: 200, body: { id: m[2], channel_id: m[1], content: r.body?.content ?? "", author: { id: "1", username: "fake-bot", bot: true } } };
+      if (typeof r.body?.content === "string") msg.content = r.body.content;
+      if (r.body?.components !== undefined) msg.components = r.body.components;
+      msg.edits += 1;
+      return { status: 200, body: msg };
     }
     const unknownChannel: RestReply = { status: 404, body: { code: 10003, message: "Unknown Channel" } };
     if ((m = /^\/channels\/(\w+)\/threads$/.exec(p)) && r.method === "POST") {
@@ -279,6 +331,9 @@ export class FakeRest {
     if ((m = /^\/channels\/(\w+)\/webhooks$/.exec(p)) && r.method === "GET") {
       if (this.gone.has(m[1]!)) return unknownChannel;
       return { status: 200, body: [...this.hooks.values()].filter((h) => h.channel_id === m![1]) };
+    }
+    if ((m = /^\/webhooks\/(\w+)\/([\w-]+)$/.exec(p)) && r.method === "POST" && m[1] === this.appId) {
+      return { status: 200, body: { id: this.#nextId(), channel_id: "0", content: r.body?.content ?? "", flags: r.body?.flags, author: { id: "1", username: "fake-bot", bot: true } } };
     }
     if ((m = /^\/webhooks\/(\w+)\/([\w-]+)$/.exec(p)) && r.method === "POST") {
       if (this.gone.has(m[1]!) || (this.hooks.has(m[1]!) && this.hooks.get(m[1]!)!.token !== m[2])) return { status: 404, body: { code: 10015, message: "Unknown Webhook" } };

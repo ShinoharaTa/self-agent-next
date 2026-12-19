@@ -1,0 +1,643 @@
+// カード（docs/design/discord.md §1.1・§3.1・§3.3・§3.4・§6 の 4。D7）: 承認待ちと質問を、口が `#右腕` に Bot の投稿で出し、押下で答える。
+// - 出す: Server の出来事（SSE の approval。Progress から受ける）で pending が来たら、A17 の中身を機械的に並べて 1 枚出し、
+//   直後に A26 で登録する（投稿の id・本文の SHA-256）。登録できなかったカードはボタンを外して「押せない」と書く。
+//   同じ承認に 2 枚目を出さない: 口の DB に先に 1 行を作り（在れば出さない）、送り直しは同じ nonce（enforce_nonce）で送る
+// - 中身（§3.3）: どのプロジェクト・セッションか・道具・理由（型の名前・分類器の理由）・危険の印・入力の全文・字数・input の SHA-256 の頭 12 桁・
+//   残りの時間。全部を出口の関数（src/outlet）に通す。1800 字以内は 1 通、7200 字までは分けて最後の通にボタン、それより長い物は頭だけ。
+//   ` は ˋ に替える（囲いを破らせない）。許すボタンは、危険の印（2 段目と PIN は D8）・伏せた所が在る・切った物には出さない（断るは出す）
+// - 質問: 問いが 1 つの時だけ、選択肢のボタン（複数選べる問いは select）と［その他（自由入力）］（modal）。問いが 2 つ以上は CLI
+// - 押下（INTERACTION_CREATE）: 押した人がオーナーか・Bot 自身の投稿（webhook でない）か・口の DB に登録したカードの投稿か・本文の
+//   SHA-256 が合うか・custom_id がそのカードの物か、を見てから type 6 で即応答（3 秒の内）→ A18 に actor_user_id・message_id・
+//   input_sha256（A17 の値を口の DB に持たせた物）を付けて送る。決め手は Server の照合（§3.4）。断られたら押した人にだけ見える返事
+// - 決まった（Discord・CLI・時間切れ・ターンが止まった）: ボタンを外し、結果（どう・誰が・いつ）を足した本文に REST で書き換える
+import { createHash, randomBytes } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { ApiError, Unreachable } from "../cli/client.ts";
+import { outlet, outletLine } from "../outlet/outlet.ts";
+import type { Places } from "./places.ts";
+import type { ServerApi } from "./progress.ts";
+import { DiscordHttpError, type Rest } from "./rest.ts";
+import type { CardPart, CardRow, CardSpec, PortStore } from "./store.ts";
+import {
+  ButtonStyle, CallbackType, ComponentType, ErrorCode, InteractionType, MessageFlag, TextInputStyle,
+  type ActionRow, type Button, type Interaction, type InteractionResponse, type MessageBody, type Snowflake,
+} from "./types.ts";
+
+export const CARD_ONE_MAX = 1800;       // 1 通に全部（§3.3 の 2）
+export const CARD_SPLIT_MAX = 7200;     // 分けて出す上限。超えたら頭だけ（許すは出さない）
+export const PART_BODY_MAX = 1700;      // 分けた 1 通の入力の字数
+export const HEAD_MAX = 1500;           // 切った時に見せる頭
+export const NAME_MAX = 60;             // プロジェクト・セッションの名前
+export const REASON_MAX = 300;          // 分類器の理由
+export const LABEL_MAX = 80;            // ボタンの字（Discord の上限）
+export const OPTION_MAX = 100;          // select の選択肢の字
+export const MODAL_LABEL_MAX = 45;      // modal の題と入力の名前
+export const ANSWER_MAX = 4000;         // 自由入力の字
+export const OPTIONS_MAX = 20;          // 選択肢のボタン（4 行 × 5）。超えたら CLI
+export const RETRY_BASE_MS = 2_000;     // 出せない時の待ち（倍々・上限 RETRY_MAX_MS。承認が決まるか時間が切れるまで）
+export const RETRY_MAX_MS = 60_000;
+export const FINISH_TRIES = 5;          // 書き換えの試し（超えたら次に繋いだ時か、押された時に）
+const PREFIX = "san";
+const CLASSIFIER_LINE = "分類器が止め続けたので訊きます";
+
+// A17 の形（使う欄だけ）
+export type ApprovalView = {
+  id: string; kind: "permission" | "question"; session_id: string; turn_id: string; tool: string; summary: string;
+  input: Record<string, unknown>; questions?: unknown; rule: string; kinds: string[] | null; danger: boolean;
+  status: string; expires_at: number; decided_at: number | null; via: string | null; input_sha256: string;
+};
+type SessionView = { id: string; title: string; project: { id: string; name: string } };
+type Question = { question?: unknown; header?: unknown; options?: unknown; multiSelect?: unknown };
+
+export type CardsRest = Pick<Rest, "createMessage" | "editMessage" | "interactionCallback" | "followup">;
+
+export type CardsOptions = {
+  server: ServerApi;
+  rest: CardsRest;
+  store: PortStore;
+  places: Pick<Places, "hand" | "inGuild">;
+  guildId: Snowflake;
+  botId: Snowflake;
+  ownerId: Snowflake;
+  token: string;                              // 出口で必ず伏せる（Bot のトークン）
+  strictOf: (turnId: string) => boolean;      // そのターンが厳しい設定か（Progress の覚え。知らないターンは厳しい側）
+  log: (line: string) => void;
+  onDisabled: () => void;
+  now?: () => number;
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  retryBaseMs?: number;
+};
+
+const sha256 = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex");
+const len = (s: string): number => [...s].length;
+const cut = (s: string, n: number): string => [...s].slice(0, n).join("");
+
+// 型・理由の名前（rule が san の型でない物）
+const RULE_TEXT: Record<string, string> = {
+  classifier: "分類器が止め続けた",
+  auto_unchecked: "分類器が見ていない",
+  auto: "オートモードで訊かれた",
+};
+
+// 決まった物の言葉（カードの書き換えとスレッドの 1 行）
+export function decisionWords(a: Pick<ApprovalView, "kind" | "status" | "via">): { what: string; who: string } {
+  const what = a.status === "allowed" ? (a.kind === "question" ? "答えた" : "許した")
+    : a.status === "denied" ? "断った"
+    : a.status === "expired" ? "時間切れで断った"
+    : a.status === "cancelled" ? "取り消した（ターンが止まった）"
+    : a.status;
+  const who = a.via === "discord" ? "オーナー · Discord"
+    : a.via === "cli" ? "オーナー · CLI"
+    : a.via === "web" ? "オーナー · Web"
+    : a.via === "timer" ? "Server · 時間切れ"
+    : a.via === "system" ? "Server"
+    : "不明";
+  return { what, who };
+}
+
+export function resultLine(a: Pick<ApprovalView, "kind" | "status" | "via" | "decided_at">): string {
+  const { what, who } = decisionWords(a);
+  return `→ ${what}（${who}）${a.decided_at ? ` · <t:${Math.floor(a.decided_at / 1000)}:t>` : ""}`;
+}
+
+// 入力の全文（Bash・Monitor は命令。ほかは JSON）
+export function inputText(a: Pick<ApprovalView, "tool" | "input">): string {
+  const i = a.input ?? {};
+  if ((a.tool === "Bash" || a.tool === "Monitor") && typeof i.command === "string") return i.command;
+  return JSON.stringify(i, null, 2);
+}
+
+// 出口を通した 1 行（名前など）。伏せた数を足す
+function line(s: string, max: number, count: { masked: number }): string {
+  const r = outletLine(s, max);
+  count.masked += r.masked;
+  return r.text;
+}
+
+// 出口を通した文（入力・質問）。末尾の「伏せた N か所」は外して数だけ返す。` は ˋ に替える（囲いを破らせない）
+function block(s: string, o: { strict: boolean; token: string }, count: { masked: number }): { text: string; ticks: boolean } {
+  const ticks = s.includes("`");
+  const r = outlet(s.replace(/`/g, "ˋ"), { strict: o.strict, max: Number.MAX_SAFE_INTEGER, secrets: [o.token] });
+  count.masked += r.masked;
+  const at = r.masked > 0 ? r.text.lastIndexOf("\n（伏せた") : -1;
+  return { text: at >= 0 ? r.text.slice(0, at) : r.text, ticks };
+}
+
+function questionsOf(a: ApprovalView): Question[] {
+  const qs = a.questions ?? a.input?.questions;
+  return Array.isArray(qs) ? qs.filter((q): q is Question => typeof q === "object" && q !== null) : [];
+}
+
+function optionsOf(q: Question): { label: string; description: string }[] {
+  if (!Array.isArray(q.options)) return [];
+  return q.options.map((o: any) => ({ label: typeof o?.label === "string" ? o.label : "", description: typeof o?.description === "string" ? o.description : "" }));
+}
+
+export type CardContext = { project: string; title: string; reason: string | null; ownerId: Snowflake; strict: boolean; token: string };
+export type BuiltCard = { parts: string[]; spec: CardSpec };
+
+// カードの中身（Server の中身を機械的に並べる。§3.3 の 1〜3）。parts は出す順の本文（最後の通にボタン）
+export function buildCard(a: ApprovalView, c: CardContext): BuiltCard {
+  const count = { masked: 0 };
+  const where = `${line(c.project, NAME_MAX, count)} · ${line(c.title, NAME_MAX, count)}`;
+  const left = `残り <t:${Math.floor(a.expires_at / 1000)}:R>`;
+  if (a.kind === "question") return buildQuestion(a, c, where, left, count);
+
+  const kinds = (a.kinds ?? [a.rule]).filter((k) => !(k in RULE_TEXT));
+  const why: string[] = [];
+  if (a.rule in RULE_TEXT) why.push(RULE_TEXT[a.rule]! + (c.reason ? `（理由: ${line(c.reason, REASON_MAX, count)}）` : ""));
+  if (kinds.length > 0) why.push(`型 ${kinds.map((k) => line(k, 40, count)).join("・")}`);
+  if (a.danger) why.push("危険の印");
+  const head = `<@${c.ownerId}> 【承認】${where} · ${line(a.tool, 80, count)} · ${why.join(" · ") || "型 ?"} · ${left}`;
+
+  const raw = inputText(a);
+  const body = block(raw, c, count);
+  const shown = len(body.text);
+  const tooLong = shown > CARD_SPLIT_MAX;
+  const notes: string[] = [];
+  if (body.ticks) notes.push("（入力の ` は ˋ に替えて見せている）");
+  if (count.masked > 0) notes.push(`伏せた ${count.masked} か所。全文は CLI（\`san approval show ${a.id}\`）。許すのは CLI で`);
+  if (tooLong) notes.push(`全 ${len(raw)} 字のうち頭 ${HEAD_MAX} 字だけ出した。全文は CLI（\`san approval show ${a.id}\`）。許すのは CLI で`);
+  if (a.danger) notes.push(`危険の印: 2 段目と PIN は次の PR。許すなら CLI で \`san approve ${a.id} --danger\``);
+  const foot = [`全 ${len(raw)} 字・${tooLong ? "切った" : "切れ無し"} · input ${a.input_sha256.slice(0, 12)}`, ...notes].join("\n");
+  const spec: CardSpec = { kind: "permission", allow: !a.danger && count.masked === 0 && !tooLong, deny: true };
+  const fence = (s: string): string => `\`\`\`\n${s}\n\`\`\``;
+
+  if (tooLong) return { parts: [`${head}\n${fence(cut(body.text, HEAD_MAX) + " …［切った］")}\n${foot}`], spec };
+  if (len(head) + shown + len(foot) + 10 <= CARD_ONE_MAX) return { parts: [`${head}\n${fence(body.text)}\n${foot}`], spec };
+  const chars = [...body.text];
+  const chunks: string[] = [];
+  for (let i = 0; i < chars.length; i += PART_BODY_MAX) chunks.push(chars.slice(i, i + PART_BODY_MAX).join(""));
+  const parts = chunks.map((ch, i) => `${i === 0 ? `${head}\n` : ""}（${i + 1}/${chunks.length}）\n${fence(ch)}${i === chunks.length - 1 ? `\n${foot}` : ""}`);
+  return { parts, spec };
+}
+
+function buildQuestion(a: ApprovalView, c: CardContext, where: string, left: string, count: { masked: number }): BuiltCard {
+  const qs = questionsOf(a);
+  const lines: string[] = [];
+  for (const q of qs) {
+    const header = typeof q.header === "string" && q.header !== "" ? `［${q.header}］` : "";
+    lines.push(`${header}${typeof q.question === "string" ? q.question : "?"}`);
+    optionsOf(q).forEach((o, i) => lines.push(`${i + 1}. ${o.label}${o.description ? ` — ${o.description}` : ""}`));
+    if (q.multiSelect === true) lines.push("（複数選べる）");
+  }
+  const body = block(lines.join("\n"), c, count);
+  const q = qs[0];
+  const options = q ? optionsOf(q) : [];
+  const notes: string[] = [];
+  let answerable = qs.length === 1 && typeof q?.question === "string" && options.length > 0 && options.length <= OPTIONS_MAX
+    && options.every((o) => o.label !== "");
+  if (qs.length > 1) notes.push(`問いが ${qs.length} 個あるので Discord では答えられない。CLI で \`san answer ${a.id} …\``);
+  else if (!answerable) notes.push(`この問いは Discord では答えられない。CLI で \`san answer ${a.id} …\``);
+  if (count.masked > 0) {
+    answerable = false;
+    notes.push(`伏せた ${count.masked} か所。全文は CLI（\`san approval show ${a.id}\`）。答えるのは CLI で`);
+  }
+  let text = body.text;
+  const room = CARD_ONE_MAX - 300;
+  if (len(text) > room) {
+    answerable = false;
+    text = cut(text, room) + " …［切った］";
+    notes.push(`長いので切った。全文は CLI（\`san approval show ${a.id}\`）。答えるのは CLI で`);
+  }
+  const spec: CardSpec = {
+    kind: "question", allow: false, deny: false,
+    ...(answerable && q ? { question: { text: q.question as string, labels: options.map((o) => o.label), multi: q.multiSelect === true, other: true } } : {}),
+  };
+  const head = `<@${c.ownerId}> 【質問】${where} · ${left}`;
+  return { parts: [[head, text, ...notes].join("\n")], spec };
+}
+
+// ボタンの付く行（spec から。custom_id は san:<動き>:<承認の id>[:<選択肢の番号>]）
+export function componentsOf(approvalId: string, spec: CardSpec): ActionRow[] {
+  const id = (act: string, n?: number): string => `${PREFIX}:${act}:${approvalId}${n === undefined ? "" : `:${n}`}`;
+  const btn = (label: string, style: number, custom_id: string): Button => ({ type: ComponentType.Button, style, label, custom_id });
+  if (spec.kind === "permission") {
+    const row: Button[] = [];
+    if (spec.allow) row.push(btn("許す", ButtonStyle.Success, id("a")));
+    if (spec.deny) row.push(btn("断る", ButtonStyle.Danger, id("d")));
+    return row.length > 0 ? [{ type: ComponentType.ActionRow, components: row }] : [];
+  }
+  const q = spec.question;
+  if (!q) return [];
+  const rows: ActionRow[] = [];
+  if (q.multi) {
+    rows.push({
+      type: ComponentType.ActionRow,
+      components: [{
+        type: ComponentType.StringSelect, custom_id: id("s"), min_values: 1, max_values: q.labels.length, placeholder: "選ぶ（複数可）",
+        options: q.labels.map((l, i) => ({ label: outletLine(l, OPTION_MAX).text, value: String(i) })),
+      }],
+    });
+  } else {
+    for (let i = 0; i < q.labels.length; i += 5) {
+      rows.push({ type: ComponentType.ActionRow, components: q.labels.slice(i, i + 5).map((l, j) => btn(outletLine(l, LABEL_MAX).text, ButtonStyle.Primary, id("o", i + j))) });
+    }
+  }
+  if (q.other) rows.push({ type: ComponentType.ActionRow, components: [btn("その他（自由入力）", ButtonStyle.Secondary, id("x"))] });
+  return rows;
+}
+
+const CUSTOM_ID = /^san:([adosxm]):([a-z0-9]{1,64})(?::(\d{1,2}))?$/;
+
+// 押下を受けない理由（押した人にだけ見える定型文）
+export const REFUSE = {
+  notOwner: "押せるのはオーナーだけです",
+  notCard: "san が出して登録したカードでないので受けません",
+  tampered: "このボタンは受けません（カードと合わない）",
+  changed: "カードの本文が出した時と違うので受けません",
+  dead: "このカードは Server に登録できなかったので押せません。CLI で答えてください",
+  decided: "もう決まっています",
+  notReady: "今は受けられません。CLI で答えてください",
+} as const;
+
+class Disabled extends Error {}
+class Retry extends Error {}
+
+type Press = { row: CardRow; action: string; body: Record<string, unknown> } | { row: CardRow; action: "x" };
+
+export class Cards {
+  readonly #o: CardsOptions;
+  readonly #now: () => number;
+  readonly #ac = new AbortController();
+  readonly #chains = new Map<string, Promise<void>>();   // 承認ごとに順に（出す・書き換えるを重ねない）
+  #stopped = false;
+
+  constructor(o: CardsOptions) {
+    this.#o = o;
+    this.#now = o.now ?? Date.now;
+  }
+
+  stop(): void {
+    this.#stopped = true;
+    this.#ac.abort();
+  }
+
+  get stopped(): boolean {
+    return this.#stopped;
+  }
+
+  // 承認の出来事（SSE の approval。Progress から）
+  onApproval(a: unknown): void {
+    if (this.#stopped || !isView(a)) return;
+    if (a.status === "pending") this.#chain(a.id, () => this.#post(a));
+    else this.#chain(a.id, () => this.#finish(a));
+  }
+
+  // 繋いだ（繋ぎ直した）: 決まっていないカードを確かめ、カードの無い承認待ちに出す（SSE は状態を出し直さない）
+  onHello(): void {
+    if (this.#stopped) return;
+    void this.#catchUp().catch((e: unknown) => this.#o.log(`Discord の口: カードを確かめ直せない（${why(e)}）`));
+  }
+
+  // 終わるまで待つ（テストの台）
+  async idle(): Promise<void> {
+    while (this.#chains.size > 0) await Promise.allSettled([...this.#chains.values()]);
+  }
+
+  #chain(id: string, fn: () => Promise<void>): void {
+    const prev = this.#chains.get(id) ?? Promise.resolve();
+    const next = prev.then(() => (this.#stopped ? undefined : fn())).catch((e: unknown) => {
+      if (e instanceof Disabled) return this.#disable();
+      this.#o.log(`Discord の口: カードを扱えない（${why(e)}）`);
+    });
+    this.#chains.set(id, next);
+    void next.finally(() => {
+      if (this.#chains.get(id) === next) this.#chains.delete(id);
+    });
+  }
+
+  #disable(): void {
+    if (this.#stopped) return;
+    this.#o.log("Discord の口: Server で無効（discord_off）。カードを出さずに止まる");
+    this.stop();
+    this.#o.onDisabled();
+  }
+
+  async #sleep(ms: number): Promise<boolean> {
+    if (this.#stopped) return false;
+    try {
+      await (this.#o.sleep ? this.#o.sleep(ms, this.#ac.signal) : delay(ms, undefined, { signal: this.#ac.signal }));
+    } catch {
+      return false;
+    }
+    return !this.#stopped;
+  }
+
+  async #call<T>(method: string, path: string, body?: Record<string, unknown>): Promise<T> {
+    try {
+      return await this.#o.server.call<T>(method, path, body);
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "discord_off") throw new Disabled();
+      throw e;
+    }
+  }
+
+  async #flag(): Promise<void> {
+    const s = await this.#call<{ discord?: { enabled?: unknown } }>("GET", "/api/status");
+    if (s.discord?.enabled !== true) throw new Disabled();
+  }
+
+  async #view(id: string): Promise<ApprovalView | null> {
+    try {
+      return await this.#call<ApprovalView>("GET", `/api/approvals/${encodeURIComponent(id)}`);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return null;
+      throw e;
+    }
+  }
+
+  async #catchUp(): Promise<void> {
+    const { store } = this.#o;
+    for (const row of store.openCards()) {
+      if (this.#stopped) return;
+      const a = await this.#view(row.approvalId);
+      if (a === null) store.setCardState(row.approvalId, "final");
+      else if (a.status === "pending") {
+        if (row.state === "posting") this.#chain(a.id, () => this.#post(a));
+      } else this.#chain(a.id, () => this.#finish(a));
+    }
+    const inbox = await this.#call<{ waiting?: { approval?: unknown }[] }>("GET", "/api/inbox");
+    for (const n of inbox.waiting ?? []) {
+      const a = n.approval;
+      if (isView(a) && a.status === "pending" && store.card(a.id) === null) this.#chain(a.id, () => this.#post(a));
+    }
+  }
+
+  // ---- 出す ----
+
+  // 分類器が止め続けた理由（Server が承認の前に書いた system の行。同じターンの最後の物）
+  async #reason(a: ApprovalView): Promise<string | null> {
+    if (a.rule !== "classifier") return null;
+    try {
+      const r = await this.#call<{ lines: { turn_id: string | null; kind: string; body: { text?: unknown } }[] }>(
+        "GET", `/api/sessions/${encodeURIComponent(a.session_id)}/lines?limit=100`);
+      const l = [...r.lines].reverse().find((x) => x.kind === "system" && x.turn_id === a.turn_id && typeof x.body?.text === "string" && x.body.text.startsWith(CLASSIFIER_LINE));
+      if (!l) return null;
+      const m = /（理由: ([\s\S]*)）$/.exec(l.body.text as string);
+      return m ? m[1]! : null;
+    } catch (e) {
+      if (e instanceof Disabled) throw e;
+      return null;
+    }
+  }
+
+  async #post(first: ApprovalView): Promise<void> {
+    const { store, places } = this.#o;
+    const until = first.expires_at;
+    for (let n = 0; !this.#stopped; n++) {
+      try {
+        let row = store.card(first.id);
+        if (row && row.state !== "posting") return;   // 出した（2 枚目を出さない）
+        await this.#flag();
+        const a = n === 0 && !row ? first : await this.#view(first.id);
+        if (a === null) return;
+        if (a.status !== "pending") {
+          if (row) await this.#finish(a);
+          return;
+        }
+        if (!row) {
+          const hand = places.hand;
+          if (hand === null || !places.inGuild(hand)) throw new Retry("#右腕 がまだ無い");
+          const s = await this.#call<{ session: SessionView }>("GET", `/api/sessions/${encodeURIComponent(a.session_id)}`);
+          const built = buildCard(a, {
+            project: s.session.project.name, title: s.session.title, reason: await this.#reason(a),
+            ownerId: this.#o.ownerId, strict: this.#o.strictOf(a.turn_id), token: this.#o.token,
+          });
+          const parts: CardPart[] = built.parts.map((text) => ({ text, nonce: randomBytes(12).toString("hex"), id: null }));
+          if (!store.addCard({ approvalId: a.id, sessionId: a.session_id, channelId: hand, parts, inputSha256: a.input_sha256, spec: built.spec })) return;
+          row = store.card(a.id)!;
+        }
+        await this.#send(row);
+        return;
+      } catch (e) {
+        if (e instanceof Disabled) throw e;
+        const retry = e instanceof Retry || e instanceof Unreachable || (e instanceof ApiError && e.status >= 500)
+          || (e instanceof DiscordHttpError && (e.status === 0 || e.status === 429 || e.status >= 500));
+        if (!retry) {
+          this.#o.log(`Discord の口: カードを出せない（${why(e)}）。CLI で答えてください`);
+          const row = store.card(first.id);
+          if (row && row.state === "posting") store.setCardState(first.id, row.messageId === null ? "final" : "dead");
+          return;
+        }
+        if (this.#now() >= until) return;
+        this.#o.log(`Discord の口: カードを出せない（${why(e)}）。待って出し直す`);
+        if (!await this.#sleep(Math.min(RETRY_MAX_MS, (this.#o.retryBaseMs ?? RETRY_BASE_MS) * 2 ** Math.min(n, 10)))) return;
+      }
+    }
+  }
+
+  // 出していない通を出し（同じ nonce）、最後の通を登録する（A26）
+  async #send(row: CardRow): Promise<void> {
+    const { store, rest, server } = this.#o;
+    const parts = row.parts.map((p) => ({ ...p }));
+    const last = parts.length - 1;
+    for (let i = 0; i <= last; i++) {
+      const p = parts[i]!;
+      if (p.id !== null) continue;
+      if (!this.#o.places.inGuild(row.channelId)) throw new Error("#右腕 が設定の guild の置き場でない");
+      const msg = await rest.createMessage(row.channelId, {
+        content: p.text,
+        allowed_mentions: i === 0 ? { parse: [], users: [this.#o.ownerId] } : { parse: [] },   // 鳴らすのはカードの頭のオーナーだけ（§4）
+        flags: MessageFlag.SuppressEmbeds,
+        nonce: p.nonce, enforce_nonce: true,
+        ...(i === last ? { components: componentsOf(row.approvalId, row.spec) } : {}),
+      });
+      p.id = msg.id;
+      store.setCardParts(row.approvalId, parts);
+      if (i === last) {
+        const content = typeof msg.content === "string" ? msg.content : p.text;
+        store.setCardMessage(row.approvalId, msg.id, content, sha256(content));
+      }
+    }
+    const fresh = store.card(row.approvalId)!;
+    if (fresh.messageId === null || fresh.contentSha256 === null) throw new Error("ボタンの付く通の id が無い");
+    try {
+      await server.call("POST", `/api/approvals/${encodeURIComponent(row.approvalId)}/card`, { message_id: fresh.messageId, content_sha256: fresh.contentSha256 });
+      store.setCardState(row.approvalId, "live");
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "discord_off") throw new Disabled();
+      if (e instanceof Unreachable || (e instanceof ApiError && e.status >= 500)) throw e;   // 送り直す（出した通はそのまま）
+      if (e instanceof ApiError && e.code === "already_decided") {
+        const a = await this.#view(row.approvalId);
+        if (a) return this.#finish(a);
+      }
+      // 登録できない（先に登録した物が在る・ほか）: ボタンを外して押せないと書く
+      this.#o.log(`Discord の口: カードを登録できない（${e instanceof ApiError ? e.code : why(e)}）。押せない形にする`);
+      const text = clip2000(`${fresh.content}\n（Server に登録できなかったので押せない。CLI で答えてください）`);
+      await this.#edit(fresh, text).catch(() => undefined);
+      store.setCardState(row.approvalId, "dead", { text, sha256: sha256(text) });
+    }
+  }
+
+  // ---- 決まった: ボタンを外して結果を書く ----
+
+  async #finish(a: ApprovalView): Promise<void> {
+    const { store } = this.#o;
+    const row = store.card(a.id);
+    if (!row || row.state === "final" || a.status === "pending") return;
+    if (row.messageId === null) {
+      store.setCardState(a.id, "final");
+      return;
+    }
+    const base = row.state === "dead" ? row.content.replace(/\n（Server に登録できなかったので押せない。CLI で答えてください）$/, "") : row.content;
+    const text = clip2000(`${base}\n${resultLine(a)}`);
+    for (let n = 0; n < FINISH_TRIES && !this.#stopped; n++) {
+      try {
+        await this.#edit(row, text);
+        store.setCardState(a.id, "final", { text, sha256: sha256(text) });
+        return;
+      } catch (e) {
+        if (e instanceof DiscordHttpError && (e.code === ErrorCode.UnknownMessage || e.code === ErrorCode.UnknownChannel)) {
+          store.setCardState(a.id, "final");   // 消されていた
+          return;
+        }
+        if (!(e instanceof DiscordHttpError && (e.status === 0 || e.status === 429 || e.status >= 500))) {
+          this.#o.log(`Discord の口: カードを書き換えられない（${why(e)}）`);
+          return;
+        }
+        if (!await this.#sleep(Math.min(RETRY_MAX_MS, (this.#o.retryBaseMs ?? RETRY_BASE_MS) * 2 ** n))) return;
+      }
+    }
+  }
+
+  #edit(row: CardRow, content: string): Promise<unknown> {
+    return this.#o.rest.editMessage(row.channelId, row.messageId!, { content, components: [], allowed_mentions: { parse: [] } });
+  }
+
+  // ---- 押下 ----
+
+  // 押下を受けるか（同期。口の DB だけを見る）。受けない時は押した人に返す文
+  check(i: Interaction): Press | string {
+    const d = i.data ?? {};
+    const m = CUSTOM_ID.exec(d.custom_id ?? "");
+    if (!m) return REFUSE.tampered;
+    const [, action, approvalId, nRaw] = m as unknown as [string, string, string, string | undefined];
+    const presser = i.member?.user ?? i.user;
+    if (i.guild_id !== this.#o.guildId || !presser || presser.id !== this.#o.ownerId || presser.bot === true) return REFUSE.notOwner;
+    const msg = i.message;
+    if (!msg || msg.author?.id !== this.#o.botId || (msg.webhook_id !== undefined && msg.webhook_id !== null)) return REFUSE.notCard;
+    const row = this.#o.store.cardByMessage(msg.id);
+    if (!row || i.channel_id !== row.channelId || msg.channel_id !== row.channelId) return REFUSE.notCard;
+    if (row.approvalId !== approvalId) return REFUSE.tampered;
+    if (row.state === "final") return REFUSE.decided;
+    if (row.state !== "live") return row.state === "dead" ? REFUSE.dead : REFUSE.notCard;
+    if (row.contentSha256 === null || sha256(typeof msg.content === "string" ? msg.content : "") !== row.contentSha256) return REFUSE.changed;
+    const spec = row.spec;
+    const q = spec.question;
+    const proof = { actor_user_id: presser.id, message_id: msg.id, input_sha256: row.inputSha256 };
+    const isModal = i.type === InteractionType.ModalSubmit;
+    if (isModal !== (action === "m")) return REFUSE.tampered;
+    switch (action) {
+      case "a":
+        return spec.kind === "permission" && spec.allow && nRaw === undefined ? { row, action, body: { behavior: "allow", ...proof } } : REFUSE.tampered;
+      case "d":
+        return spec.deny && nRaw === undefined ? { row, action, body: { behavior: "deny", ...proof } } : REFUSE.tampered;
+      case "o": {
+        const n = nRaw === undefined ? -1 : Number(nRaw);
+        if (!q || q.multi || n < 0 || n >= q.labels.length) return REFUSE.tampered;
+        return { row, action, body: { behavior: "allow", answers: { [q.text]: q.labels[n]! }, ...proof } };
+      }
+      case "s": {
+        const vs = d.values;
+        if (!q || !q.multi || nRaw !== undefined || !Array.isArray(vs) || vs.length === 0 || new Set(vs).size !== vs.length) return REFUSE.tampered;
+        const idx = vs.map((v) => (/^\d{1,2}$/.test(v) ? Number(v) : -1));
+        if (idx.some((n) => n < 0 || n >= q.labels.length)) return REFUSE.tampered;
+        return { row, action, body: { behavior: "allow", answers: { [q.text]: idx.sort((x, y) => x - y).map((n) => q.labels[n]!) }, ...proof } };
+      }
+      case "x":
+        return q && q.other && nRaw === undefined ? { row, action: "x" } : REFUSE.tampered;
+      case "m": {
+        const v = d.components?.[0]?.components?.[0];
+        const value = v && v.type === ComponentType.TextInput && (v as { custom_id?: string }).custom_id === "answer" ? (v as { value?: unknown }).value : undefined;
+        if (!q || !q.other || nRaw !== undefined || typeof value !== "string" || value.trim() === "" || value.length > ANSWER_MAX) return REFUSE.tampered;
+        return { row, action, body: { behavior: "allow", answers: { [q.text]: value.trim() }, ...proof } };
+      }
+      default:
+        return REFUSE.tampered;
+    }
+  }
+
+  // INTERACTION_CREATE（ボタン・select・modal の送り）。3 秒の内に応える: 受けない物は押した人にだけ見える返事、受ける物は type 6
+  async onInteraction(i: Interaction): Promise<void> {
+    if (i.type !== InteractionType.MessageComponent && i.type !== InteractionType.ModalSubmit) return;
+    if (this.#stopped) return void await this.#respond(i, ephemeral(REFUSE.notReady));
+    const p = this.check(i);
+    if (typeof p === "string") return void await this.#respond(i, ephemeral(p));
+    if (p.action === "x") {
+      const q = p.row.spec.question!;
+      return void await this.#respond(i, {
+        type: CallbackType.Modal,
+        data: {
+          custom_id: `${PREFIX}:m:${p.row.approvalId}`, title: "その他（自由入力）",
+          components: [{ type: ComponentType.ActionRow, components: [{
+            type: ComponentType.TextInput, custom_id: "answer", style: TextInputStyle.Paragraph,
+            label: outletLine(q.text, MODAL_LABEL_MAX).text, required: true, max_length: ANSWER_MAX,
+          }] }],
+        },
+      });
+    }
+    if (!await this.#respond(i, { type: CallbackType.DeferredUpdateMessage })) return;
+    const id = p.row.approvalId;
+    try {
+      const a = await this.#call<ApprovalView>("POST", `/api/approvals/${encodeURIComponent(id)}/decision`, "body" in p ? p.body : {});
+      this.#chain(id, () => this.#finish(a));
+    } catch (e) {
+      if (e instanceof Disabled) {
+        await this.#followup(i, "Discord は止めてあります（san discord on で開ける）。CLI で答えてください");
+        return this.#disable();
+      }
+      if (e instanceof ApiError) {
+        if (e.code === "already_decided") {
+          await this.#followup(i, REFUSE.decided);
+          const a = await this.#view(id).catch(() => null);
+          if (a) this.#chain(id, () => this.#finish(a));
+          return;
+        }
+        this.#o.log(`Discord の口: Server が押下を断った（${e.code}）`);
+        return void await this.#followup(i, `Server が断りました（${e.code}）: ${e.message}`);
+      }
+      this.#o.log(`Discord の口: 押下を Server に届けられない（${why(e)}）`);
+      await this.#followup(i, "Server に届きませんでした。もう一度押すか、CLI で答えてください");
+    }
+  }
+
+  async #respond(i: Interaction, body: InteractionResponse): Promise<boolean> {
+    try {
+      await this.#o.rest.interactionCallback(i.id, i.token, body);
+      return true;
+    } catch (e) {
+      this.#o.log(`Discord の口: 押下に応えられない（${why(e)}）`);
+      return false;
+    }
+  }
+
+  async #followup(i: Interaction, content: string): Promise<void> {
+    await this.#o.rest.followup(i.application_id, i.token, { ...ephemeralBody(content) }).catch((e: unknown) => {
+      this.#o.log(`Discord の口: 押した人に返せない（${why(e)}）`);
+    });
+  }
+}
+
+function ephemeralBody(content: string): MessageBody {
+  return { content: outlet(content).text, flags: MessageFlag.Ephemeral, allowed_mentions: { parse: [] } };
+}
+
+// 押した人にだけ見える返事（type 4・ephemeral）
+export function ephemeral(content: string): InteractionResponse {
+  return { type: CallbackType.ChannelMessageWithSource, data: ephemeralBody(content) };
+}
+
+function clip2000(s: string): string {
+  return len(s) <= 2000 ? s : cut(s, 1990) + " …";
+}
+
+function isView(a: unknown): a is ApprovalView {
+  const v = a as ApprovalView | null;
+  return typeof v === "object" && v !== null && typeof v.id === "string" && typeof v.session_id === "string" && typeof v.status === "string"
+    && typeof v.input_sha256 === "string" && typeof v.expires_at === "number" && (v.kind === "permission" || v.kind === "question");
+}
+
+function why(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}

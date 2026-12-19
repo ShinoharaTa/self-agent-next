@@ -167,7 +167,7 @@ rm ~/.local/bin/san                                # 2 をした時だけ
 
 Server とは別の user unit `self-agent-next-discord.service`。Gateway は 1 本。**同じ Bot のトークンを 2 つのプロセスで繋がない。**
 
-1. 口の設定（トークン）を置く。鍵は `token` だけ。オーナーとサーバーの id はここに置かない（Server の設定。§3.4）。Developer Portal で Bot の MESSAGE CONTENT（特権の intent）を点けておく（無いと close 4014）
+1. 口の設定（トークン）を置く。鍵は `token` だけ。オーナーとサーバーの id はここに置かない（Server の設定。§3.4）。Developer Portal の設定は今は要らない（口の intents は GUILDS だけ。カードの押下は intents 無しで届く）。オーナーの発言を読む D9a で MESSAGE CONTENT（特権の intent）を点ける
 
 ```sh
 cat > ~/.config/self-agent-next/discord.json <<'JSON'
@@ -200,6 +200,7 @@ systemctl --user stop self-agent-next-discord      # 止める（Gateway を閉�
 
 - 口は Server が有効と言う時（`san status --json` の `discord.enabled` が true）だけ繋ぐ。無効なら繋がずに終わり、上げ直さない（終了コード 3）。動いている間に無効にされた時も、次に出す前に気付いて何も出さずに 3 で終わる
 - 進み具合（D6）は Server の設定の `discord.guild_id` と `discord.owner_user_id` が両方在る時だけ出す。category `san`・`#右腕`・プロジェクトの channel・webhook・スレッドは口が作る（在れば使う）。対応表と webhook の token は口の DB `~/.local/share/self-agent-next/discord.sqlite`（0600。Server の置き場の下）に置き、ログに出さない。category・channel が @everyone に見える（VIEW_CHANNEL の deny が無い）と分かったら、進み具合を出さずに止まる（ログに 1 行。権限を直して口を上げ直す）
+- カード（D7）は `#右腕` に Bot の投稿で出る。押せるのはオーナーだけ。危険の印・伏せた所の在る物・長すぎる物は［許す］が無く、`san approve <id> [--danger]` で答える。問いが 2 つ以上の質問は `san answer`
 - トークン・intents の誤り（close 4004・4013・4014 など）と設定の誤りは終了コード 2 で、上げ直さない。`journalctl` を見て直し、`systemctl --user reset-failed self-agent-next-discord` の後に起こす
 - 口を止めても殺しても Server は動いたまま
 - 戻し方: `systemctl --user disable --now self-agent-next-discord` → `rm ~/.config/systemd/user/self-agent-next-discord.service` → `systemctl --user daemon-reload`

@@ -18,14 +18,14 @@ export const Op = {
 } as const;
 export type OpCode = (typeof Op)[keyof typeof Op];
 
-// intents（§0.4・§1.1）: サーバーの channel と、その発言（本文は特権の MESSAGE_CONTENT。Developer Portal で点ける）。
-// DM は受けないので DIRECT_MESSAGES は入れない。押下（INTERACTION_CREATE）は intents が無くても届く。
+// intents（§0.4・§1.1）: 要る物だけ。D7 まではサーバーの channel だけ（押下の INTERACTION_CREATE は intents が無くても届く）。
+// 発言（GUILD_MESSAGES と特権の MESSAGE_CONTENT）は、オーナーの発言を右腕に渡す D9a で足す。DM は受けない。
 export const Intent = {
   Guilds: 1 << 0,
   GuildMessages: 1 << 9,
   MessageContent: 1 << 15,
 } as const;
-export const INTENTS = Intent.Guilds | Intent.GuildMessages | Intent.MessageContent;
+export const INTENTS = Intent.Guilds;
 
 // Gateway の 1 通
 export type GatewayPayload = { op: number; d: unknown; s?: number | null; t?: string | null };
@@ -124,10 +124,12 @@ export type MessageBody = {
   allowed_mentions?: AllowedMentions;
   flags?: number;
 };
+// 投稿の作成（nonce + enforce_nonce で、同じ nonce の送り直しは同じ投稿が返る。D7 のカード）
+export type CreateMessageBody = MessageBody & { nonce?: string; enforce_nonce?: boolean };
 export type WebhookBody = MessageBody & { username?: string; avatar_url?: string; nonce?: string; enforce_nonce?: boolean };
 
 // REST の誤りの code のうち見分ける物
-export const ErrorCode = { UnknownChannel: 10003, UnknownWebhook: 10015 } as const;
+export const ErrorCode = { UnknownChannel: 10003, UnknownMessage: 10008, UnknownWebhook: 10015 } as const;
 
 export type CreateChannelBody = { name: string; type?: number; parent_id?: Snowflake; topic?: string; permission_overwrites?: PermissionOverwrite[] };
 export type StartThreadBody = { name: string; type?: number; auto_archive_duration?: 60 | 1440 | 4320 | 10080 };
@@ -135,13 +137,15 @@ export type Webhook = { id: Snowflake; token?: string; channel_id: Snowflake | n
 
 // ---- 部品（行・ボタン・modal） ----
 
-export const ComponentType = { ActionRow: 1, Button: 2, TextInput: 4 } as const;
+export const ComponentType = { ActionRow: 1, Button: 2, StringSelect: 3, TextInput: 4 } as const;
 export const ButtonStyle = { Primary: 1, Secondary: 2, Success: 3, Danger: 4, Link: 5 } as const;
 export const TextInputStyle = { Short: 1, Paragraph: 2 } as const;
 
 export type Button = { type: 2; style: number; label?: string; custom_id?: string; url?: string; disabled?: boolean };
+export type SelectOption = { label: string; value: string; description?: string };
+export type StringSelect = { type: 3; custom_id: string; options: SelectOption[]; min_values?: number; max_values?: number; placeholder?: string; disabled?: boolean };
 export type TextInput = { type: 4; custom_id: string; style: number; label: string; min_length?: number; max_length?: number; required?: boolean; value?: string; placeholder?: string };
-export type ActionRow = { type: 1; components: (Button | TextInput)[] };
+export type ActionRow = { type: 1; components: (Button | StringSelect | TextInput)[] };
 export type Modal = { custom_id: string; title: string; components: ActionRow[] };
 
 // ---- interaction ----
@@ -158,7 +162,7 @@ export type Interaction = {
   member?: { user: User };
   user?: User;
   message?: Message;
-  data?: { custom_id?: string; component_type?: number; components?: ActionRow[] };
+  data?: { custom_id?: string; component_type?: number; values?: string[]; components?: ActionRow[] };
 };
 
 // 応答の type（§3.3 の 5: 押したら type 6 で即応答）

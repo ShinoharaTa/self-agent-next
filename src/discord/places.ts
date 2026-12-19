@@ -21,8 +21,14 @@ export const CHECK_EVERY_MS = 10 * 60_000;      // 非公開かを確かめ直�
 
 export type PlacesRest = Pick<Rest, "guildChannels" | "guildRoles" | "createChannel" | "channelWebhooks" | "createWebhook" | "startThread">;
 
-// 置き場が非公開でない（@everyone に見える）。出さずに止まる
-export class Unsafe extends Error {}
+// 置き場が非公開でない（@everyone に見える）。出さずに止まる。home は category か #右腕 自身（その時は #右腕 に知らせない）
+export class Unsafe extends Error {
+  readonly home: boolean;
+  constructor(message: string, home: boolean) {
+    super(message);
+    this.home = home;
+  }
+}
 // category の中が上限に達した。そのプロジェクトの channel は作らない
 export class CategoryFull extends Error {}
 
@@ -112,9 +118,9 @@ export class Places {
     return list.find((c) => c.type === type && this.#free(c, key) && channelName(c.name ?? "") === channelName(name) && (parent === null || c.parent_id === parent));
   }
 
-  #mustBeHidden(c: Channel, what: string): void {
+  #mustBeHidden(c: Channel, what: string, home: boolean): void {
     const why = hiddenReason(c, { guildId: this.#o.guildId, botId: this.#o.botId, ownerId: this.#o.ownerId, botRoleId: this.#botRole });
-    if (why !== null) throw new Unsafe(`${what} が非公開と言えない: ${why}。進み具合を出さずに止まる`);
+    if (why !== null) throw new Unsafe(`${what} が非公開と言えない: ${why}。進み具合とカードを出さずに止まる`, home);
     this.#checked.add(c.id);
   }
 
@@ -133,7 +139,7 @@ export class Places {
     const { rest, store, guildId, log } = this.#o;
     const found = this.#find(list, key, type, name, parent);
     if (found) {
-      this.#mustBeHidden(found, what);
+      this.#mustBeHidden(found, what, key === "category" || key === "hand");
       store.setPlace(key, found.id, guildId);
       return found.id;
     }
@@ -175,7 +181,7 @@ export class Places {
         store.forgetChannel(id);
         continue;
       }
-      if (store.placeIn(id, guildId)) this.#mustBeHidden(c, `channel #${c.name ?? id}`);
+      if (store.placeIn(id, guildId)) this.#mustBeHidden(c, `channel #${c.name ?? id}`, false);
     }
   }
 
