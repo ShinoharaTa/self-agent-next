@@ -159,7 +159,7 @@ Claude · N100 [APP]  16:46  結論: … ／ あなたがやる事: … ／ 確�
 ### 3.1 流れ
 | san の判定 | 起きる事 |
 |---|---|
-| カードに残す 5 種（§3.2。K17 で `guard` を足した） | `PreToolUse` で ask → 分類器を通らず `#右腕` のカード【確: D1 Q3】。カードの答えが分類器に勝つ。危険の印は + PIN |
+| カードに残す 5 種（§3.2。K17 で `guard` を足した。#85 で `guard` と `secret` の当たる物を足した） | `PreToolUse` で ask → 分類器を通らず `#右腕` のカード【確: D1 Q3】。カードの答えが分類器に勝つ。危険の印は + PIN |
 | それ以外の全部（今の必ず訊く型の残り・既定で訊く・通す型） | **何も返さず、オートモードに任せる**。cwd の中の読み書きはモードの決まりで通り、ほかは分類器が見る【確: D1 Q2・Q3】 |
 | 分類器が断った | Claude が理由を受けて別の道を探す【確: D1】。進み具合に「分類器が止めた: 理由」と 1 行。カードは出さない |
 | 続けて 3 回断られた | **3 回目から `canUseTool` に来る**（`decisionReasonType:"classifier"`）【確: D1 Q4】→ `#右腕` のカード（「分類器が止め続けた」+ 理由 + 命令の全文）。**今のアダプタは、PreToolUse で pass だった物を同じ入力なら覚えのまま allow で通すので、そのままだと人に訊く場面を黙って通す。`classifier` の理由で来た物はカードにする直しが要る（D5b）**【確: D1】 |
@@ -175,8 +175,8 @@ Claude · N100 [APP]  16:46  結論: … ／ あなたがやる事: … ／ 確�
 | 危険の印（今のまま【確: m1 §5.3・#50】） | 強制 push・再帰の削除・`reset --hard`・`git clean -f`・`DROP`・`sudo`・自動で実行される置き場への書き込み | 要る |
 | `self`（今のまま + 足し） | san の設定・台帳・ソケット・`san approve` の類・自分の待ち受けへの `curl`・`claude mcp add` の類。足し（D5a）: 外す命令（読むだけの命令・`git` の読む副コマンド・`git` `gh` の本文）を除く命令の語・解釈系とシェルの本文・それらへ `|` で流す前の語・WebFetch の URL・MCP の入力に Discord のホスト（下）か、その下位（`ptb.` `canary.` `gateway.` を含む）が在る（読むだけの命令と `git` `gh` の本文は当てない。m1 §5.3 の `self` の行）・`systemd-run`・`systemctl --user` の `start` `enable` `link` `set-property`・`busctl` `dbus-send` `gdbus`（unit 名の偽りと scope の外への道） | — |
 | **`remote_destroy`（新しい型）** | 下の表 | 危険の印も付く物だけ |
-| `guard`（今のまま。K17） | 今の `guard` の型のまま（m1 §5.3）: cwd の中の `.git/hooks`・`.claude/settings*.json` など、後で自動で実行・適用される置き場への書き込み（Write・Edit と、Bash の `>`・`cp` の先）。`git config core.hooksPath …` は今の判定で `guard` に当たらない（D5b で確かめた。分類器行き。直すのは別 PR） | 要らない（危険の印が重なる時だけ） |
-| `secret`（今のまま。K15） | 今の `secret` の型のまま（m1 §5.3【確】）: Read・Grep・Glob の先と Bash の語の先が `~/.ssh` `~/.gnupg` `~/.aws` `~/.config/gh` `~/.claude/.credentials*` `~/.claude.json`・履歴・`/proc`・Server の置き場の下、または名前が `.env` `.env.*` `.envrc` `*.pem` `*.key` `id_*` `.credentials*`。グロブと再帰の読み方も今のまま | 要らない（危険の印が重なる時だけ） |
+| `guard`（今のまま + 足し。K17・#85） | 今の `guard` の型のまま（m1 §5.3）: cwd の中の `.git/hooks`・`.claude/settings*.json` など、後で自動で実行・適用される置き場への書き込み（Write・Edit と、Bash の `>`・`cp` の先）。足し（#85）: 後で走る物を差し替える設定（`git config` と `git -c` の `core.hooksPath` `core.sshCommand` `core.fsmonitor` `core.editor` `core.pager` `credential.helper` `filter.*` `diff.*` `pager.*` `remote.*.url` `url.*.insteadOf` `include.path` などと `!` で始まる `alias.*`・`npm pkg set scripts…`・`npm config set`・前置きの `GIT_CONFIG*` `GIT_SSH_COMMAND` `GIT_EDITOR` `npm_config_*` `YARN_*` など）と、`.gitconfig` `.npmrc` `.yarnrc.yml` `bunfig.toml` `.gitmodules` `.gitattributes` への書き込み。m1 §5.3 の `guard` の行） | 要らない（危険の印が重なる時だけ） |
+| `secret`（今のまま + 足し。K15・#85） | 今の `secret` の型のまま（m1 §5.3【確】）: Read・Grep・Glob の先と Bash の語の先が `~/.ssh` `~/.gnupg` `~/.aws` `~/.config/gh` `~/.claude/.credentials*` `~/.claude.json`・履歴・Claude の会話の記録（`~/.claude/projects` `history.jsonl` `todos` `shell-snapshots` `file-history` `paste-cache` `sessions` `session-env`。`projects/*/memory/` は外す。#85）・`/proc`・Server の置き場の下、または名前が `.env` `.env.*` `.envrc` `*.pem` `*.key` `id_*` `.credentials*`。グロブと再帰の読み方も今のまま | 要らない（危険の印が重なる時だけ） |
 
 Discord のホスト（`self` に当たる物。コードの定数）:
 
