@@ -39,7 +39,9 @@ chmod 600 ~/.config/self-agent-next/config.json
 - `owner_login` が空だと、ブラウザからは全部 403（ソケットの CLI は通る）
 - `public_origin` は 5 の `tailscale serve` の URL と同じにする（Host と Origin の検査に使う。違うと全部 403 `bad_host`）
 - 承認の形は `claude.permission_mode`（既定 `"auto"`。`docs/design/discord.md` §3.5）。`"auto"` は Claude のオートモードで、カードになるのは危険の印・`self`・`remote_destroy`・`secret` と、分類器が止め続けた物・質問だけ。**退き方**（オートモードが使えない・ターンが「オートモードで起きなかった」で失敗する時）: 設定に `"claude": { "permission_mode": "cards" }` を足し（`claude` が在ればその中に足す）、`systemctl --user restart self-agent-next` で上げ直す。今の判定のまま全部カードに戻る。走っているターンには効かない
-- **上げ直す前に確かめる**: `"auto"` では、user（`~/.claude/settings.json`）・プロジェクトの `settings.json` の `permissions.allow` に当たる呼び出しが、分類器もカードも通らずに走りうる。`permissions.allow` を見て、push・マージ・削除・秘密の置き場などの許しを外しておく（`docs/design/discord.md` §3.5）
+- **上げ直す前に確かめる**（`"auto"` の時。`docs/design/discord.md` §3.5）:
+  - user（`~/.claude/settings.json`）・プロジェクトの `.claude/settings.json`・`settings.local.json` の `autoMode.allow` に規則が在ると、ターンが起きない（「autoMode.allow に規則が在る…子を起こさない」で失敗）。分類器を緩める規則なので外す（`"$defaults"` だけなら残してよい）。`autoMode.environment` はそのままでよい
+  - `permissions.allow` のうち Bash・PowerShell の物は分類器に回る（san が `classifyAllShell` を渡す）。ほかの道具（Read・Write・Edit・WebFetch・MCP など）の物は分類器もカードも通らずに走りうるので、秘密の置き場・外への送り・書き込みの許しを外しておく。在ればターンの始めに会話へ「許可の一覧（permissions.allow）に Bash・PowerShell 以外が N 件在る（道具: …）」の行が出る。`permissions.additionalDirectories`・プロジェクト側の `autoMode.environment` も数の行が出る（断らない）
 - 知らせを Discord に送るなら `"webhook_url": "<Discord の Webhook の URL>"` を足す（ログには出ない）
 
 ## 2. `san`（CLI）を入れる

@@ -6,6 +6,8 @@ export type ErrorKind = "quota" | "auth" | "stopped" | "crashed" | "runtime" | "
 export type Usage = { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; modelCalls: number; durationMs: number };
 export type Question = { question: string; header: string; multiSelect: boolean; options: { label: string; description: string }[] };
 export type McpDegraded = "too-big" | "not-json" | "not-file" | "unreadable" | "bad-name" | "bad-shape" | "too-many";   // 前の 4 つは読めずに MCP 無し、後の 3 つは一部を落とした
+// soft_deny が在った（flag 層で既定を残した）・shell 以外の permissions.allow が在った（分類器を飛ばしうる）・additionalDirectories が在った・プロジェクト側の autoMode.environment が在った
+export type AutoSettings = "auto-soft-deny" | "permissions-allow" | "additional-directories" | "auto-environment";
 export type Probe = { signedIn: boolean; expiresAt: number | null };
 export type TurnSpec = {
   turnId: string; sessionId: string; cwd: string; model: string | null; effort: Effort | null;
@@ -30,6 +32,7 @@ export type Event =
   | { type: "question"; requestId: string; questions: Question[] }
   | { type: "quota"; status: "allowed" | "warning" | "rejected"; window: string; resetsAt: number | null; raw: unknown }  // resetsAt は ms。window が無い基盤は ""
   | { type: "notice"; kind: "mcp_degraded"; reason: McpDegraded; count: number }   // MCP の設定を読めずに MCP 無しで起こした（count は 0）・一部を渡さなかった（count は数）。始めの前に出る。名前・値は載せない（#50）
+  | { type: "notice"; kind: "auto_settings"; reason: AutoSettings; count: number; tools: string[]; other: number }   // オートモードの層の知らせ（#85）: 数と道具の名前（other は名前の形に合わない規則の数）。始めの前に出る。規則の文・パス・値は載せない
   | { type: "result"; conversationId: string; usage: Usage }
   | { type: "error"; kind: ErrorKind; message: string; resetsAt?: number | null; raw: unknown; cause?: AutoStop };   // resetsAt は kind=quota のとき（ms）。cause はオートモードで止めた訳
 export type Answer = { requestId: string } & ({ behavior: "allow"; answers?: Record<string, string> } | { behavior: "deny"; message: string });  // answers は question のとき（問いの文 → 答え）
