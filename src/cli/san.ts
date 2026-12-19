@@ -9,6 +9,7 @@ import { approval, approve, answer, deny } from "./commands/approval.ts";
 import { clip, NotFound, UsageError, type Cmd, type Io } from "./commands/common.ts";
 import { device } from "./commands/device.ts";
 import { discord } from "./commands/discord.ts";
+import { pin, readHidden } from "./commands/pin.ts";
 import { ack, inbox } from "./commands/inbox.ts";
 import { project } from "./commands/project.ts";
 import { read } from "./commands/read.ts";
@@ -20,7 +21,7 @@ type Env = Record<string, string | undefined>;
 export const EXIT = { ok: 0, fail: 1, usage: 2, marked: 3, interrupted: 130 } as const;
 
 const COMMANDS: Record<string, (c: Cmd, args: string[]) => Promise<void>> = {
-  status, inbox, ack, project, session, send, read, stop, continue: cont, retry, approval, approve, deny, answer, device, discord, "cache-check": cacheCheck,
+  status, inbox, ack, project, session, send, read, stop, continue: cont, retry, approval, approve, deny, answer, device, discord, pin, "cache-check": cacheCheck,
 };
 
 export const USAGE = [
@@ -40,13 +41,14 @@ export const USAGE = [
   "  answer <id> <答え…>",
   "  device pair|list|revoke <id>",
   "  discord off|on",
+  "  pin set|clear|status|unlock",
   "  cache-check",
   "- で始まる値は --message=-x の形で",
 ].join("\n");
 
 // 印の在る所から使えない命令（承認系・設定系。§5.5 の 5）。
 export function isMarkedCommand(name: string, args: string[]): boolean {
-  if (name === "approve" || name === "deny" || name === "answer" || name === "device" || name === "discord") return true;
+  if (name === "approve" || name === "deny" || name === "answer" || name === "device" || name === "discord" || name === "pin") return true;
   return name === "project" && (args[0] === "add" || args[0] === "set");
 }
 
@@ -59,6 +61,7 @@ export type RunOptions = {
   retryMs?: number;      // read --follow の繋ぎ直しの最初の間（既定 1 秒。失敗のたびに倍、5 回まで）
   timeoutMs?: number;    // 通常の要求の時間切れ（既定 30 秒）
   columns?: number;      // 折り返す幅（TTY の桁数。既定 0 = 折り返さない）
+  readSecret?: (prompt: string) => Promise<string>;   // 端末から字を出さずに読む（san pin set。無ければ set は使い方の誤り）
 };
 
 export async function run(argv: string[], o: RunOptions = {}): Promise<number> {
@@ -113,7 +116,7 @@ export async function run(argv: string[], o: RunOptions = {}): Promise<number> {
   const signal = o.signal ?? new AbortController().signal;
   const client = new Client({ socketPath, signal, ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}), ...(marked ? { turn: env.SAN_TURN } : {}) });
   const color = !json && (o.isTTY ?? false) && !env.NO_COLOR;
-  const cmd: Cmd = { client, io, json, color, signal, retryMs: o.retryMs ?? 1000, width: o.columns ?? 0 };
+  const cmd: Cmd = { client, io, json, color, signal, retryMs: o.retryMs ?? 1000, width: o.columns ?? 0, ...(o.readSecret ? { readSecret: o.readSecret } : {}) };
   try {
     await command(cmd, args);
     return EXIT.ok;
@@ -161,7 +164,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   });
   try {
     const tty = process.stdout.isTTY === true;
-    process.exitCode = await run(argv, { isTTY: tty, signal: ac.signal, ...(tty && process.stdout.columns ? { columns: process.stdout.columns } : {}) });
+    process.exitCode = await run(argv, {
+      isTTY: tty, signal: ac.signal, ...(tty && process.stdout.columns ? { columns: process.stdout.columns } : {}),
+      ...(process.stdin.isTTY ? { readSecret: (prompt: string) => readHidden(prompt, ac.signal) } : {}),
+    });
   } catch (e) {
     process.stderr.write(`san: 内部の誤り: ${e instanceof Error ? e.message : String(e)}\n`);
     process.exitCode = EXIT.fail;

@@ -203,6 +203,7 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
       // 置き場が非公開でない: 進み具合もカードも止める（Gateway は繋いだまま。押下は「今は受けられない」。口を上げ直すと起動の時に確かめ直す）
       onUnsafe: () => cards?.stop(),
       onApproval: (a) => cards?.onApproval(a),
+      onNotice: (n) => cards?.onNotice(n),
       onHello: () => cards?.onHello(),
       ...o.progress,
     });

@@ -1,4 +1,4 @@
-// API の一覧（docs/design/m1-core.md §4.2 の A1〜A30）。段・要求・応答は表のとおり。誤りは {error:{code,message}}。
+// API の一覧（docs/design/m1-core.md §4.2 の A1〜A34）。段・要求・応答は表のとおり。誤りは {error:{code,message}}。
 // 状態を書くのは core（sessions）と approvals。ここは本文の検査と、台帳を応答の形に直すだけ
 // （プロジェクトの名前・許可の組の変更（A8）は core に口が無いので、ここで 1 つのトランザクションで書く）。
 // 入口ごとの可否（docs/design/discord.md §2・§3.4・§6。D2a）は server.ts が Route の hand・door・marked で決める。
@@ -10,6 +10,7 @@ import type { RuleEnv } from "../approvals/rules.ts";
 import type { Config } from "../config.ts";
 import { audit, type Actor } from "../core/audit.ts";
 import { discordEnabled, setDiscordEnabled } from "../core/discord-flag.ts";
+import { checkPin, clearPin, PIN_MAX, pinState, pinStatus, setPin, unlockPin } from "../core/pin.ts";
 import { checkGrant, consumeGrant, endGrant, GRANT_TEXT_MAX, issueGrant, withOriginal } from "../core/grants.ts";
 import { parseDigest, type Digest } from "../core/digest.ts";
 import { ackNotice, type NoticeRow } from "../core/notices.ts";
@@ -46,7 +47,7 @@ export type Req = {
 export type Reply = { status: number; body?: unknown; raw?: { data: Buffer; type: string }; headers?: Record<string, string> } | null;
 
 export type Route = {
-  id: string;                       // A1〜A30
+  id: string;                       // A1〜A34
   method: string;
   path: RegExp;
   level: Level;
@@ -267,7 +268,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
           quotas,
           signin: d.signin(),
           peer_check: d.peerCheck(),   // 要求元の見分けの起動時の自己診断（#50。Linux 以外は skipped）
-          discord: { enabled: discordEnabled(ctx), owner_set: d.config.discord.owner_user_id !== "" },   // 値は出さない
+          discord: { enabled: discordEnabled(ctx), owner_set: d.config.discord.owner_user_id !== "", ...(req.via === "cli" ? { pin: pinState(ctx) } : {}) },   // 値は出さない。pin（unset / set / locked。D8）はソケットの普通のシェル（via=cli）にだけ
           permission_mode: d.config.claude.permission_mode,   // 承認の形（auto / cards。docs/design/discord.md §3.5）
           counts: {
             inbox: count("SELECT COUNT(*) AS n FROM notices WHERE server_id = ? AND handled_at IS NULL"),
@@ -468,15 +469,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
       handle: (req, [id]) => {
         const PROOF = ["actor_user_id", "message_id", "input_sha256"];
         const b = req.body;
-        // via=discord は危険の印の付いた承認を許せない（confirm を受けない。PIN の 2 段は D8 が開ける）。断った事は audit に残す
-        if (req.via === "discord" && b.behavior === "allow") {
-          const row = getApproval(ctx, id!);
-          if (row && row.danger === 1) {
-            audit(ctx, actorOf(req), "approval.refuse_discord", id!, { reasons: ["danger"] });
-            throw new CoreError(403, "discord_danger", "危険の印の付いた承認は Discord から許せない（CLI で san approve <id> --danger）");
-          }
-        }
-        keys(req.body, ["behavior", "answers", "message", ...(req.via === "discord" ? PROOF : ["confirm"])]);
+        keys(req.body, ["behavior", "answers", "message", "confirm", ...(req.via === "discord" ? [...PROOF, "pin"] : [])]);
         // via=discord は押した人・カードの投稿・input のハッシュが必須（discord.md §3.4）。欠け・形違いも gate が 403 にして audit に残す
         let discord: DiscordProof | undefined;
         if (req.via === "discord") {
@@ -485,12 +478,23 @@ export function buildRoutes(d: RouteDeps): Route[] {
         }
         if (b.confirm !== undefined && typeof b.confirm !== "boolean") bad("confirm は真偽値");
         if (b.message !== undefined && (typeof b.message !== "string" || b.message.length > MESSAGE_MAX)) bad(`message は ${MESSAGE_MAX} 字までの文字列`);
+        // PIN（D8。discord.md §6）は via=discord で危険の印の付いた承認を許す時だけ。ほかに付いて来たら 422（値は文に入れない）
+        if (b.pin !== undefined) {
+          const row = getApproval(ctx, id!);
+          if (b.behavior !== "allow" || !row || row.danger !== 1) bad("pin は危険の印の付いた承認を許す時だけ");
+          if (typeof b.pin !== "string" || b.pin.length > PIN_MAX * 2) bad("pin は文字列");
+        }
+        const pin = b.pin as string | undefined;
         const decided = d.gate.decide(id!, {
           behavior: b.behavior as "allow" | "deny",
           ...(b.confirm === undefined ? {} : { confirm: b.confirm as boolean }),
           ...(b.answers === undefined ? {} : { answers: b.answers }),
           ...(b.message === undefined ? {} : { message: b.message as string }),
-        }, { ...actorOf(req), turn: req.turn ?? null, ...(req.origin ? { origin: req.origin } : {}), ...(discord ? { discord } : {}) });   // 印・要求元・Discord の照合は gate が断る（audit に残す）
+        }, {
+          ...actorOf(req), turn: req.turn ?? null, ...(req.origin ? { origin: req.origin } : {}), ...(discord ? { discord } : {}),   // 印・要求元・Discord の照合は gate が断る（audit に残す）
+          // via=discord の危険の印の allow は、3 項目・confirm の後に PIN の照合（未設定・閉じた・無い・違い は 403。違えた数は台帳に残る）
+          ...(req.via === "discord" ? { check: (row: ApprovalRow) => (b.behavior === "allow" && row.danger === 1 ? checkPin(ctx, row.id, pin, actorOf(req)) : null) } : {}),
+        });
         return ok(approvalView(decided));
       },
     },
@@ -530,6 +534,35 @@ export function buildRoutes(d: RouteDeps): Route[] {
         setDiscordEnabled(ctx, enabled, actorOf(req), unknown ? { origin: "unknown" } : {});
         const units = enabled ? { stopped: [], failed: [] } : await d.doors.stop();
         return ok({ enabled, stopped: units.stopped, failed: units.failed });
+      },
+    },
+
+    // PIN（D8。discord.md §6）: 決める・消す・開ける・状態。ソケットの普通のシェルからだけ（turn・discord・hand・分からない → 403。TCP には無い）。
+    // 値は台帳に scrypt の値だけ。応答・audit・誤りの文に値を出さない
+    { id: "A31", method: "GET", path: /^\/api\/pin$/, level: 2, only: "socket", marked: true, handle: () => ok(pinStatus(ctx)) },
+    {
+      id: "A32", method: "POST", path: /^\/api\/pin$/, level: 2, only: "socket", marked: true,
+      handle: (req) => {
+        keys(req.body, ["pin"]);
+        if (typeof req.body.pin !== "string") bad("pin は文字列");
+        setPin(ctx, req.body.pin, actorOf(req));
+        return ok(pinStatus(ctx));
+      },
+    },
+    {
+      id: "A33", method: "DELETE", path: /^\/api\/pin$/, level: 2, only: "socket", marked: true,
+      handle: (req) => {
+        keys(req.body, []);
+        clearPin(ctx, actorOf(req));
+        return ok(pinStatus(ctx));
+      },
+    },
+    {
+      id: "A34", method: "POST", path: /^\/api\/pin\/unlock$/, level: 2, only: "socket", marked: true,
+      handle: (req) => {
+        keys(req.body, []);
+        unlockPin(ctx, actorOf(req));
+        return ok(pinStatus(ctx));
       },
     },
 

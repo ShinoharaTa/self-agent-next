@@ -70,6 +70,7 @@ export type ProgressOptions = {
   onUnsafe?: (why: string) => void;      // 置き場が非公開でないと分かった（出さずに止まった）
   onApproval?: (a: unknown) => void;     // 承認の出来事（カードへ。D7）
   onHello?: () => void;                  // Server の出来事を読み始めた・読み直した（カードの確かめ直し。D7）
+  onNotice?: (n: unknown) => void;       // 知らせの出来事（PIN の知らせを #右腕 へ。D8）
   home?: string;                         // ~ に直すホーム
   now?: () => number;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -360,6 +361,7 @@ export class Progress {
       }
       case "line": return this.#onLine(d as LineData);
       case "approval": return this.#onApproval(d);
+      case "notice": return this.#o.onNotice?.(d);
       case "session": return this.#onSession(d);
       default: return;
     }

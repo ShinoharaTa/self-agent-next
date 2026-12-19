@@ -43,7 +43,9 @@ export type Decision = { behavior: "allow" | "deny"; confirm?: boolean; answers?
 // discord は via=discord の時の必須 3 項目（A18 の本文の actor_user_id・message_id・input_sha256）。
 // 欠けた項目は undefined（gate が 403 にして audit に残す）。
 export type DiscordProof = { actorUserId?: string | undefined; messageId?: string | undefined; inputSha256?: string | undefined };
-export type Decider = Actor & { turn?: string | null; origin?: PeerOrigin; discord?: DiscordProof };
+// check は決める直前（照合・状態・confirm の後。同じトランザクションの中）の足しの検査（D8 の PIN。src/core/pin.ts）。
+// 理由を返せば 403 でその code と文（検査の書き込み = 違えた数などは残る）。
+export type Decider = Actor & { turn?: string | null; origin?: PeerOrigin; discord?: DiscordProof; check?: (row: ApprovalRow) => { code: string; message: string } | null };
 // カードの登録（口がカードを出した直後）。message_id = 投稿の id、content_sha256 = 投稿の本文の SHA-256（16 進）。
 export type Card = { messageId: string; contentSha256: string };
 
@@ -254,6 +256,8 @@ export class ApprovalGate implements Gate {
       if (d.behavior !== "allow" && d.behavior !== "deny") throw new CoreError(422, "invalid_behavior", "behavior は allow か deny");
       if (row.status !== "pending") throw new CoreError(409, "already_decided", "もう決まっている");
       if (d.behavior === "allow" && row.danger && d.confirm !== true) throw new CoreError(409, "confirm_required", "危険な操作は confirm:true が要る");
+      const extra = by.check?.(row);
+      if (extra) return { refused: extra };
       let answer: Answer;
       let stored: unknown;
       if (d.behavior === "deny") {
@@ -280,7 +284,7 @@ export class ApprovalGate implements Gate {
       ctx.emit({ type: "approval", approvalId });
       return { refused: false as const, status, answer };
     });
-    if (out.refused !== false) throw new CoreError(403, out.refused, REFUSED[out.refused]);
+    if (out.refused !== false) throw typeof out.refused === "string" ? new CoreError(403, out.refused, REFUSED[out.refused]) : new CoreError(403, out.refused.code, out.refused.message);
     this.#settle(approvalId, out.status, out.answer);
     return getApproval(ctx, approvalId)!;
   }

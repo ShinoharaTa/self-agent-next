@@ -163,7 +163,7 @@ rm ~/.local/bin/san                                # 2 をした時だけ
 
 ## 10. Discord の口（まだ起こさない）
 
-> **今は入れても起こさない**（`enable` も `start` もしない）。Server の側の有効・無効（`san status --json` の `discord.enabled`・`san discord on|off`）は D2a、進み具合は D6、カードは D7。起こすのは試験 1（`docs/design/discord.md` §7・§8）
+> **今は入れても起こさない**（`enable` も `start` もしない）。Server の側の有効・無効（`san status --json` の `discord.enabled`・`san discord on|off`）は D2a、進み具合は D6、カードは D7、PIN は D8。起こすのは試験 1（`docs/design/discord.md` §7・§8）
 
 Server とは別の user unit `self-agent-next-discord.service`。Gateway は 1 本。**同じ Bot のトークンを 2 つのプロセスで繋がない。**
 
@@ -200,7 +200,22 @@ systemctl --user stop self-agent-next-discord      # 止める（Gateway を閉�
 
 - 口は Server が有効と言う時（`san status --json` の `discord.enabled` が true）だけ繋ぐ。無効なら繋がずに終わり、上げ直さない（終了コード 3）。動いている間に無効にされた時も、次に出す前に気付いて何も出さずに 3 で終わる
 - 進み具合（D6）は Server の設定の `discord.guild_id` と `discord.owner_user_id` が両方在る時だけ出す。category `san`・`#右腕`・プロジェクトの channel・webhook・スレッドは口が作る（在れば使う）。対応表と webhook の token は口の DB `~/.local/share/self-agent-next/discord.sqlite`（0600。Server の置き場の下）に置き、ログに出さない。category・channel が @everyone に見える（VIEW_CHANNEL の deny が無い）と分かったら、進み具合を出さずに止まる（ログに 1 行。権限を直して口を上げ直す）
-- カード（D7）は `#右腕` に Bot の投稿で出る。押せるのはオーナーだけ。危険の印・見せた入力が元と違う物（伏せた・見えない字を除いた・` を替えた）・長すぎる物は［許す］が無く、`san approve <id> [--danger]` で答える。問いが 2 つ以上の質問は `san answer`
+- カード（D7）は `#右腕` に Bot の投稿で出る。押せるのはオーナーだけ。見せた入力が元と違う物（伏せた・見えない字を除いた・` を替えた）・長すぎる物は［許す］が無く、`san approve <id> [--danger]` で答える。問いが 2 つ以上の質問は `san answer`
+- 危険の印（D8）は［許す…（PIN）］が出る（押すと PIN を打つ modal。PIN が未設定・閉じている時は Server が断る）。見えない所・見慣れない字・長い空白が在る時は［断る］だけで、許すのは `san approve <id> --danger`
+4. PIN を決める（D8。オーナーの手作業。SSH の普通のシェルで。Discord・右腕・作業セッションの中からは断られる）
+
+```sh
+san pin set       # 端末から 2 回打つ（字は出ない。引数には取らない = シェルの履歴に残らない）。6 桁以上の数字か 8 字以上
+san pin status    # 未設定 / 決めてある（続けて違えた数）/ 閉じている
+san pin unlock    # 続けて 5 回違えて閉じた時に開ける（san pin set で決め直しても開く）
+san pin clear     # 消す（Discord から危険の印は許せなくなる）
+```
+
+- Server は PIN を台帳（`~/.local/share/self-agent-next/ledger.sqlite`。0600）に scrypt の値だけで持つ。平文はどこにも残らない
+- **PIN の限界**: PIN が守るのは「Discord のアカウントだけを取られた時」。(1) この機械の同じユーザーで口の unit に入れた者は、オーナーが 1 回打てば平文の PIN を見られる (2) 台帳を読めた者は、6 桁の数字なら手元で約 1 日で総当たりできる。**心配なら 8 字以上の英数字にする** (3) 下の modal の欄は伏せ字にならない
+- **Discord の modal に伏せ字の欄は無い**: 打った PIN は画面に見える。人に画面を見られない所で打つ。画面の写し・録画に PIN が入らないようにする。漏れたと思ったら `san pin set` で決め直す
+- 違えるたびに `#右腕` に 1 行（`san inbox` にも出る）。カード 1 枚で 3 回違えるとそのカードは Discord から許せない。続けて 5 回違えると Discord からの危険の許しが閉じ、`#右腕` に 1 行出る。CLI の `san pin unlock` で開ける
+
 - トークン・intents の誤り（close 4004・4013・4014 など）と設定の誤りは終了コード 2 で、上げ直さない。`journalctl` を見て直し、`systemctl --user reset-failed self-agent-next-discord` の後に起こす
 - 口を止めても殺しても Server は動いたまま
 - 戻し方: `systemctl --user disable --now self-agent-next-discord` → `rm ~/.config/systemd/user/self-agent-next-discord.service` → `systemctl --user daemon-reload`

@@ -217,6 +217,14 @@ test("redact: トークン・webhook の URL・interaction の token・Authoriza
   const j = redact(JSON.stringify({ op: 2, d: { token: "some-other-secret-value", intents: 1 } }));
   assert.ok(!j.includes("some-other-secret-value"));
   assert.ok(j.includes(`"token":"${MASK}"`));
+  // PIN（D8）: A18 の本文の pin と、modal の PIN の欄の値（欄の順はどちらでも）。ほかの欄の値は残す
+  const pin = "test-pin-qwxz";
+  const p1 = redact(JSON.stringify({ behavior: "allow", confirm: true, pin }));
+  assert.ok(!p1.includes(pin) && p1.includes(`"pin":"${MASK}"`), p1);
+  const p2 = redact(JSON.stringify({ data: { components: [{ type: 1, components: [{ type: 4, custom_id: "about", value: "keep" }] }, { type: 1, components: [{ type: 4, custom_id: "pin", value: pin }] }] } }));
+  assert.ok(!p2.includes(pin) && p2.includes('"value":"keep"'), p2);
+  const p3 = redact(JSON.stringify([{ value: pin, type: 4, custom_id: "pin" }, { value: "keep", custom_id: "about" }]));
+  assert.ok(!p3.includes(pin) && p3.includes('"value":"keep"'), p3);
 });
 
 test("行き先を変える応答（3xx）は追わずに誤りにする（トークンを別の所へ運ばない）", async () => {
