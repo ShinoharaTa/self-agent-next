@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
-import { FOLLOW_TTL_MS, GRANT_TTL_MS, issueFollow, withOriginal } from "../../src/core/grants.ts";
+import { FOLLOW_MAX_AGE_MS, FOLLOW_TTL_MS, GRANT_TTL_MS, issueFollow, withOriginal } from "../../src/core/grants.ts";
 import { boot, type Running } from "../../src/main.ts";
 import type { PeerOrigin } from "../../src/os/peer.ts";
 import { FakeRuntime } from "../../src/runtime/fake.ts";
@@ -325,17 +325,40 @@ test("続きの札（D9b が出す）: 札で送ったセッションの報告�
   for (const x of acts) for (const t of [g, f.grant, f2.grant]) assert.ok(!`${x.target}${x.detail}`.includes(t));
 });
 
-test("続きの札の期限は、起点の発言から 10 分（【未】の間の一番短い値）", async () => {
-  const s = await start();
-  const ctx = s.app.running.ctx;
+// 報告まで動いたセッション（札で起こして idle まで待つ）
+async function reported(s: S): Promise<{ g: string; sid: string }> {
   const p = await s.app.project();
   const g = await issue(s, "やって");
   const r = await handNew(s, g, p.id, "やって");
   const sid = r.json.session.id as string;
   await idle(s, sid);
-  fakeClockOf(s.app).advance(FOLLOW_TTL_MS - 1);
+  return { g, sid };
+}
+
+test("続きの札の期限は報告から 10 分: 9:59 は通り、10:00 は断る（オーナーの札の 10 分を過ぎた後でも出せる）", async () => {
+  const s = await start();
+  const ctx = s.app.running.ctx;
+  const { sid } = await reported(s);
+  fakeClockOf(s.app).advance(30 * 60_000);
   const f = issueFollow(ctx, sid, { via: "system" })!;
+  assert.equal(f.expires_at, s.app.clock.now() + FOLLOW_TTL_MS);
+  fakeClockOf(s.app).advance(FOLLOW_TTL_MS - 1);
+  assert.equal((await handSend(s, f.grant, sid, "9:59")).status, 200);
+  await idle(s, sid);
+  fakeClockOf(s.app).advance(1);
+  refused(await handSend(s, f.grant, sid, "10:00"), "grant_expired");
+});
+
+test("続きの札は起点の発言から 24 時間まで: 直前に出した札も 24 時間で切れ、直後は出さない", async () => {
+  const s = await start();
+  const ctx = s.app.running.ctx;
+  const { sid } = await reported(s);
+  const issuedAt = (ctx.db.prepare("SELECT created_at FROM grants WHERE kind = 'owner'").get() as { created_at: number }).created_at;
+  fakeClockOf(s.app).advance(issuedAt + FOLLOW_MAX_AGE_MS - 1 - s.app.clock.now());
+  const f = issueFollow(ctx, sid, { via: "system" })!;
+  assert.ok(f, "24 時間の直前は出す");
+  assert.equal(f.expires_at, issuedAt + FOLLOW_MAX_AGE_MS, "期限は 24 時間で頭打ち");
   fakeClockOf(s.app).advance(1);
   refused(await handSend(s, f.grant, sid), "grant_expired");
-  assert.equal(issueFollow(ctx, sid, { via: "system" }), null);
+  assert.equal(issueFollow(ctx, sid, { via: "system" }), null, "直後は出さない");
 });

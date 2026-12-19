@@ -9,8 +9,9 @@ import { CoreError, getProject, getSession, type Ctx } from "./store.ts";
 export const GRANT_TTL_MS = 10 * 60_000;    // 上限 10 分（§2.1）
 export const GRANT_USES = 5;                // 1 枚で 5 回（§2.1）
 export const FOLLOW_USES = 3;               // 報告を起点にした続きの送り（K16）
-// 続きの送りの期限は【未: D9b の前に決める】（§2.1・§9）。決まるまでは一番短い安全な値: 起点のオーナーの発言から 10 分（オーナーの札と同じ）
-export const FOLLOW_TTL_MS = GRANT_TTL_MS;
+// 続きの送りの期限（オーナーの決定「報告から 10 分・最長 24 時間」）: 続きの札は出してから 10 分。起点のオーナーの発言から 24 時間を過ぎたら出さない・使わせない
+export const FOLLOW_TTL_MS = 10 * 60_000;
+export const FOLLOW_MAX_AGE_MS = 24 * 60 * 60_000;
 export const GRANT_TEXT_MAX = 4000;         // 原文（Discord の投稿の上限）
 
 export type GrantAction = "new" | "send" | "continue";
@@ -103,7 +104,7 @@ export function issueGrant(ctx: Ctx, owner: string, input: IssueInput, actor: Ac
 }
 
 // 続きの札を出す（D9b の報告の配りが Server の中から呼ぶ。API は無い）。報告したセッションに最後に送った札（grant_uses）から起点の札を引く。
-// 起点の札（またはその続きの札）で送ったセッションの報告からだけ出す。期限は起点の発言から FOLLOW_TTL_MS。
+// 起点の札（またはその続きの札）で送ったセッションの報告からだけ出す。期限は出してから FOLLOW_TTL_MS（起点の発言から FOLLOW_MAX_AGE_MS まで）。
 // 起点の続きの送りが残っていない・期限を過ぎた・札で送っていないセッションなら出さない（null）。
 export function issueFollow(ctx: Ctx, reportSessionId: string, actor: Actor): { grant: string; expires_at: number } | null {
   const session = getSession(ctx.db, reportSessionId);
@@ -115,8 +116,9 @@ export function issueFollow(ctx: Ctx, reportSessionId: string, actor: Actor): { 
   const owner = used?.kind === "follow" ? getGrant(ctx, used.parent!) : used;
   if (!owner || owner.kind !== "owner") return null;
   const now = ctx.clock.now();
-  const expiresAt = owner.created_at + FOLLOW_TTL_MS;
-  if (now >= expiresAt || (owner.follow_left ?? 0) <= 0) return null;
+  const maxAt = owner.created_at + FOLLOW_MAX_AGE_MS;
+  if (now >= maxAt || (owner.follow_left ?? 0) <= 0) return null;
+  const expiresAt = Math.min(now + FOLLOW_TTL_MS, maxAt);
   const { token, hash } = newToken();
   ctx.tx(() => {
     ctx.db.prepare(
