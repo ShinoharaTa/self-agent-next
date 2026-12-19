@@ -101,10 +101,35 @@ export function resultLine(a: Pick<ApprovalView, "kind" | "status" | "via" | "de
   return `→ ${what}（${who}）${a.decided_at ? ` · <t:${Math.floor(a.decided_at / 1000)}:t>` : ""}`;
 }
 
-// 入力の全文（Bash・Monitor は命令。ほかは JSON）
+// Bash・Monitor の command のほかの鍵: 知っている物（値を出す）と、説明（値は出さない）。ほかの鍵・名前が危なげな鍵は［許す］を出さない
+const KNOWN_EXTRA = new Set(["timeout", "run_in_background"]);
+const RISKY_KEY = /danger|unsafe|sandbox|bypass|skip/i;
+
+// command のほかの指定（囲いの中の command の下に 1 行。鍵と値。値が文字列・数・真偽でなければ JSON）。odd は見慣れない指定が在る
+export function otherSpecs(a: Pick<ApprovalView, "tool" | "input">): { line: string; odd: boolean } {
+  const i = a.input ?? {};
+  if (!((a.tool === "Bash" || a.tool === "Monitor") && typeof i.command === "string")) return { line: "", odd: false };
+  const shown: string[] = [];
+  let odd = false;
+  for (const [k, v] of Object.entries(i)) {
+    if (k === "command") continue;
+    if (k === "description") {
+      shown.push("説明あり");
+      continue;
+    }
+    if (!KNOWN_EXTRA.has(k) || RISKY_KEY.test(k)) odd = true;
+    shown.push(`${k}=${typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(v)}`);
+  }
+  return { line: shown.length > 0 ? `ほかの指定: ${shown.join(" · ")}` : "", odd };
+}
+
+// 入力の全文（Bash・Monitor は命令と、その下にほかの指定の 1 行。ほかは JSON）
 export function inputText(a: Pick<ApprovalView, "tool" | "input">): string {
   const i = a.input ?? {};
-  if ((a.tool === "Bash" || a.tool === "Monitor") && typeof i.command === "string") return i.command;
+  if ((a.tool === "Bash" || a.tool === "Monitor") && typeof i.command === "string") {
+    const o = otherSpecs(a);
+    return o.line === "" ? i.command : `${i.command}\n${o.line}`;
+  }
   return JSON.stringify(i, null, 2);
 }
 
@@ -192,9 +217,11 @@ export function buildCard(a: ApprovalView, c: CardContext): BuiltCard {
   }
   if (body.unfamiliar > 0) notes.push(`見慣れない字が ${body.unfamiliar} 個（似た形の別の字かもしれない）`);
   if (body.blank) notes.push("長い空白の後ろに続きが在る");
+  const odd = otherSpecs(a).odd;
+  if (odd) notes.push(`見慣れない指定が在る（ほかの指定の行）。許すのは CLI で（\`san approve ${a.id}\`）`);
   if (a.danger) notes.push(`危険の印: 2 段目と PIN は次の PR。許すなら CLI で \`san approve ${a.id} --danger\``);
   const foot = [`全 ${len(raw)} 字・${tooLong ? "切った" : "切れ無し"}`, ...notes].join("\n");
-  const spec: CardSpec = { kind: "permission", allow: !a.danger && same, deny: true };
+  const spec: CardSpec = { kind: "permission", allow: !a.danger && same && !odd, deny: true };
   const fence = (t: string): string => `\`\`\`\n${t}\n\`\`\``;
 
   if (tooLong) {

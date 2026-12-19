@@ -512,3 +512,13 @@ test("カードを出せなかった（400）: スレッドと #右腕 に「CLI
   await until(() => handMessages(c).some((m) => m.content === `<@${OWNER_ID}> ${line}`), "#右腕 の 1 行", 10_000);
   assert.equal(registered(c, id), null);
 });
+
+test("Bash のほかの指定（PR #87 の再確認の再現）: カードに出し、見慣れない指定なら許すを出さない", async () => {
+  const c = await setup([[started, { emit: { type: "permission_request", requestId: "r1", tool: "Bash", input: { command: "git push origin main", run_in_background: true, dangerouslyDisableSandbox: true, timeout: 600000 } } }, waitFor("r1")]]);
+  await startThePort(c);
+  await newSession(c, "push");
+  await pendingId(c);
+  const card = await cardOf(c);
+  assert.ok(card.content.includes("ほかの指定: run_in_background=true · dangerouslyDisableSandbox=true · timeout=600000\n```"), card.content);
+  assert.deepEqual(buttons(card).map((b) => b.label), ["断る"]);
+});
