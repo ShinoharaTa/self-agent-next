@@ -32,12 +32,36 @@ export class PortStore {
     if (this.db.isOpen) this.db.close();
   }
 
-  place(key: string): Snowflake | null {
-    return (this.db.prepare("SELECT channel_id FROM places WHERE key = ?").get(key) as { channel_id: string } | undefined)?.channel_id ?? null;
+  // 設定の guild と覚えの guild が違えば、置き場・webhook・スレッドの覚えを全部忘れる（別の guild へ出さない）
+  useGuild(guildId: Snowflake): boolean {
+    const r = this.db.prepare("SELECT value FROM meta WHERE key = 'guild_id'").get() as { value: string } | undefined;
+    if (r?.value === guildId) return false;
+    this.db.exec("DELETE FROM places; DELETE FROM webhooks; DELETE FROM threads;");
+    this.db.prepare("INSERT INTO meta (key, value) VALUES ('guild_id', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(guildId);
+    return r !== undefined;
   }
 
-  setPlace(key: string, channelId: Snowflake): void {
-    this.db.prepare("INSERT INTO places (key, channel_id) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET channel_id = excluded.channel_id").run(key, channelId);
+  // 置き場の channel の id（その guild の物だけ）
+  place(key: string, guildId: Snowflake): Snowflake | null {
+    return (this.db.prepare("SELECT channel_id FROM places WHERE key = ? AND guild_id = ?").get(key, guildId) as { channel_id: string } | undefined)?.channel_id ?? null;
+  }
+
+  // channel がその guild の置き場か
+  placeIn(channelId: Snowflake, guildId: Snowflake): boolean {
+    return this.db.prepare("SELECT 1 FROM places WHERE channel_id = ? AND guild_id = ?").get(channelId, guildId) !== undefined;
+  }
+
+  placeKeyOf(channelId: Snowflake): string | null {
+    return (this.db.prepare("SELECT key FROM places WHERE channel_id = ?").get(channelId) as { key: string } | undefined)?.key ?? null;
+  }
+
+  placeIds(): Snowflake[] {
+    return (this.db.prepare("SELECT channel_id FROM places").all() as { channel_id: string }[]).map((r) => r.channel_id);
+  }
+
+  setPlace(key: string, channelId: Snowflake, guildId: Snowflake): void {
+    this.db.prepare("INSERT INTO places (key, channel_id, guild_id) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET channel_id = excluded.channel_id, guild_id = excluded.guild_id")
+      .run(key, channelId, guildId);
   }
 
   // channel が消えた: その channel を指す置き場・webhook・スレッドを忘れる

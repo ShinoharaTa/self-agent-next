@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { setDiscordEnabled } from "../../src/core/discord-flag.ts";
 import { EXIT, startPort, type Port } from "../../src/discord/main.ts";
-import { CATEGORY_NAME, HAND_NAME, WEBHOOK_NAME } from "../../src/discord/places.ts";
+import { CATEGORY_NAME, HAND_NAME, WEBHOOK_NAME, overwrites } from "../../src/discord/places.ts";
 import { BATCH_LINES, STALE_MS } from "../../src/discord/progress.ts";
 import { PortStore, portDbPath } from "../../src/discord/store.ts";
 import { ChannelType, Permission } from "../../src/discord/types.ts";
@@ -124,7 +124,9 @@ test("置き場が無い時に作る: category san（非公開の上書き）・
     assert.equal(p.webhook, hook.id);
     assert.equal(p.thread, thread.id, "thread_id 付き");
     assert.deepEqual(p.body.allowed_mentions, { parse: [] });
-    assert.equal(p.body.flags, 4096, "鳴らさない");
+    assert.equal(p.body.flags, 4096 | 4, "鳴らさない・URL の先読みをしない");
+    assert.equal(p.body.enforce_nonce, true);
+    assert.match(p.body.nonce, /^[0-9a-f]{24}$/);
     assert.equal(p.body.username, "Claude · N100");
   }
   assert.match(ps[0]!.body.content, /^Server: N100 · プロジェクト: proj\n開始 · 頼んだ人: オーナー（Web） · 原文:「self-agent-next の #50 の残りを直して」/);
@@ -132,7 +134,7 @@ test("置き場が無い時に作る: category san（非公開の上書き）・
   // 口の DB に id と token。ログに token は出ない
   const store = new PortStore(portDbPath(c.app.env.SAN_DATA_DIR!));
   try {
-    assert.equal(store.place("category"), cat.id);
+    assert.equal(store.place("category", GUILD_ID), cat.id);
     assert.equal(store.hook(proj.id)?.token, hook.token);
     assert.equal(store.thread(sid)?.threadId, thread.id);
   } finally {
@@ -144,9 +146,10 @@ test("置き場が無い時に作る: category san（非公開の上書き）・
 test("在る時は使う: category・#右腕・channel・webhook が在れば作らない", async () => {
   const c = await setup([[started, DONE]], {
     before: (fake) => {
-      fake.rest.channels.set("5001", { id: "5001", type: 4, guild_id: GUILD_ID, name: "san", parent_id: null });
-      fake.rest.channels.set("5002", { id: "5002", type: 0, guild_id: GUILD_ID, name: "右腕", parent_id: "5001" });
-      fake.rest.channels.set("5003", { id: "5003", type: 0, guild_id: GUILD_ID, name: "proj", parent_id: "5001" });
+      const ow = overwrites(GUILD_ID, BOT_ID, OWNER_ID);
+      fake.rest.channels.set("5001", { id: "5001", type: 4, guild_id: GUILD_ID, name: "san", parent_id: null, permission_overwrites: ow });
+      fake.rest.channels.set("5002", { id: "5002", type: 0, guild_id: GUILD_ID, name: "右腕", parent_id: "5001", permission_overwrites: ow });
+      fake.rest.channels.set("5003", { id: "5003", type: 0, guild_id: GUILD_ID, name: "proj", parent_id: "5001", permission_overwrites: ow });
       fake.rest.channels.set("5004", { id: "5004", type: 0, guild_id: "99999", name: "proj", parent_id: null });   // 別の guild
       fake.rest.hooks.set("5005", { id: "5005", token: "fake-webhook-secret-old", channel_id: "5003", name: "san" });
     },
@@ -334,4 +337,28 @@ test("上がり直した時、古すぎる出来事（STALE_MS より前）は�
   await until(() => c.logs.filter((l) => l.includes("読み始めた")).length === 2, "2 回目の読み始め", 10_000);
   await new Promise((r) => setTimeout(r, 1000));
   assert.equal(posts(c).length, 0);
+});
+
+test("公開の category（@everyone の VIEW_CHANNEL の deny が無い）なら、出さずに止まる", async () => {
+  const c = await setup([[started, tool(1), DONE]], {
+    before: (fake) => {
+      fake.rest.channels.set("5001", { id: "5001", type: 4, guild_id: GUILD_ID, name: "san", parent_id: null, permission_overwrites: [] });
+    },
+  });
+  await startThePort(c);
+  await until(() => c.logs.some((l) => l.includes("@everyone に見える")), "止まったログ", 10_000);
+  const sid = await newSession(c, "公開の所");
+  await idle(c, sid);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(posts(c).length, 0);
+  assert.equal(created(c, /^\/guilds\/\d+\/channels$/).length, 0, "在る category の中に作らない");
+});
+
+test("分類器が止めた行（auto_denied）も道具の行と一緒に流れる", async () => {
+  const c = await setup([[started, { emit: { type: "auto_denied", callId: "k9", tool: "Bash", summary: "rm -rf /tmp/x", reasonType: "classifier", reason: "頼まれていない削除" } }, DONE]]);
+  await startThePort(c);
+  await homeReady(c);
+  const sid = await newSession(c, "やって");
+  await idle(c, sid);
+  await until(() => contents(c).some((t) => t.includes("分類器が止めた")), "分類器の行", 10_000);
 });

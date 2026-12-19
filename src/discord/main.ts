@@ -193,6 +193,8 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
         disabled.resolve(EXIT.disabled);
         gateway.stop();
       },
+      // 置き場が非公開でない: 進み具合は止める（Gateway は繋いだまま。口を上げ直すと起動の時に確かめ直す）
+      onUnsafe: () => undefined,
       ...o.progress,
     });
     progress.run().catch((e: unknown) => say(`Discord の口: 進み具合が止まった: ${e instanceof Error ? e.message : String(e)}`));

@@ -161,3 +161,38 @@ test("Discord の記法を無害にする: @everyone・@here・<@id>・偽のリ
   assert.ok(long.cut && [...long.text].length <= 100, long.text);
   assert.equal(long.text.split("```").length - 1, 2);
 });
+
+// PR #84 のレビュー: 厳しい設定は例外より先に・比べる式の向きと関数・記法の残り
+test("厳しい設定は例外より先に見る: ${X:-既定値} の既定値・<15 字>・関数の 15 字の引数", () => {
+  const short = ["Sh0rt", "Secret!"].join("");
+  const low15 = "abcdefghijklmno";
+  for (const c of [`API_KEY=\${X:-${short}}`, `TOKEN=<${low15}>`, `API_KEY=getenv(${low15})`]) {
+    const r = outlet(c, { strict: true });
+    assert.ok(r.masked >= 1 && !r.text.includes(short) && !r.text.includes(low15), `${c} → ${r.text}`);
+  }
+  for (const c of ["PASSWORD=<your-password>", "TOKEN=${GITHUB_TOKEN}", "const apiKey = getApiKey();"]) assert.equal(outlet(c, { strict: true }).text, c, c);
+});
+
+test("比べる式の向きと関数: \"値\" === token・strcmp(token, \"値\")・token.equals(\"値\")", () => {
+  const low = rep("abcdefghijkl", 3);
+  for (const c of [`"${low}" === token`, `strcmp(token, "${low}")`, `token.equals("${low}")`, `if (password.equals('${low}'))`]) {
+    const r = outlet(c);
+    assert.ok(!r.text.includes(low), `${c} → ${r.text}`);
+  }
+  assert.equal(outlet('"production" === mode').text, '"production" === mode');
+});
+
+test("記法の残り: 向きを変える字・幅の無い字・制御文字・入れ子と改行のリンク・招待・行頭の記法・隠し・閉じ忘れの `", () => {
+  assert.equal(outlet("a‮b​c\u0007d\u001b[31m").text, "abcd[31m");
+  assert.equal(outlet("@​everyone").text, "＠everyone");
+  assert.equal(outlet("[公[式]](https://evil.test)").text, "公[式]（https://evil.test）");
+  assert.equal(outlet("[公式]\n(https://evil.test)").text, "公式（https://evil.test）");
+  assert.equal(outlet("<https://e.test> と https://e.test/x").text, "<https://e.test> と https://e.test/x", "URL はそのまま（SuppressEmbeds に任せる）");
+  assert.ok(!outlet("https://discord.gg/abc と discord.com/invite/x").text.includes("discord.gg/"));
+  assert.ok(!/discord\.com\/invite/.test(outlet("discord.com/invite/x").text));
+  assert.equal(outlet(">>> 引用\n# 見出し\n-# 小さい").text, "＞＞＞ 引用\n＃ 見出し\n-＃ 小さい");
+  assert.equal(outlet("||隠し||").text, "｜｜隠し｜｜");
+  assert.ok(!outlet("<t:1700000000:R> <#123>").text.includes("<t:"));
+  assert.equal(outlet("`閉じ忘れ").text, "`閉じ忘れ`");
+  assert.equal(outlet("a\tb\nc").text, "a\tb\nc", "改行とタブは残す");
+});

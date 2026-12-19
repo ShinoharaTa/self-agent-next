@@ -190,7 +190,7 @@ export class FakeGateway {
   }
 }
 
-export type RestRecord = { method: string; path: string; query: URLSearchParams; headers: IncomingMessage["headers"]; body: any; at: number; status?: number };
+export type RestRecord = { method: string; path: string; query: URLSearchParams; headers: IncomingMessage["headers"]; body: any; at: number; status?: number; dup?: boolean };
 export type RestReply = { status: number; body?: unknown; headers?: Record<string, string> };
 type Rule = { match: (r: RestRecord) => boolean; reply: RestReply | ((r: RestRecord) => RestReply); times: number };
 
@@ -205,6 +205,7 @@ export class FakeRest {
   readonly channels = new Map<string, FakeChannel>();   // guild の channel とスレッド
   readonly hooks = new Map<string, FakeHook>();
   readonly gone = new Set<string>();                    // 消した channel・スレッド・webhook の id
+  readonly #nonces = new Map<string, unknown>();        // webhook の実行の nonce → 返した投稿（enforce_nonce の時は同じ物を返し、出さない）
 
   // 作った物を消す（Discord の側で消された）
   remove(id: string): void {
@@ -216,7 +217,7 @@ export class FakeRest {
 
   // webhook の実行で出た投稿（通った物だけ。thread_id と本文）
   posts(): { webhook: string; thread: string | null; body: any; at: number }[] {
-    return this.requests.filter((r) => r.method === "POST" && /^\/api\/v10\/webhooks\/\w+\/[\w-]+$/.test(r.path) && (r.status === 200 || r.status === 204))
+    return this.requests.filter((r) => r.method === "POST" && /^\/api\/v10\/webhooks\/\w+\/[\w-]+$/.test(r.path) && (r.status === 200 || r.status === 204) && r.dup !== true)
       .map((r) => ({ webhook: r.path.split("/")[4]!, thread: r.query.get("thread_id"), body: r.body, at: r.at }));
   }
   gatewayUrl = "";
@@ -280,7 +281,14 @@ export class FakeRest {
       const thread = r.query.get("thread_id");
       if (thread !== null && this.gone.has(thread)) return unknownChannel;
       if (r.query.get("wait") !== "true") return { status: 204 };
-      return { status: 200, body: { id: this.#nextId(), channel_id: r.query.get("thread_id") ?? "20", content: r.body?.content ?? "", webhook_id: m[1], author: { id: m[1], username: r.body?.username ?? "hook" } } };
+      const nonce = typeof r.body?.nonce === "string" && r.body?.enforce_nonce === true ? `${m[1]}:${r.body.nonce}` : null;
+      if (nonce !== null && this.#nonces.has(nonce)) {
+        r.dup = true;
+        return { status: 200, body: this.#nonces.get(nonce) };
+      }
+      const reply = { status: 200, body: { id: this.#nextId(), channel_id: r.query.get("thread_id") ?? "20", content: r.body?.content ?? "", webhook_id: m[1], author: { id: m[1], username: r.body?.username ?? "hook" } } };
+      if (nonce !== null) this.#nonces.set(nonce, reply.body);
+      return reply;
     }
     if (/^\/interactions\/\w+\/[\w-]+\/callback$/.test(p) && r.method === "POST") return { status: 204 };
     return { status: 404, body: { code: 0, message: "404: Not Found" } };

@@ -121,7 +121,7 @@ export type MessageBody = {
   allowed_mentions?: AllowedMentions;
   flags?: number;
 };
-export type WebhookBody = MessageBody & { username?: string; avatar_url?: string };
+export type WebhookBody = MessageBody & { username?: string; avatar_url?: string; nonce?: string; enforce_nonce?: boolean };
 
 // REST の誤りの code のうち見分ける物
 export const ErrorCode = { UnknownChannel: 10003, UnknownWebhook: 10015 } as const;

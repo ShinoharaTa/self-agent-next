@@ -77,14 +77,21 @@ function keyish(name: string, before: string): boolean {
 }
 
 // 値が秘密でない形か（数字だけ・真偽・null の類・8 字未満の小文字の語・小文字の識別子の並び・関数の呼び出し・見本・参照）。
-// 英数字の 16 字以上の連なりが在れば、見本・関数・参照の形でも秘密とみる（例外を使って秘密を通さない）。厳しい設定では短い語も秘密とみる
+// 英数字の 16 字以上（厳しい設定では 12 字以上）の連なりが在れば、見本・関数・参照の形でも秘密とみる（例外を使って秘密を通さない）。
+// 厳しい設定では、例外より先に中身を見る: 短い語の例外を使わない・${X:-既定値} は既定値を値として見る
 const LONG_ALNUM = /[A-Za-z0-9]{16,}/;
+const LONG_ALNUM_STRICT = /[A-Za-z0-9]{12,}/;
+const DEFAULTED = /^\$\{[A-Za-z_]\w*:?[-=?+](.*?)\}?$/;
 function harmless(raw: string, name: string, strict: boolean): boolean {
   const v = raw.replace(/^\\?["']|\\?["']$/g, "");
   if (v === "" || v.includes(MASK) || /^\*+$/.test(v)) return true;
   if (/^-?\d+(?:\.\d+)?$/.test(v)) return !NUMERIC_KEYS.has(nameWords(name).at(-1) ?? "");
   if (/^(?:true|false|null|none|nil|undefined|yes|no|on|off)$/i.test(v)) return true;
-  if (LONG_ALNUM.test(v)) return false;
+  if ((strict ? LONG_ALNUM_STRICT : LONG_ALNUM).test(v)) return false;
+  if (strict) {
+    const d = DEFAULTED.exec(v);
+    if (d) return d[1] === "" || harmless(d[1]!, name, strict);
+  }
   if (v.startsWith("$") || v.startsWith("<")) return true;
   if (!strict && /^[a-z]{1,7}$/.test(v)) return true;
   if (/^[a-z]+(?:[_.][a-z]+)+$/.test(v)) return true;
@@ -149,30 +156,68 @@ function replaceKv(t: string, masked: () => string, strict: boolean): string {
   return out + t.slice(last);
 }
 
-// 比べる式（token === "値"・password == '値'・!==・!=）の右の文字列。名前が秘密らしく、値が秘密でない形でなければ伏せる
+// 比べる式（token === "値"・password == '値'・!==・!=・"値" === token・strcmp(token, "値")・token.equals("値")）の文字列。
+// 名前が秘密らしく、値が秘密でない形でなければ伏せる
 const COMPARE = /(?<![\w.])([A-Za-z_][\w.]*)(\s*)(===?|!==?)(\s*)(["'])([^"'\n]*)\5/g;
+const COMPARE_REV = /(["'])([^"'\n]*)\1(\s*)(===?|!==?)(\s*)([A-Za-z_][\w.]*)(?![\w(])/g;
+const COMPARE_CALL = /\b(\w*cmp|compare|equals|equalsIgnoreCase)(\s*\(\s*)([A-Za-z_][\w.]*)(\s*,\s*)(["'])([^"'\n]*)\5/g;
+const COMPARE_METHOD = /(?<![\w.])([A-Za-z_][\w.]*)\.(equals|equalsIgnoreCase|compareTo|startsWith)(\s*\(\s*)(["'])([^"'\n]*)\4/g;
 function replaceCompare(t: string, masked: () => string, strict: boolean): string {
-  return t.replace(COMPARE, (m, k: string, s1: string, op: string, s2: string, q: string, v: string) => {
+  const secretOf = (k: string, v: string): boolean => {
     const name = k.split(".").at(-1) ?? k;
-    if (!keyish(name, "") || harmless(v, name, strict)) return m;
-    return `${k}${s1}${op}${s2}${q}${masked()}${q}`;
-  });
+    return keyish(name, "") && !harmless(v, name, strict);
+  };
+  return t
+    .replace(COMPARE, (m, k: string, s1: string, op: string, s2: string, q: string, v: string) =>
+      secretOf(k, v) ? `${k}${s1}${op}${s2}${q}${masked()}${q}` : m)
+    .replace(COMPARE_REV, (m, q: string, v: string, s1: string, op: string, s2: string, k: string) =>
+      secretOf(k, v) ? `${q}${masked()}${q}${s1}${op}${s2}${k}` : m)
+    .replace(COMPARE_CALL, (m, f: string, open: string, k: string, comma: string, q: string, v: string) =>
+      secretOf(k, v) ? `${f}${open}${k}${comma}${q}${masked()}${q}` : m)
+    .replace(COMPARE_METHOD, (m, k: string, f: string, open: string, q: string, v: string) =>
+      secretOf(k, v) ? `${k}.${f}${open}${q}${masked()}${q}` : m);
 }
 
-// Discord の記法を無害にする（§5・D6）。allowed_mentions は空で送るので鳴りはしないが、見た目でも出さない。
-// - @everyone・@here は全角の ＠ に、<@id>・<@!id>・<@&id>・<#id> は全角の ＜ に
-// - [文](URL) の偽のリンクは「文（URL）」にして、行き先を見せる
+// Discord の記法を無害にする（§5・D6）。allowed_mentions は空・SuppressEmbeds で送るので鳴りも先読みもしないが、見た目でも出さない。
+// - 向きを変える字（U+202A〜202E・U+2066〜2069）・幅の無い字（U+200B〜200D・U+2060・U+FEFF）・改行とタブのほかの制御文字は除く（最初に。検査も効くように）
+// - @everyone・@here は全角の ＠ に。<@id>・<#id>・</cmd:id>・<:emoji:id>・<t:…>・<id:…> は全角の ＜ に
+// - [文](URL) の偽のリンク（入れ子の [ ]・改行を挟む形も）は「文（URL）」にして行き先を見せる。<https://…> と裸の URL はそのまま（SuppressEmbeds）
+// - 招待（discord.gg/・discord.com/invite/）は . を全角に。行頭の >>>・#・-# と ||（隠し）は全角に。閉じ忘れの ``` と ` は末尾で閉じる
+const INVISIBLE = /[\u202a-\u202e\u2066-\u2069\u200b-\u200d\u2060\ufeff]|[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 const MENTION_ALL = /@(everyone|here)\b/gi;
-const MENTION_ID = /<(@[!&]?|#)(\d+)>/g;
-const MASKED_LINK = /\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"\n]*")?\s*\)/g;
+const MENTION_ID = /<(@[!&]?\d+|#\d+|\/[^>\s]+:\d+|a?:\w+:\d+|t:-?\d+(?::[tTdDfFR])?|id:\w+)>/g;
+const MASKED_LINK = /\[((?:[^[\]]|\[[^[\]]*\])*)\]\s*\(\s*<?([^()\s>]*(?:\([^()\s]*\)[^()\s>]*)*)>?(?:\s+"[^"]*")?\s*\)/g;
+const INVITE = /\b(discord(?:app)?)\.(gg\/|com\/invite\/)/gi;
+const LINE_HEAD = /^([ \t]*)(>>>|-#|#{1,3})(?=\s)/gm;
+export function stripInvisible(t: string): string {
+  return t.replace(INVISIBLE, "");
+}
 function defuse(t: string): string {
-  return t.replace(MASKED_LINK, (_m, text: string, url: string) => `${text}（${url}）`)
-    .replace(MENTION_ALL, "＠$1").replace(MENTION_ID, "＜$1$2>");
+  return t.replace(MASKED_LINK, (_m, text: string, url: string) => `${text.replace(/\s+/g, " ")}（${url}）`)
+    .replace(MENTION_ALL, "＠$1").replace(MENTION_ID, "＜$1>")
+    .replace(INVITE, "$1．$2")
+    .replace(LINE_HEAD, (_m, sp: string, mark: string) => sp + mark.replace(/>/g, "＞").replace(/#/g, "＃"))
+    .replace(/\|\|/g, "｜｜");
 }
 
 const FENCE = "```";
 function fences(t: string): number {
   return t.split(FENCE).length - 1;
+}
+// 閉じ忘れの ``` は改行の後に、``` の外の ` の閉じ忘れは末尾に足す
+function closeCode(s: string): string {
+  if (fences(s) % 2 === 1) return `${s}\n${FENCE}`;
+  const ticks = (s.split(FENCE).join("").match(/`/g) ?? []).length;
+  return ticks % 2 === 1 ? `${s}\`` : s;
+}
+
+// 1 行の名前（スレッドの題・channel の名前・webhook の username）の出口: 改行・``` ・記法の字を落とし、上限で切る。空なら「(無題)」
+export function outletLine(input: string, max: number): { text: string; masked: number } {
+  const r = outlet(stripInvisible(input).replace(/[\r\n\t]+/g, " ").replace(/`+/g, ""), { max: Number.MAX_SAFE_INTEGER });
+  const body = r.masked > 0 ? r.text.slice(0, r.text.lastIndexOf("\n（伏せた")) : r.text;
+  const one = body.replace(/[|`]/g, "").replace(/\s+/g, " ").trim();
+  const text = [...one].slice(0, max).join("").trim();
+  return { text: text === "" ? "(無題)" : text, masked: r.masked };
 }
 
 export function outlet(input: string, opts: OutletOptions = {}): OutletResult {
@@ -182,7 +227,7 @@ export function outlet(input: string, opts: OutletOptions = {}): OutletResult {
     n++;
     return MASK;
   };
-  let t = input;
+  let t = stripInvisible(input);
   // 渡された値は最初に（8 字未満は普通の語を伏せるので使わない）
   for (const v of opts.secrets ?? []) {
     if (v.length < 8) continue;
@@ -224,7 +269,7 @@ export function outlet(input: string, opts: OutletOptions = {}): OutletResult {
   const foot = n > 0 ? `\n（伏せた ${n} か所）` : "";
   let cut = false;
   // 閉じ忘れの ``` は末尾で閉じる（切った後に数え直す。閉じの分を空けて切る）
-  const close = (s: string): string => (fences(s) % 2 === 1 ? `${s}\n${FENCE}` : s);
+  const close = closeCode;
   if ([...close(t)].length + [...foot].length > max) {
     const mark = `…［切った・全 ${[...t].length} 字］`;
     t = [...t].slice(0, Math.max(0, max - [...foot].length - [...mark].length - FENCE.length - 1)).join("") + mark;

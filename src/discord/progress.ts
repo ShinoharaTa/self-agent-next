@@ -3,27 +3,35 @@
 // セッションが始まったら、プロジェクトの channel に Bot がスレッドを作り、以後は webhook が thread_id で足す（編集しない・足すだけ）。
 // - 流す物: 開始（頼んだ人・原文）／道具と system の行（分類器が止めた・MCP 無し・許した / 断った・誤り・中断・枠待ち）を BATCH_MS ごとに
 //   1 通（BATCH_LINES 行まで・「ほか N 件」）／承認待ちの 1 行／終わり（要約 + 機械の控え。秘密を読んだターンは §3.2 の 1 行を頭に）
-// - 流さない物: 返事の途中の文（assistant の行）・道具の出力・ファイルの中身
-// - 出す文は全部、出口の関数（src/outlet）を通す。秘密を読んだかもしれないターンは厳しい設定。allowed_mentions は空・鳴らさない
-// - 落ちても進む: Discord が落ちている・429・5xx は待って送り直す（POST_TRIES 回まで）。webhook が消えた（10015）・channel やスレッドが
-//   消えた（10003）は口の DB から忘れて作り直す。送れない物は OUTBOX_MAX 件まで溜め、超えたら古い物から捨てる。Server は口を待たない
+// - 流さない物: 返事の途中の文（assistant の行）・道具の出力・ファイルの中身。道具の行は道具の名前と、Bash は命令の頭（here-doc の中身は
+//   出さない）・Read / Write / Edit はパス・WebFetch は URL の origin と道だけ（toolLine）。ホームのパスは ~ に
+// - 出す文は全部、出口の関数（src/outlet）を通す。厳しい設定か・頼んだ人は、投稿のターンの覚えで引く（送る時の今のターンでなく）。
+//   allowed_mentions は空・鳴らさない・URL の先読みをしない
+// - 落ちても進む: Discord が落ちている・429・5xx は待って送り直す。途中の行は POST_TRIES 回まで、終わりと誤りの知らせは HOLD_MS まで持つ。
+//   捨てた数は、戻った時に 1 通だけ知らせる。webhook の実行には nonce を付けて重なりを減らす。webhook が消えた（10015）・channel や
+//   スレッドが消えた（10003）は口の DB から忘れて作り直す。溜めるのは OUTBOX_MAX 通まで。Server は口を待たない
+// - 置き場が @everyone に見える（Unsafe）と分かったら、出さずに止まる（起動・使い始め・CHECK_EVERY_MS ごとに確かめる）
 // - どこまで出したか: 出し終えた（か捨てた）行の seq を口の DB に覚え、上がり直したら Last-Event-ID で続きから。STALE_MS より古い行は出さない
 // - 旗: 送る前に毎回 A3 を見て、Server で無効（discord_off）なら何も出さずに止まる
+import { randomBytes } from "node:crypto";
+import { homedir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { ApiError, Unreachable, type Frame } from "../cli/client.ts";
 import { digestStats, type Digest } from "../core/digest.ts";
-import { outlet } from "../outlet/outlet.ts";
-import { Places, type PlacesRest } from "./places.ts";
+import { outlet, outletLine } from "../outlet/outlet.ts";
+import { CategoryFull, CHECK_EVERY_MS, Places, Unsafe, type PlacesRest } from "./places.ts";
 import { DiscordHttpError, type Rest } from "./rest.ts";
 import type { PortStore } from "./store.ts";
 import { ErrorCode, MessageFlag, type Snowflake } from "./types.ts";
 
 export const BATCH_MS = 30_000;         // 道具の要約をまとめる間隔（§1.1）
 export const BATCH_LINES = 15;          // 1 通の行の上限（§4）。超えた分は「ほか N 件」
-export const LINE_MAX = 200;            // 1 行の字数の上限（道具の要約・system の行）
+export const LINE_MAX = 200;            // 1 行の字数の上限（system の行）
+export const COMMAND_MAX = 120;         // Bash の命令の頭の字数
 export const ORIGINAL_MAX = 1500;       // 開始の行の原文の字数の上限（1 通に収める）
 export const OUTBOX_MAX = 200;          // 送れずに溜める投稿の上限。超えたら古い物から捨てる
-export const POST_TRIES = 5;            // 1 通を送る試しの上限。超えたら捨てる
+export const POST_TRIES = 5;            // 途中の行の 1 通を送る試しの上限。超えたら捨てる
+export const HOLD_MS = 10 * 60_000;     // 終わりと誤りの知らせを送り直し続ける長さ
 export const RETRY_BASE_MS = 2_000;     // 送り直しの待ち（倍々・上限 RETRY_MAX_MS）
 export const RETRY_MAX_MS = 60_000;
 export const STALE_MS = 10 * 60_000;    // 上がり直した時、これより古い出来事は出さない
@@ -34,12 +42,15 @@ export const SSE_RETRY_MAX_MS = 30_000;
 // remote_destroy・self・secret を先にするので、secret が在ればこのどれか。伏せる側に倒す）
 export const STRICT_RULES = new Set(["secret", "self", "remote_destroy"]);
 const LIVE = new Set(["queued", "running", "waiting_approval"]);
+// 誤り・中断・止めた・枠待ちの system の行（HOLD_MS まで持つ知らせ）
+const ALERT = /^(失敗（|Server の再起動で中断|止めました|利用枠の上限)/;
+const PATH_TOOLS = new Set(["Read", "Write", "Edit", "MultiEdit", "NotebookEdit"]);
 
 export type ServerApi = {
   call<T = any>(method: string, path: string, body?: Record<string, unknown>): Promise<T>;
   events(lastEventId: string | undefined, onFrame: (f: Frame) => void, signal?: AbortSignal): Promise<void>;
 };
-export type ProgressRest = PlacesRest & Pick<Rest, "executeWebhook">;
+export type ProgressRest = PlacesRest & Pick<Rest, "executeWebhook" | "createMessage">;
 
 export type ProgressOptions = {
   server: ServerApi;
@@ -51,11 +62,14 @@ export type ProgressOptions = {
   token: string;                         // 出口で必ず伏せる（Bot のトークン）
   log: (line: string) => void;
   onDisabled: () => void;                // Server で無効と分かった
+  onUnsafe?: (why: string) => void;      // 置き場が非公開でないと分かった（出さずに止まった）
+  home?: string;                         // ~ に直すホーム
   now?: () => number;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   batchMs?: number;
   retryBaseMs?: number;
   sseRetryBaseMs?: number;
+  checkEveryMs?: number;
 };
 
 type SessionView = { id: string; title: string; project: { id: string; name: string }; server: { id: string; name: string } };
@@ -64,15 +78,19 @@ type LineData = { session_id: string; seq: number; turn_id: string | null; kind:
 
 type Job = {
   sessionId: string;
+  turnId: string | null;                 // この投稿のターン（厳しい設定・頼んだ人はこのターンの覚えで引く）
   seqs: number[];                        // 出し終えたら済みにする行
   key?: string;                          // 行に結び付かない投稿の印（posted）
   build: (s: SessionView, turn: TurnView | null) => string | null;   // 出す文（出口の前）。null は出さない
-  strict: () => boolean;
-  turnId?: string;                       // 開始の投稿: 今のターンを口の DB に書く
+  hold: boolean;                         // 終わり・誤りの知らせ（HOLD_MS まで持つ）
+  start: boolean;                        // 開始の投稿（今のターンを口の DB に書く）
+  nonce: string;                         // 送り直しで重ならないように（webhook の実行）
+  firstAt: number;
   tries: number;
 };
 
-type Live = { turnId: string | null; strict: boolean; lines: string[]; seqs: number[]; timer: ReturnType<typeof setTimeout> | null };
+type Live = { turnId: string | null; batchTurn: string | null; lines: string[]; seqs: number[]; hold: boolean; timer: ReturnType<typeof setTimeout> | null };
+type TurnMemo = { strict: boolean; via?: string; origin?: string };
 
 class Disabled extends Error {}
 
@@ -102,15 +120,38 @@ export function originalText(text: string, via: string | undefined): string {
   return text;
 }
 
-function startText(text: string, turn: TurnView | null): string {
-  const original = [...originalText(text, turn?.via)].slice(0, ORIGINAL_MAX).join("");
-  return `開始 · 頼んだ人: ${requester(turn)} · 原文:「${original}」`;
+// ホームのパスを ~ に（利用者の名前を出さない）
+export function tildeHome(s: string, home: string = homedir()): string {
+  let out = home && home !== "/" ? s.split(home).join("~") : s;
+  out = out.replace(/\/home\/[^/\s"'`]+/g, "~").replace(/\/Users\/[^/\s"'`]+/g, "~");
+  return out;
 }
 
-function toolLine(b: { name?: unknown; summary?: unknown; ok?: unknown }): string {
-  const name = typeof b.name === "string" ? b.name : "道具";
-  const summary = typeof b.summary === "string" ? b.summary : "";
-  return clip(`${name}${summary ? ` ${summary}` : ""}${b.ok === false ? "（失敗）" : ""}`, LINE_MAX);
+// 道具の 1 行（§4「道具の出力・ファイルの中身は流さない」）。道具の名前 + Bash は命令の頭・Read / Write / Edit はパス・WebFetch は
+// URL の origin と道。ほか（MCP・Grep など）は名前だけ。要約は Server が空白を詰めた 1 行なので、here-doc の印より後ろは落とす
+export function toolLine(b: { name?: unknown; summary?: unknown; ok?: unknown }, home?: string): string {
+  const name = typeof b.name === "string" && b.name !== "" ? b.name : "道具";
+  const summary = typeof b.summary === "string" ? b.summary.split(/\r?\n/)[0]!.trim() : "";
+  let detail = "";
+  if (name === "Bash") {
+    const here = /<<-?\s*(['"]?)[A-Za-z_]\w*\1/.exec(summary);
+    detail = clip(here ? summary.slice(0, here.index + here[0].length) + " …" : summary, COMMAND_MAX);
+  } else if (PATH_TOOLS.has(name)) {
+    detail = clip(summary, LINE_MAX);
+  } else if (name === "WebFetch") {
+    try {
+      const u = new URL(summary);
+      detail = `${u.origin}${u.pathname}`;
+    } catch {
+      detail = "";
+    }
+  }
+  return clip(tildeHome(`${name}${detail ? ` ${detail}` : ""}${b.ok === false ? "（失敗）" : ""}`, home), LINE_MAX + 40);
+}
+
+// system の行（誤りの文など）: 1 行目だけ・ホームは ~
+function systemLine(text: string, home?: string): string {
+  return clip(tildeHome(text.split(/\r?\n/)[0]!, home), LINE_MAX);
 }
 
 // 終わりの 1 通（§1.1 の「基盤の返事」・§3.2 の (1)）
@@ -125,6 +166,7 @@ export class Progress {
   readonly #now: () => number;
   readonly #ac = new AbortController();
   readonly #live = new Map<string, Live>();
+  readonly #turns = new Map<string, TurnMemo>();   // ターンの覚え（厳しい設定・頼んだ人）
   readonly #queue: Job[] = [];
   readonly #pending = new Set<number>();   // 受けて、まだ出し終えていない行の seq
   #serverId: string | null = null;
@@ -132,7 +174,8 @@ export class Progress {
   #cursor: number | null = null;           // 出し終えた所（この seq 以下は全部済み）
   #pumping = false;
   #stopped = false;
-  #wake: (() => void) | null = null;
+  #lost = 0;                               // Discord に送れずに捨てた数（戻った時に 1 通だけ知らせる）
+  #checkTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(o: ProgressOptions) {
     this.#o = o;
@@ -153,10 +196,13 @@ export class Progress {
         break;
       } catch (e) {
         if (e instanceof Disabled) return this.#disable();
+        if (e instanceof Unsafe) return this.#unsafe(e.message);
         this.#o.log(`Discord の口: 置き場を確かめられない（${this.#why(e)}）。待って試し直す`);
         if (!await this.#sleep(Math.min(RETRY_MAX_MS, (this.#o.retryBaseMs ?? RETRY_BASE_MS) * 2 ** Math.min(n, 10)))) return;
       }
     }
+    if (this.#stopped) return;
+    this.#checkTimer = setInterval(() => void this.#recheck(), this.#o.checkEveryMs ?? CHECK_EVERY_MS);
     for (let n = 0; !this.#stopped; ) {
       const last = this.#cursor ?? this.#lastCursor();
       let opened = false;
@@ -180,9 +226,9 @@ export class Progress {
     if (this.#stopped) return;
     this.#stopped = true;
     for (const l of this.#live.values()) if (l.timer) clearTimeout(l.timer);
+    if (this.#checkTimer) clearInterval(this.#checkTimer);
     this.#queue.length = 0;
     this.#ac.abort();
-    this.#wake?.();
   }
 
   #disable(): void {
@@ -190,6 +236,24 @@ export class Progress {
     this.#o.log("Discord の口: Server で無効（discord_off）。進み具合を出さずに止まる");
     this.stop();
     this.#o.onDisabled();
+  }
+
+  // 置き場が非公開でない: 出さずに止まる。知らせる道（Server へ）はまだ無いのでログに 1 行
+  #unsafe(why: string): void {
+    if (this.#stopped) return;
+    this.#o.log(`Discord の口: ${why}`);
+    this.stop();
+    this.#o.onUnsafe?.(why);
+  }
+
+  async #recheck(): Promise<void> {
+    if (this.#stopped) return;
+    try {
+      await this.#places.recheck();
+    } catch (e) {
+      if (e instanceof Unsafe) this.#unsafe(e.message);
+      // Discord に訊けない時は次の回に
+    }
   }
 
   async #sleep(ms: number): Promise<boolean> {
@@ -209,6 +273,17 @@ export class Progress {
   #lastCursor(): number | null {
     const r = this.#o.store.db.prepare("SELECT server_id, seq FROM cursor ORDER BY at DESC LIMIT 1").get() as { server_id: string; seq: number } | undefined;
     return r?.seq ?? null;
+  }
+
+  #memo(turnId: string | null): TurnMemo {
+    if (turnId === null) return { strict: false };
+    let m = this.#turns.get(turnId);
+    if (!m) {
+      m = { strict: false };
+      this.#turns.set(turnId, m);
+      if (this.#turns.size > 1000) this.#turns.delete(this.#turns.keys().next().value!);
+    }
+    return m;
   }
 
   // ---- 出来事を受ける（同期。Discord を待たない） ----
@@ -245,7 +320,8 @@ export class Progress {
     let l = this.#live.get(sessionId);
     if (!l) {
       const row = this.#o.store.thread(sessionId);
-      l = { turnId: row?.turnId ?? null, strict: row?.strict ?? false, lines: [], seqs: [], timer: null };
+      l = { turnId: row?.turnId ?? null, batchTurn: null, lines: [], seqs: [], hold: false, timer: null };
+      if (row?.turnId) this.#memo(row.turnId).strict ||= row.strict;
       this.#live.set(sessionId, l);
     }
     return l;
@@ -263,28 +339,52 @@ export class Progress {
       case "user": {
         this.#flush(l.session_id);
         live.turnId = l.turn_id;
-        live.strict = false;
         const turnId = l.turn_id;
+        const memo = this.#memo(turnId);
+        void this.#learnTurn(l.session_id, turnId);
         this.#enqueue({
-          sessionId: l.session_id, seqs: [l.seq], tries: 0, strict: () => false,
-          ...(turnId === null ? {} : { turnId }),
-          build: (_s, turn) => startText(text, turn && turn.id === turnId ? turn : null),
+          sessionId: l.session_id, turnId, seqs: [l.seq], hold: false, start: true,
+          build: (_s, turn) => {
+            const t = turn && turn.id === turnId ? turn : null;
+            const who = t ?? (memo.via !== undefined || memo.origin !== undefined ? { ...(memo.via ? { via: memo.via } : {}), ...(memo.origin ? { origin: memo.origin } : {}) } : null);
+            const original = [...originalText(text, who?.via)].slice(0, ORIGINAL_MAX).join("");
+            return `開始 · 頼んだ人: ${requester(who)} · 原文:「${original}」`;
+          },
         });
         return;
       }
       case "tool":
-        return this.#add(l.session_id, toolLine(l.body ?? {}), l.seq);
+        return this.#add(l.session_id, l.turn_id, toolLine(l.body ?? {}, this.#o.home), l.seq, false);
       case "system":
-        return this.#add(l.session_id, clip(text, LINE_MAX), l.seq);
+        return this.#add(l.session_id, l.turn_id, systemLine(text, this.#o.home), l.seq, ALERT.test(text));
       default:
         return this.#done([l.seq]);   // 返事の途中の文は流さない
     }
   }
 
-  #add(sessionId: string, line: string, seq: number): void {
+  // 開始の行の頼んだ人を、すぐに Server に訊いて覚える（列の送りを待つ間に次のターンへ移っても取り違えない）
+  async #learnTurn(sessionId: string, turnId: string | null): Promise<void> {
+    if (turnId === null) return;
+    try {
+      const r = await this.#o.server.call<{ turn?: TurnView }>("GET", `/api/sessions/${encodeURIComponent(sessionId)}`);
+      if (r.turn?.id === turnId) {
+        const m = this.#memo(turnId);
+        if (r.turn.via !== undefined) m.via = r.turn.via;
+        if (r.turn.origin !== undefined) m.origin = r.turn.origin;
+      }
+    } catch {
+      // 引けなければ送る時に引く
+    }
+  }
+
+  #add(sessionId: string, turnId: string | null, line: string, seq: number, hold: boolean): void {
     const live = this.#liveOf(sessionId);
+    // 別のターンの行が溜まっていれば先に出す（1 通は 1 つのターンだけ）
+    if (live.lines.length > 0 && live.batchTurn !== turnId) this.#flush(sessionId);
+    if (live.lines.length === 0) live.batchTurn = turnId;
     live.lines.push(line);
     live.seqs.push(seq);
+    live.hold ||= hold;
     if (live.timer === null) live.timer = setTimeout(() => this.#flush(sessionId), this.#o.batchMs ?? BATCH_MS);
   }
 
@@ -297,10 +397,12 @@ export class Progress {
     if (live.lines.length === 0) return;
     const lines = live.lines.splice(0);
     const seqs = live.seqs.splice(0);
+    const hold = live.hold;
+    live.hold = false;
     const shown = lines.slice(0, BATCH_LINES);
     const rest = lines.length - shown.length;
     const body = shown.join("\n") + (rest > 0 ? `\nほか ${rest} 件` : "");
-    this.#enqueue({ sessionId, seqs, tries: 0, strict: () => live.strict, build: () => body });
+    this.#enqueue({ sessionId, turnId: live.batchTurn, seqs, hold, start: false, build: () => body });
   }
 
   #onApproval(a: any): void {
@@ -310,11 +412,10 @@ export class Progress {
       this.#flush(a.session_id);
       const what = a.kind === "question" ? "質問待ち" : "承認待ち";
       const tool = typeof a.tool === "string" && a.kind !== "question" ? `（${clip(a.tool, 60)}）` : "";
-      this.#enqueue({ sessionId: a.session_id, seqs: [], key: `wait:${a.id}`, tries: 0, strict: () => live.strict, build: () => `${what}${tool} → #右腕 のカード` });
+      this.#enqueue({ sessionId: a.session_id, turnId: live.turnId, seqs: [], key: `wait:${a.id}`, hold: false, start: false, build: () => `${what}${tool} → #右腕 のカード` });
     } else if (a.status === "allowed" && STRICT_RULES.has(a.rule)) {
-      live.strict = true;
-      const row = this.#o.store.thread(a.session_id);
-      if (row) this.#o.store.setTurn(a.session_id, live.turnId, true);
+      this.#memo(live.turnId).strict = true;
+      if (this.#o.store.thread(a.session_id)) this.#o.store.setTurn(a.session_id, live.turnId, true);
     }
   }
 
@@ -323,19 +424,19 @@ export class Progress {
     const live = this.#live.get(s.id);
     if (!live || live.turnId === null) return;
     this.#flush(s.id);
-    if (s.status === "idle") this.#enqueueEnd(s.id, live.turnId, live);
+    if (s.status === "idle") this.#enqueueEnd(s.id, live.turnId);
     live.turnId = null;
   }
 
-  #enqueueEnd(sessionId: string, turnId: string, live: Live): void {
+  #enqueueEnd(sessionId: string, turnId: string): void {
     const key = `end:${turnId}`;
     if (this.#o.store.posted(key) || this.#queue.some((j) => j.key === key)) return;
-    let secret = false;
+    const memo = this.#memo(turnId);
     this.#enqueue({
-      sessionId, seqs: [], key, tries: 0, strict: () => live.strict || secret,
+      sessionId, turnId, seqs: [], key, hold: true, start: false,
       build: (_s, turn) => {
         if (!turn || turn.id !== turnId || turn.status !== "done" || !turn.digest) return null;
-        secret = turn.digest.secret.length > 0;
+        if (turn.digest.secret.length > 0) memo.strict = true;
         return endText(turn.digest);
       },
     });
@@ -366,13 +467,15 @@ export class Progress {
 
   // ---- 送る（1 本の列で順に） ----
 
-  #enqueue(job: Job): void {
+  #enqueue(j: Omit<Job, "nonce" | "firstAt" | "tries">): void {
     if (this.#stopped) return;
-    this.#queue.push(job);
+    this.#queue.push({ ...j, nonce: randomBytes(12).toString("hex"), firstAt: this.#now(), tries: 0 });
     while (this.#queue.length > OUTBOX_MAX) {
-      const dropped = this.#queue.shift()!;
+      // 送っている先頭は残し、次に古い物を捨てる
+      const [dropped] = this.#queue.splice(1, 1);
       this.#o.log("Discord の口: 送れない投稿が溜まりすぎた。古い物を 1 通捨てた");
-      this.#settle(dropped);
+      this.#lost += 1;
+      this.#settle(dropped!);
     }
     void this.#pump();
   }
@@ -404,13 +507,14 @@ export class Progress {
         if (this.#stopped) return;
         if (r === "retry") {
           job.tries += 1;
-          if (job.tries >= POST_TRIES) {
-            this.#o.log(`Discord の口: ${POST_TRIES} 回送れなかったので 1 通捨てた`);
-          } else {
-            const ms = Math.min(RETRY_MAX_MS, (this.#o.retryBaseMs ?? RETRY_BASE_MS) * 2 ** (job.tries - 1));
+          const keep = job.hold ? this.#now() - job.firstAt < HOLD_MS : job.tries < POST_TRIES;
+          if (keep) {
+            const ms = Math.min(RETRY_MAX_MS, (this.#o.retryBaseMs ?? RETRY_BASE_MS) * 2 ** Math.min(job.tries - 1, 10));
             if (!await this.#sleep(ms)) return;
             continue;
           }
+          this.#o.log(job.hold ? `Discord の口: ${Math.round(HOLD_MS / 60_000)} 分送れなかったので 1 通捨てた` : `Discord の口: ${POST_TRIES} 回送れなかったので 1 通捨てた`);
+          this.#lost += 1;
         }
         if (this.#queue[0] === job) this.#queue.shift();
         this.#settle(job);
@@ -426,34 +530,47 @@ export class Progress {
     const { store, rest, server } = this.#o;
     let stage: "server" | "channel" | "hook" | "thread" | "post" = "server";
     let channel: Snowflake | null = null;
+    let project: { id: string; name: string } | null = null;
     try {
       await this.#flag();
       const r = await server.call<{ session: SessionView; turn?: TurnView }>("GET", `/api/sessions/${encodeURIComponent(job.sessionId)}`);
       const content = job.build(r.session, r.turn ?? null);
       if (content === null) return "done";
+      project = r.session.project;
       stage = "channel";
       channel = await this.#places.ensureProject(r.session.project);
+      if (!this.#places.inGuild(channel)) throw new Error("channel が設定の guild の置き場でない");
       stage = "hook";
       const hook = await this.#places.ensureHook(channel);
       stage = "thread";
       const th = await this.#places.ensureThread(channel, r.session);
-      const live = this.#live.get(job.sessionId);
-      if (job.turnId !== undefined) store.setTurn(job.sessionId, job.turnId, live?.turnId === job.turnId && live.strict);
-      else if (th.created) store.setTurn(job.sessionId, live?.turnId ?? null, live?.strict ?? false);
+      const memo = this.#memo(job.turnId);
+      if (job.start && job.turnId !== null) store.setTurn(job.sessionId, job.turnId, memo.strict);
+      else if (th.created) store.setTurn(job.sessionId, this.#live.get(job.sessionId)?.turnId ?? null, memo.strict);
       const text = (th.created ? `Server: ${r.session.server.name} · プロジェクト: ${r.session.project.name}\n` : "") + content;
-      const out = outlet(text, { strict: job.strict(), secrets: [this.#o.token] });
-      const username = outlet(clip(`Claude · ${r.session.server.name}`, 80), { max: 80 });
+      const out = outlet(text, { strict: memo.strict, secrets: [this.#o.token] });
+      const name = outletLine(`Claude · ${r.session.server.name}`, 80);
       stage = "post";
-      await rest.executeWebhook(hook.webhookId, hook.token, {
-        content: out.text,
-        username: username.masked > 0 ? "Claude" : username.text,
-        allowed_mentions: { parse: [] },
-        flags: MessageFlag.SuppressNotifications,
-      }, { threadId: th.threadId, wait: true });
+      await this.#post(hook, th.threadId, out.text, name.masked > 0 ? "Claude" : name.text, job.nonce);
+      // 戻った: 捨てた数を 1 通だけ知らせる
+      if (this.#lost > 0) {
+        const n = this.#lost;
+        this.#lost = 0;
+        await this.#post(hook, th.threadId, `この間の ${n} 通は出せませんでした（Discord に送れなかった）`, name.masked > 0 ? "Claude" : name.text, randomBytes(12).toString("hex"))
+          .catch(() => { this.#lost += n; });
+      }
       return "done";
     } catch (e) {
       if (e instanceof Disabled) {
         this.#disable();
+        return "drop";
+      }
+      if (e instanceof Unsafe) {
+        this.#unsafe(e.message);
+        return "drop";
+      }
+      if (e instanceof CategoryFull) {
+        await this.#notifyFull(project);
         return "drop";
       }
       if (e instanceof ApiError) {
@@ -472,13 +589,8 @@ export class Progress {
           return "retry";
         }
         if (e.code === ErrorCode.UnknownChannel) {
-          if (stage === "post" || stage === "thread") {
-            // スレッドが消えた（post）か、channel が消えた（thread を作れない）
-            if (stage === "post") store.forgetThread(job.sessionId);
-            else if (channel !== null) store.forgetChannel(channel);
-          } else if (channel !== null) {
-            store.forgetChannel(channel);
-          }
+          if (stage === "post") store.forgetThread(job.sessionId);   // スレッドが消えた
+          else if (channel !== null) store.forgetChannel(channel);    // channel が消えた
           this.#o.log("Discord の口: channel かスレッドが消えていた。作り直す");
           return "retry";
         }
@@ -492,6 +604,33 @@ export class Progress {
       this.#o.log(`Discord の口: 送れない（${this.#why(e)}）。この 1 通は捨てる`);
       return "drop";
     }
+  }
+
+  async #post(hook: { webhookId: Snowflake; token: string }, threadId: Snowflake, content: string, username: string, nonce: string): Promise<void> {
+    await this.#o.rest.executeWebhook(hook.webhookId, hook.token, {
+      content,
+      username,
+      allowed_mentions: { parse: [] },
+      flags: MessageFlag.SuppressNotifications | MessageFlag.SuppressEmbeds,
+      nonce,
+      enforce_nonce: true,
+    }, { threadId, wait: true });
+  }
+
+  // category の中が上限: そのプロジェクトの channel は作らず、#右腕 に 1 通だけ知らせる（Bot の投稿。鳴らさない）
+  async #notifyFull(project: { id: string; name: string } | null): Promise<void> {
+    const key = `full:${project?.id ?? ""}`;
+    if (this.#o.store.posted(key)) return;
+    this.#o.store.markPosted(key);
+    this.#o.log("Discord の口: category の中が上限に達したので、プロジェクトの channel を作らない");
+    const hand = this.#places.hand;
+    if (hand === null) return;
+    const name = project ? outletLine(project.name, 80).text : "?";
+    await this.#o.rest.createMessage(hand, {
+      content: outlet(`category の中の channel が上限に達したので、プロジェクト「${name}」の進み具合を出せません。使わない channel を消してください`).text,
+      allowed_mentions: { parse: [] },
+      flags: MessageFlag.SuppressNotifications | MessageFlag.SuppressEmbeds,
+    }).catch(() => undefined);
   }
 
   // Server で有効か（送る前に毎回）。無効なら Disabled を投げる
