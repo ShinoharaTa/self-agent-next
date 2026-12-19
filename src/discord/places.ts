@@ -19,7 +19,7 @@ export const THREAD_ARCHIVE_MIN = 10080;        // スレッドが自動で閉�
 export const CATEGORY_MAX = 50;                 // category の中の channel の上限（Discord）
 export const CHECK_EVERY_MS = 10 * 60_000;      // 非公開かを確かめ直す間隔
 
-export type PlacesRest = Pick<Rest, "guildChannels" | "createChannel" | "channelWebhooks" | "createWebhook" | "startThread">;
+export type PlacesRest = Pick<Rest, "guildChannels" | "guildRoles" | "createChannel" | "channelWebhooks" | "createWebhook" | "startThread">;
 
 // 置き場が非公開でない（@everyone に見える）。出さずに止まる
 export class Unsafe extends Error {}
@@ -41,12 +41,25 @@ export function overwrites(guildId: Snowflake, botId: Snowflake, ownerId: Snowfl
   ];
 }
 
-// @everyone の VIEW_CHANNEL が上書きで deny か（allow が付いていれば見える）
-export function hiddenFromEveryone(c: Pick<Channel, "permission_overwrites">, guildId: Snowflake): boolean {
-  const ow = (c.permission_overwrites ?? []).find((o) => o.id === guildId && Number(o.type) === 0);
-  if (!ow) return false;
+// 見えるのが Bot・オーナー・Bot の管理の役割だけか（§4「ほかの人・Bot」「ほかの Bot の役割にも見せない」）。
+// @everyone の VIEW_CHANNEL が deny で、VIEW_CHANNEL を allow された上書きがその 3 つだけなら null。ほかは理由の文。
+// 上書きの欄が無い（応答に載っていない）時も「確かめられない」として止まる側
+export function hiddenReason(c: Pick<Channel, "permission_overwrites">, o: { guildId: Snowflake; botId: Snowflake; ownerId: Snowflake; botRoleId?: Snowflake | null }): string | null {
+  if (!Array.isArray(c.permission_overwrites)) return "上書きの欄が応答に無いので確かめられない";
   const v = Permission.ViewChannel;
-  return (BigInt(ow.deny || "0") & v) !== 0n && (BigInt(ow.allow || "0") & v) === 0n;
+  const has = (x: string | undefined, bit: bigint): boolean => {
+    try {
+      return (BigInt(x || "0") & bit) !== 0n;
+    } catch {
+      return true;   // 読めない値は見える側に数える
+    }
+  };
+  const everyone = c.permission_overwrites.find((x) => x.id === o.guildId && Number(x.type) === 0);
+  if (!everyone || !has(everyone.deny, v) || has(everyone.allow, v)) return "@everyone に見える（VIEW_CHANNEL の deny が無い）";
+  const ok = new Set([o.botId, o.ownerId, ...(o.botRoleId ? [o.botRoleId] : [])]);
+  const other = c.permission_overwrites.find((x) => x.id !== o.guildId && has(x.allow, v) && !ok.has(x.id));
+  if (other) return `Bot とオーナーのほかに見える${Number(other.type) === 0 ? "役割" : "人"}が在る（VIEW_CHANNEL の allow）`;
+  return null;
 }
 
 // Discord が text channel の名前に掛ける形に先に直す: 小文字・空白は -・使えない記号を落とす・- の続きは 1 つ・100 字
@@ -74,6 +87,7 @@ export type PlacesOptions = { rest: PlacesRest; store: PortStore; guildId: Snowf
 export class Places {
   readonly #o: PlacesOptions;
   readonly #checked = new Set<Snowflake>();   // この回で非公開を確かめた channel
+  #botRole: Snowflake | null | undefined = undefined;
 
   constructor(o: PlacesOptions) {
     this.#o = o;
@@ -99,10 +113,20 @@ export class Places {
   }
 
   #mustBeHidden(c: Channel, what: string): void {
-    if (!hiddenFromEveryone(c, this.#o.guildId)) {
-      throw new Unsafe(`${what} が @everyone に見える（VIEW_CHANNEL の deny が無い）。進み具合を出さずに止まる`);
-    }
+    const why = hiddenReason(c, { guildId: this.#o.guildId, botId: this.#o.botId, ownerId: this.#o.ownerId, botRoleId: this.#botRole });
+    if (why !== null) throw new Unsafe(`${what} が非公開と言えない: ${why}。進み具合を出さずに止まる`);
     this.#checked.add(c.id);
+  }
+
+  // Bot の管理の役割（tags.bot_id が Bot の物）。引けなければ無し（見えてよい物が減るだけ = 止まる側）
+  async #learnBotRole(): Promise<void> {
+    if (this.#botRole !== undefined) return;
+    try {
+      const roles = await this.#o.rest.guildRoles(this.#o.guildId);
+      this.#botRole = roles.find((r) => r.tags?.bot_id === this.#o.botId)?.id ?? null;
+    } catch {
+      this.#botRole = null;
+    }
   }
 
   async #ensure(list: Channel[], key: string, type: number, name: string, parent: Snowflake | null, what: string): Promise<Snowflake> {
@@ -128,6 +152,7 @@ export class Places {
 
   // category san と #右腕（口の起動の時）
   async ensureHome(list?: Channel[]): Promise<{ category: Snowflake; hand: Snowflake; list: Channel[] }> {
+    await this.#learnBotRole();
     const l = list ?? await this.#o.rest.guildChannels(this.#o.guildId);
     const category = await this.#ensure(l, "category", ChannelType.GuildCategory, CATEGORY_NAME, null, `category ${CATEGORY_NAME}`);
     const hand = await this.#ensure(l, "hand", ChannelType.GuildText, HAND_NAME, category, `#${HAND_NAME}`);

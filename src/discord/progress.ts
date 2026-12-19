@@ -89,7 +89,7 @@ type Job = {
   tries: number;
 };
 
-type Live = { turnId: string | null; batchTurn: string | null; lines: string[]; seqs: number[]; hold: boolean; timer: ReturnType<typeof setTimeout> | null };
+type Live = { turnId: string | null; strictNext: boolean; batchTurn: string | null; lines: string[]; seqs: number[]; hold: boolean; timer: ReturnType<typeof setTimeout> | null };
 type TurnMemo = { strict: boolean; via?: string; origin?: string };
 
 class Disabled extends Error {}
@@ -134,8 +134,16 @@ export function toolLine(b: { name?: unknown; summary?: unknown; ok?: unknown },
   const summary = typeof b.summary === "string" ? b.summary.split(/\r?\n/)[0]!.trim() : "";
   let detail = "";
   if (name === "Bash") {
-    const here = /<<-?\s*(['"]?)[A-Za-z_]\w*\1/.exec(summary);
-    detail = clip(here ? summary.slice(0, here.index + here[0].length) + " …" : summary, COMMAND_MAX);
+    // here-string（<<< の後ろ）・here-doc（印より後ろ）・echo / printf の引数を > >> | tee で書く形の中身は落とす
+    let cmd = summary;
+    const herestr = cmd.indexOf("<<<");
+    if (herestr >= 0) cmd = cmd.slice(0, herestr + 3) + " …";
+    else {
+      const here = /<<-?\s*(['"]?)[A-Za-z_]\w*\1/.exec(cmd);
+      if (here) cmd = cmd.slice(0, here.index + here[0].length) + " …";
+    }
+    cmd = cmd.replace(/\b(echo|printf)\s+(?:(?!\s(?:>>?|\|)).)+?(\s*(?:>>?|\|\s*tee(?:\s+-a)?)\s+\S+)/g, "$1 …$2");
+    detail = clip(cmd, COMMAND_MAX);
   } else if (PATH_TOOLS.has(name)) {
     detail = clip(summary, LINE_MAX);
   } else if (name === "WebFetch") {
@@ -150,8 +158,21 @@ export function toolLine(b: { name?: unknown; summary?: unknown; ok?: unknown },
 }
 
 // system の行（誤りの文など）: 1 行目だけ・ホームは ~
+// 分類器の断りの行（Server の形「分類器が止めた: <道具>: <入力の要約>（理由: …）」）は、入力の要約を道具の行と同じに絞る。
+// 形から道具の名前と入力を取り出せなければ、道具の名前だけ（それも無理なら頭だけ）
+const DENIED = "分類器が止めた";
 function systemLine(text: string, home?: string): string {
-  return clip(tildeHome(text.split(/\r?\n/)[0]!, home), LINE_MAX);
+  const first = text.split(/\r?\n/)[0]!;
+  if (first.startsWith(DENIED)) {
+    const m = /^分類器が止めた: ([\w.-]+)(?:: (.*?))?(?:（理由: (.*)）)?$/.exec(first);
+    if (!m) {
+      const name = /^分類器が止めた: ([\w.-]+)/.exec(first)?.[1];
+      return name ? `${DENIED}: ${name}` : DENIED;
+    }
+    const why = m[3] ? `（理由: ${clip(m[3], 100)}）` : "";
+    return clip(tildeHome(`${DENIED}: ${toolLine({ name: m[1], summary: m[2] ?? "" }, home)}${why}`, home), LINE_MAX);
+  }
+  return clip(tildeHome(first, home), LINE_MAX);
 }
 
 // 終わりの 1 通（§1.1 の「基盤の返事」・§3.2 の (1)）
@@ -275,11 +296,12 @@ export class Progress {
     return r?.seq ?? null;
   }
 
+  // ターンの覚え。開始の行を見ていないターン（途中から繋いだ・ターンが分からない）は厳しい側を既定にする
   #memo(turnId: string | null): TurnMemo {
-    if (turnId === null) return { strict: false };
+    if (turnId === null) return { strict: true };
     let m = this.#turns.get(turnId);
     if (!m) {
-      m = { strict: false };
+      m = { strict: true };
       this.#turns.set(turnId, m);
       if (this.#turns.size > 1000) this.#turns.delete(this.#turns.keys().next().value!);
     }
@@ -320,8 +342,9 @@ export class Progress {
     let l = this.#live.get(sessionId);
     if (!l) {
       const row = this.#o.store.thread(sessionId);
-      l = { turnId: row?.turnId ?? null, batchTurn: null, lines: [], seqs: [], hold: false, timer: null };
-      if (row?.turnId) this.#memo(row.turnId).strict ||= row.strict;
+      l = { turnId: row?.turnId ?? null, strictNext: false, batchTurn: null, lines: [], seqs: [], hold: false, timer: null };
+      // 前の回で開始を見たターンは、口の DB の覚え（厳しいか）を引き継ぐ
+      if (row?.turnId && !this.#turns.has(row.turnId)) this.#turns.set(row.turnId, { strict: row.strict });
       this.#live.set(sessionId, l);
     }
     return l;
@@ -340,7 +363,10 @@ export class Progress {
         this.#flush(l.session_id);
         live.turnId = l.turn_id;
         const turnId = l.turn_id;
+        // 開始を見たターンだけ、ふつうの設定から始める
+        if (turnId !== null && !this.#turns.has(turnId)) this.#turns.set(turnId, { strict: false });
         const memo = this.#memo(turnId);
+        this.#applyStrictNext(live, turnId);
         void this.#learnTurn(l.session_id, turnId);
         this.#enqueue({
           sessionId: l.session_id, turnId, seqs: [l.seq], hold: false, start: true,
@@ -354,12 +380,21 @@ export class Progress {
         return;
       }
       case "tool":
+        this.#applyStrictNext(live, l.turn_id);
         return this.#add(l.session_id, l.turn_id, toolLine(l.body ?? {}, this.#o.home), l.seq, false);
       case "system":
+        this.#applyStrictNext(live, l.turn_id);
         return this.#add(l.session_id, l.turn_id, systemLine(text, this.#o.home), l.seq, ALERT.test(text));
       default:
         return this.#done([l.seq]);   // 返事の途中の文は流さない
     }
+  }
+
+  // ターンが分からない時に受けた「許した承認」を、そのセッションの次の行のターンに付ける
+  #applyStrictNext(live: Live, turnId: string | null): void {
+    if (!live.strictNext || turnId === null) return;
+    live.strictNext = false;
+    this.#memo(turnId).strict = true;
   }
 
   // 開始の行の頼んだ人を、すぐに Server に訊いて覚える（列の送りを待つ間に次のターンへ移っても取り違えない）
@@ -414,6 +449,7 @@ export class Progress {
       const tool = typeof a.tool === "string" && a.kind !== "question" ? `（${clip(a.tool, 60)}）` : "";
       this.#enqueue({ sessionId: a.session_id, turnId: live.turnId, seqs: [], key: `wait:${a.id}`, hold: false, start: false, build: () => `${what}${tool} → #右腕 のカード` });
     } else if (a.status === "allowed" && STRICT_RULES.has(a.rule)) {
+      if (live.turnId === null) live.strictNext = true;   // 捨てずに次の行のターンへ
       this.#memo(live.turnId).strict = true;
       if (this.#o.store.thread(a.session_id)) this.#o.store.setTurn(a.session_id, live.turnId, true);
     }

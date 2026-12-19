@@ -204,6 +204,7 @@ export class FakeRest {
   #id = 1000;
   readonly channels = new Map<string, FakeChannel>();   // guild の channel とスレッド
   readonly hooks = new Map<string, FakeHook>();
+  roles: { id: string; name?: string; tags?: { bot_id?: string } }[] = [{ id: "7000", name: "fake-bot", tags: { bot_id: "1" } }];   // 役割（Bot の管理の役割）
   readonly gone = new Set<string>();                    // 消した channel・スレッド・webhook の id
   readonly #nonces = new Map<string, unknown>();        // webhook の実行の nonce → 返した投稿（enforce_nonce の時は同じ物を返し、出さない）
 
@@ -261,6 +262,9 @@ export class FakeRest {
       };
       this.channels.set(c.id, c);
       return { status: 201, body: c };
+    }
+    if (/^\/guilds\/\w+\/roles$/.test(p) && r.method === "GET") {
+      return { status: 200, body: this.roles };
     }
     if ((m = /^\/guilds\/(\w+)\/channels$/.exec(p)) && r.method === "GET") {
       return { status: 200, body: [...this.channels.values()].filter((c) => c.guild_id === m![1] && c.type !== 11 && c.type !== 12) };

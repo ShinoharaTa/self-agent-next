@@ -85,6 +85,9 @@ export const ChannelType = { GuildText: 0, GuildCategory: 4, PublicThread: 11, P
 
 export type Channel = { id: Snowflake; type: number; guild_id?: Snowflake; name?: string; parent_id?: Snowflake | null; permission_overwrites?: PermissionOverwrite[] };
 
+// 役割（使う欄だけ。Bot の管理の役割は tags.bot_id が在る）
+export type Role = { id: Snowflake; name?: string; tags?: { bot_id?: Snowflake } };
+
 // 権限の上書き（type 0 = 役割・1 = 人）。allow・deny は権限の bit の 10 進の文字列
 export type PermissionOverwrite = { id: Snowflake; type: 0 | 1; allow: string; deny: string };
 

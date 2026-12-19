@@ -37,6 +37,7 @@ function world(o: { channels?: any[]; down?: () => boolean; slowPost?: number; g
   const sessions = new Map<string, any>();
   let frame: (f: any) => void = () => {};
   const rest = {
+    async guildRoles() { return [{ id: "7000", tags: { bot_id: BOT } }]; },
     async guildChannels(g: string) { return channels.filter((c) => c.guild_id === g); },
     async createChannel(g: string, b: any) { const c = { id: String(n++), guild_id: g, ...b }; channels.push(c); return c; },
     async channelWebhooks() { return []; },
@@ -143,7 +144,7 @@ test("B3: 在る category が公開なら止まる。channel だけ同期が外�
   await w.ready();
   w.mk("s1", "T1");
   w.line("s1", "T1", "user", { text: "公開の channel" });
-  await until(() => w.logs.some((l) => l.includes("#proj が @everyone に見える")), "使い始めで止まる");
+  await until(() => w.logs.some((l) => l.includes("#proj が非公開と言えない: @everyone に見える")), "使い始めで止まる");
   assert.equal(w.posts.length, 0);
 
   const later = [
@@ -226,4 +227,58 @@ test("category の中が上限なら作らず、#右腕 に 1 通だけ知らせ
   assert.equal(w.bot[0]!.ch, "8002");
   assert.deepEqual(w.bot[0]!.allowed_mentions, { parse: [] });
   assert.equal(w.posts.length, 0);
+});
+
+test("C: Bot・オーナー・Bot の役割のほかに VIEW_CHANNEL の allow が在る・上書きの欄が無い時も止まる（理由を分けて）", async () => {
+  const other = world({ channels: [{ id: "5101", type: 4, guild_id: GUILD, name: "san", parent_id: null, permission_overwrites: [...OW, { id: "4242", type: 0, allow: "1024", deny: "0" }] }] });
+  await until(() => other.logs.some((l) => l.includes("ほかに見える役割が在る")), "ほかの役割で止まる");
+  const bare = world({ channels: [{ id: "5201", type: 4, guild_id: GUILD, name: "san", parent_id: null }] });
+  await until(() => bare.logs.some((l) => l.includes("上書きの欄が応答に無いので確かめられない")), "欄が無くて止まる");
+  // Bot の管理の役割の allow は通す
+  const role = world({ channels: [
+    { id: "5301", type: 4, guild_id: GUILD, name: "san", parent_id: null, permission_overwrites: [...OW, { id: "7000", type: 0, allow: "1024", deny: "0" }] },
+  ] });
+  await role.ready();
+  assert.ok(!role.logs.some((l) => l.includes("非公開と言えない")));
+});
+
+test("A: 途中から繋いで開始の行を見ていないターンは厳しい設定。ターンが分からない時の許した承認は次の行のターンへ", async () => {
+  const pw = ["let", "me", "in"].join("");
+  const w = world();
+  await w.ready();
+  w.mk("s1", "T9");
+  w.line("s1", "T9", "tool", { name: "Bash", summary: "true", ok: true });
+  w.line("s1", "T9", "system", { text: `export PASSWORD=${pw}` });
+  await until(() => texts(w).some((t) => t.includes("export PASSWORD=")), "途中の行", 5000);
+  assert.ok(!texts(w).find((t) => t.includes("export PASSWORD="))!.includes(pw), "伏せる");
+
+  const v = world();
+  await v.ready();
+  v.mk("s2", "T1");
+  v.emit({ event: "approval", data: { id: "a9", session_id: "s2", status: "allowed", rule: "secret", kind: "permission", tool: "Read" } });
+  v.line("s2", "T1", "user", { text: "読む" });
+  v.line("s2", "T1", "system", { text: `値は ${mixed12}` });
+  await until(() => texts(v).some((t) => t.includes("値は")), "行", 5000);
+  assert.ok(!texts(v).find((t) => t.includes("値は"))!.includes(mixed12));
+});
+
+test("B: 分類器の行も道具の行と同じに絞る・here-string と echo の書き込みの中身を落とす", async () => {
+  const home = "/home/someone";
+  assert.equal(toolLine({ name: "Bash", summary: "cat <<< 'the secret body'", ok: true }, home), "Bash cat <<< …");
+  assert.equal(toolLine({ name: "Bash", summary: "echo hunter2 > ~/.netrc && ls", ok: true }, home), "Bash echo … > ~/.netrc && ls");
+  assert.equal(toolLine({ name: "Bash", summary: "printf '%s' value | tee -a /home/x/f", ok: true }, home), "Bash printf … | tee -a ~/f");
+  const w = world();
+  await w.ready();
+  w.mk("s1", "T1");
+  w.line("s1", "T1", "user", { text: "x" });
+  w.line("s1", "T1", "system", { text: "分類器が止めた: mcp__db__drop: {\"table\":\"users\"}（理由: 頼まれていない）" });
+  w.line("s1", "T1", "system", { text: "分類器が止めた: Bash: cat > a <<'EOF' body EOF（理由: 書き込み）" });
+  w.line("s1", "T1", "system", { text: "分類器が止めた: WebFetch: https://e.test/p?q=1（理由: 外）" });
+  w.line("s1", "T1", "system", { text: "分類器が止めた: 形の違う行 abc" });
+  await until(() => texts(w).some((t) => t.includes("WebFetch")), "分類器の行", 5000);
+  const t = texts(w).find((x) => x.includes("WebFetch"))!.split("\n");
+  assert.equal(t[0], "分類器が止めた: mcp__db__drop（理由: 頼まれていない）");
+  assert.equal(t[1], "分類器が止めた: Bash cat > a <<'EOF' …（理由: 書き込み）");
+  assert.equal(t[2], "分類器が止めた: WebFetch https://e.test/p（理由: 外）");
+  assert.equal(t[3], "分類器が止めた");
 });
