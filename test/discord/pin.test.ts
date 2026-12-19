@@ -1,5 +1,5 @@
 // 危険の 2 段と PIN の口の側（src/discord/cards.ts。docs/design/discord.md §3.3・§6 の PIN・§8 の D8 の受け入れ）を、一時の Server（test/http の台）と
-// 偽の Discord で: PIN 未設定のカードは［断る］だけ／決めてあれば［許す…（PIN）］→ 押した人にだけ modal（要点と PIN の欄）→ 送信で A18（3 項目 + confirm + pin）／
+// 偽の Discord で: 見せた物が同じ危険の印のカードは［許す…（PIN）］（PIN が未設定なら送信を Server が断る）→ 押した人にだけ modal（要点と PIN の欄）→ 送信で A18（3 項目 + confirm + pin）／
 // 違い・他人の modal・決まった後の送信／5 回で閉じて #右腕 に 1 行・閉じた後は正しくても通らない／伏せの在る危険のカードに［許す…］が無い／
 // 口のログ・口の DB・台帳・audit・Discord への応えのどこにも PIN が無い（全部を見る）。口は同じプロセスの中で起こす。PIN と id は明らかな偽物。
 import assert from "node:assert/strict";
@@ -7,8 +7,8 @@ import { chmodSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { setDiscordEnabled } from "../../src/core/discord-flag.ts";
-import { setPin } from "../../src/core/pin.ts";
-import { PIN_LOCKED_LINE, REFUSE } from "../../src/discord/cards.ts";
+import { PIN_LOCKED_NOTICE, pinState, setPin } from "../../src/core/pin.ts";
+import { REFUSE } from "../../src/discord/cards.ts";
 import { startPort, type Port } from "../../src/discord/main.ts";
 import { HAND_NAME } from "../../src/discord/places.ts";
 import { CallbackType, MessageFlag } from "../../src/discord/types.ts";
@@ -108,16 +108,18 @@ const followupsOf = (c: Ctx, token: string): string[] => c.fake.rest.followups()
 const submit = (c: Ctx, conn: FakeConn, card: FakeMessage, id: string, pin: string, user = OWNER_ID) =>
   send(c, conn, c.fake.rest.modalSubmit({ message: card, user, customId: `san:k:${id}`, fields: { about: "書き換えた", pin } }));
 
-test("PIN 未設定: 危険の印のカードは［断る］だけで「PIN が未設定。CLI で」。危険でない承認は今までどおり 1 回の押下", async () => {
+test("PIN 未設定: ［許す…］の送信は Server が断り、その文（CLI で san pin set）を押した人にだけ返す。知らせは出ない。危険でない承認は今までどおり 1 回の押下", async () => {
   const c = await setup([DANGER, "git push origin main"], { pin: false });
   const conn = await c.fake.gw.conn(0);
   const seen = new Set<string>();
   const d = await nextCard(c, seen);
-  assert.deepEqual(buttons(d.card).map((b) => b.label), ["断る"]);
-  assert.ok(d.card.content.includes("危険の印: PIN が未設定なので Discord からは許せない。CLI で `san pin set`"), d.card.content);
-  // ［許す…］を作って押しても受けない（カードに無い動き）
-  const r = await send(c, conn, c.fake.rest.interaction({ message: d.card, user: OWNER_ID, customId: `san:p:${d.id}` }));
-  assert.equal(r.data.content, REFUSE.tampered);
+  assert.deepEqual(buttons(d.card).map((b) => b.label), ["許す…（PIN）", "断る"]);
+  assert.equal((await send(c, conn, c.fake.rest.interaction({ message: d.card, user: OWNER_ID, customId: `san:p:${d.id}` }))).type, CallbackType.Modal);
+  const r = await submit(c, conn, d.card, d.id, PIN);
+  assert.equal(r.type, CallbackType.DeferredUpdateMessage);
+  await until(() => followupsOf(c, r.token).length === 1, "断りの返事", 10_000);
+  assert.match(followupsOf(c, r.token)[0]!, /^PIN が未設定なので、Discord から危険の印は許せない（CLI で san pin set/);
+  assert.equal(await status(c, d.id), "pending");
   assert.equal((await send(c, conn, c.fake.rest.interaction({ message: d.card, user: OWNER_ID, customId: `san:d:${d.id}` }))).type, CallbackType.DeferredUpdateMessage);
   await until(async () => (await status(c, d.id)) === "denied", "断った", 10_000);
   const plain = await nextCard(c, seen);
@@ -125,6 +127,7 @@ test("PIN 未設定: 危険の印のカードは［断る］だけで「PIN が�
   const ok = await send(c, conn, c.fake.rest.interaction({ message: plain.card, user: OWNER_ID, customId: `san:a:${plain.id}` }));
   assert.equal(ok.type, CallbackType.DeferredUpdateMessage);
   await until(async () => (await status(c, plain.id)) === "allowed", "許した", 10_000);
+  assert.ok(!handMessages(c).some((m) => m.content.startsWith(`<@${OWNER_ID}> PIN`)), "未設定の断りは知らせない");
 });
 
 test("2 段: ［許す…（PIN）］→ 押した人にだけ modal（要点と PIN の欄・custom_id は承認の id だけ）→ 違いは残りの回数・他人は通らない・正しければ許してカードを書き換える", async () => {
@@ -132,7 +135,7 @@ test("2 段: ［許す…（PIN）］→ 押した人にだけ modal（要点と
   const conn = await c.fake.gw.conn(0);
   const { id, card } = await nextCard(c, new Set());
   assert.deepEqual(buttons(card).map((b) => [b.label, b.custom_id]), [["許す…（PIN）", `san:p:${id}`], ["断る", `san:d:${id}`]]);
-  assert.ok(card.content.includes(`危険の印: ［許す…］で PIN を打つ（2 段目）。許すなら CLI で \`san approve ${id} --danger\``), card.content);
+  assert.ok(card.content.includes(`危険の印: ［許す…］で PIN を打つ（2 段目。PIN が未設定・閉じている時は通らない）。許すなら CLI で \`san approve ${id} --danger\``), card.content);
   // 1 段目: modal（type 9）を 3 秒の内に
   const open = await send(c, conn, c.fake.rest.interaction({ message: card, user: OWNER_ID, customId: `san:p:${id}` }));
   assert.equal(open.type, CallbackType.Modal);
@@ -150,13 +153,19 @@ test("2 段: ［許す…（PIN）］→ 押した人にだけ modal（要点と
   const other = await submit(c, conn, card, id, PIN, OTHER_ID);
   assert.equal(other.data.content, REFUSE.notOwner);
   assert.equal(other.data.flags, MessageFlag.Ephemeral);
-  // 2 段目の違い: type 6 で即応答 → 押した人にだけ「違う・残り」
+  // 2 段目の違い: type 6 で即応答 → 押した人にだけ「違う・残り」。#右腕 には Server の知らせの 1 行（Discord が 2 回 500 でも送り直す）
+  const handPost = (text: string) => (r: { method: string; path: string; body?: any }) => r.method === "POST" && r.path === `/api/v10/channels/${hand(c)}/messages` && String(r.body?.content ?? "").includes(text);
+  c.fake.rest.on(handPost("PIN を違えた"), { status: 500, body: { code: 0, message: "boom" } }, 2);
   const wrong = await submit(c, conn, card, id, WRONG);
   assert.equal(wrong.type, CallbackType.DeferredUpdateMessage);
   assert.ok(wrong.ms < 3000);
   await until(() => followupsOf(c, wrong.token).length === 1, "違いの返事", 10_000);
   assert.deepEqual(followupsOf(c, wrong.token), ["PIN が違う（このカードで残り 2 回・続けて違えて閉じるまで残り 4 回）"]);
   assert.equal(await status(c, id), "pending");
+  await until(() => handMessages(c).some((m) => m.content.startsWith(`<@${OWNER_ID}> PIN を違えた`)), "#右腕 の違えた 1 行", 20_000);
+  const wrongLines = handMessages(c).filter((m) => m.content.startsWith(`<@${OWNER_ID}> PIN を違えた`));
+  assert.equal(wrongLines.length, 1);
+  assert.match(wrongLines[0]!.content, /^<@90001> PIN を違えた（残り 4 回で閉じる・このカードは残り 2 回） · #50 の残り · <t:\d+:t>$/);
   // 欄の無い送信・別の custom_id は受けない
   assert.equal((await send(c, conn, c.fake.rest.modalSubmit({ message: card, user: OWNER_ID, customId: `san:k:${id}`, fields: { about: "x" } }))).data.content, REFUSE.tampered);
   assert.equal((await send(c, conn, c.fake.rest.modalSubmit({ message: card, user: OWNER_ID, customId: `san:m:${id}`, fields: { pin: PIN } }))).data.content, REFUSE.tampered);
@@ -167,7 +176,10 @@ test("2 段: ［許す…（PIN）］→ 押した人にだけ modal（要点と
   assert.equal((await c.app.call("GET", `/api/approvals/${id}`)).json.via, "discord");
   await until(() => (c.fake.rest.messages.get(card.id)!.components ?? []).length === 0, "ボタンを外す", 10_000);
   assert.match(c.fake.rest.messages.get(card.id)!.content, /\n→ 許した（オーナー · Discord） · <t:\d+:t>$/);
-  assert.equal((await c.app.call("GET", "/api/status")).json.discord.pin, "set");
+  assert.equal(pinState(c.app.running.ctx), "set");
+  // 前回の成功から違いが在った後に許した → 知らせ
+  await until(() => handMessages(c).some((m) => m.content.startsWith(`<@${OWNER_ID}> PIN で危険の印を許した（前回の成功から 1 回違えた） · #50 の残り · <t:`)), "許した知らせ", 10_000);
+  assert.equal((await c.app.call("GET", "/api/status")).json.discord.pin, undefined, "PIN の状態は TCP に出さない");
   // 決まった後の送信 → もう決まっている
   assert.equal((await submit(c, conn, card, id, PIN)).data.content, REFUSE.decided);
 });
@@ -213,13 +225,16 @@ test("5 回で閉じる: カード 1 枚で 3 回 → そのカードは閉じ�
   const two = await nextCard(c, seen);
   assert.ok((await reply(two.card, two.id, WRONG)).endsWith("閉じるまで残り 1 回）"));
   assert.equal(await reply(two.card, two.id, WRONG), "PIN が違う。続けて 5 回違えたので、Discord からの危険の許しを閉じた（CLI の san pin unlock で開ける）");
-  await until(() => handMessages(c).some((m) => m.content === `<@${OWNER_ID}> ${PIN_LOCKED_LINE}`), "#右腕 の 1 行", 10_000);
-  const req = c.fake.rest.requests.find((r) => r.method === "POST" && r.body?.content === `<@${OWNER_ID}> ${PIN_LOCKED_LINE}`)!;
+  const lockedLine = (m: { content: string }) => m.content.startsWith(`<@${OWNER_ID}> ${PIN_LOCKED_NOTICE} · #50 の残り · <t:`);
+  await until(() => handMessages(c).some(lockedLine), "#右腕 の閉じた 1 行", 10_000);
+  const req = c.fake.rest.requests.find((r) => r.method === "POST" && lockedLine({ content: String(r.body?.content ?? "") }))!;
   assert.deepEqual(req.body.allowed_mentions, { parse: [], users: [OWNER_ID] });
+  await until(() => handMessages(c).filter((m) => m.content.startsWith(`<@${OWNER_ID}> PIN を違えた`)).length === 4, "違えた 4 行", 10_000);
   assert.match(await reply(two.card, two.id, PIN), /閉じてある（CLI の san pin unlock で開ける）/);
   assert.equal(await status(c, two.id), "pending");
-  assert.equal((await c.app.call("GET", "/api/status")).json.discord.pin, "locked");
-  assert.equal(handMessages(c).filter((m) => m.content.includes(PIN_LOCKED_LINE)).length, 1, "閉じた 1 行は 1 回だけ");
+  assert.equal(pinState(c.app.running.ctx), "locked");
+  await c.port!.cards()!.idle();
+  assert.equal(handMessages(c).filter(lockedLine).length, 1, "閉じた 1 行は 1 回だけ");
 
   // PIN がどこにも残っていない: 口のログ・Discord への要求（応え・followup・投稿・編集）・口の DB・台帳（-wal も）・audit
   await c.port!.cards()!.idle();

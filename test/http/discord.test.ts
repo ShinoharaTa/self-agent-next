@@ -457,7 +457,7 @@ test("via=discord は PIN が未設定なら危険の印の付いた承認を許
   }
   assert.equal((await app.call("GET", `/api/approvals/${id}`, { via: "socket" })).json.status, "pending");
   const refused = app.running.ctx.db.prepare("SELECT detail FROM audit WHERE target = ? AND action = 'approval.refuse_pin'").all(id) as { detail: string }[];
-  assert.equal(refused.length, 2);
+  assert.equal(refused.length, 1, "同じ承認・同じ理由の未設定の断りは 1 分に 1 行");
   assert.ok(refused.every((x) => JSON.parse(x.detail).reason === "pin_unset"));
   // pin は危険の印の allow の時だけ（断るに付ければ 422）
   assert.equal((await as(app, s.peer, DISCORD, "POST", `/api/approvals/${id}/decision`, { body: { behavior: "deny", pin: "246813", ...good } })).status, 422);

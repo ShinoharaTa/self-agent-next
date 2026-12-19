@@ -5,9 +5,11 @@
 // - 中身（§3.3）: どのプロジェクト・セッションか・道具・理由（型の名前・分類器の理由）・危険の印・入力の全文・字数・input の SHA-256 の頭 12 桁・
 //   残りの時間。全部を出口の関数（src/outlet）に通す。1800 字以内は 1 通、7200 字までは分けて最後の通にボタン、それより長い物は頭だけ。
 //   ` は ˋ に替える（囲いを破らせない）。許すボタンは、危険の印・伏せた所が在る・切った物には出さない（断るは出す）
-// - 危険の印（D8。§3.3・§6 の PIN）: 見せた物が台帳と同じで見慣れない指定が無く、Server の PIN が決めてある時だけ［許す…］（1 段目）。
+// - 危険の印（D8。§3.3・§6 の PIN）: 見せた物が台帳と同じで、見慣れない指定・見慣れない字・長い空白の後ろの続きが無い時だけ［許す…］（1 段目）。
 //   押すと押した人にだけ modal（要点 = 道具・命令の頭・危険の理由と、PIN の欄）。送信を受けて A18 に 3 項目 + confirm + pin を付けて送る。
-//   PIN は口のログ・口の DB・応えのどこにも残さない（A18 に渡すだけ）。未設定・閉じている時は［許す…］を出さずに CLI を案内する
+//   PIN は口のログ・口の DB・応えのどこにも残さない（A18 に渡すだけ）。PIN が未設定か閉じているかは口に見せない（A3 は via=cli だけ）ので、
+//   その時は送信を Server が断り、その文を押した人にだけ返す
+// - PIN の知らせ（Server の notices の kind 'pin'。違えた・閉じた・違いの後に許した）: SSE で受け、#右腕 に 1 行。送れなければ HOLD_MS まで送り直す
 // - 質問: 問いが 1 つの時だけ、選択肢のボタン（複数選べる問いは select）と［その他（自由入力）］（modal）。問いが 2 つ以上は CLI
 // - 押下（INTERACTION_CREATE）: 押した人がオーナーか・Bot 自身の投稿（webhook でない）か・口の DB に登録したカードの投稿か・本文の
 //   SHA-256 が合うか・custom_id がそのカードの物か、を見てから type 6 で即応答（3 秒の内）→ A18 に actor_user_id・message_id・
@@ -45,7 +47,7 @@ export const RETRY_MAX_MS = 60_000;
 export const FINISH_TRIES = 5;          // 書き換えの試し（超えたら次に繋いだ時か、押された時に）
 const PREFIX = "san";
 const CLASSIFIER_LINE = "分類器が止め続けたので訊きます";
-export const PIN_LOCKED_LINE = "PIN を 5 回違えたので、Discord からの危険の許しを閉じた。CLI で開ける（`san pin unlock`）";
+export const HOLD_MS = 10 * 60_000;     // PIN の知らせを送り直し続ける長さ（進み具合の HOLD_MS と同じ）
 
 // A17 の形（使う欄だけ）
 export type ApprovalView = {
@@ -176,9 +178,7 @@ function optionsOf(q: Question): { label: string; description: string }[] {
   return q.options.map((o: any) => ({ label: typeof o?.label === "string" ? o.label : "", description: typeof o?.description === "string" ? o.description : "" }));
 }
 
-// pin は Server の PIN の状態（A3 の discord.pin。D8）。set の時だけ危険の印に［許す…］を出す（無ければ未設定と見る）
-export type CardContext = { project: string; title: string; reason: string | null; ownerId: Snowflake; strict: boolean; token: string; pin?: PinState };
-export type PinState = "unset" | "set" | "locked";
+export type CardContext = { project: string; title: string; reason: string | null; ownerId: Snowflake; strict: boolean; token: string };
 export type BuiltCard = { parts: string[]; spec: CardSpec };
 
 // UTF-16 の単位で数える（Discord の 2000 の数え方は確かめていないので、多く数える側）
@@ -228,14 +228,14 @@ export function buildCard(a: ApprovalView, c: CardContext): BuiltCard {
   if (body.blank) notes.push("長い空白の後ろに続きが在る");
   const odd = otherSpecs(a).odd;
   if (odd) notes.push(`見慣れない指定が在る（ほかの指定の行）。許すのは CLI で（\`san approve ${a.id}\`）`);
-  // 危険の印は 2 段（D8）: 見せた物が同じ・見慣れない指定が無い・PIN が決めてある時だけ［許す…］
-  const twoStep = a.danger && same && !odd && c.pin === "set";
+  // 危険の印は 2 段（D8）: 見せた物が同じ・見慣れない指定が無い・見慣れない字と長い空白の後ろの続きが無い時だけ［許す…］（危険のカードだけ厳しく）
+  const murky = body.blank || body.unfamiliar > 0;
+  const twoStep = a.danger && same && !odd && !murky;
   if (a.danger) {
     const cli = `許すなら CLI で \`san approve ${a.id} --danger\``;
-    notes.push(twoStep ? `危険の印: ［許す…］で PIN を打つ（2 段目）。${cli}`
+    notes.push(twoStep ? `危険の印: ［許す…］で PIN を打つ（2 段目。PIN が未設定・閉じている時は通らない）。${cli}`
       : !same || odd ? `危険の印: 見えていない所が在るので Discord からは許せない。${cli}`
-      : c.pin === "locked" ? `危険の印: PIN を続けて 5 回違えたので、Discord からの危険の許しは閉じてある。CLI の \`san pin unlock\` で開ける。${cli}`
-      : `危険の印: PIN が未設定なので Discord からは許せない。CLI で \`san pin set\`。${cli}`);
+      : `危険の印: 見慣れない字か長い空白が在るので Discord からは許せない。${cli}`);
   }
   const foot = [`全 ${len(raw)} 字・${tooLong ? "切った" : "切れ無し"}`, ...notes].join("\n");
   const spec: CardSpec = {
@@ -366,6 +366,7 @@ export class Cards {
   readonly #now: () => number;
   readonly #ac = new AbortController();
   readonly #chains = new Map<string, Promise<void>>();   // 承認ごとに順に（出す・書き換えるを重ねない）
+  readonly #noticed = new Set<string>();                  // 出した（出している）PIN の知らせの id
   #stopped = false;
 
   constructor(o: CardsOptions) {
@@ -438,12 +439,9 @@ export class Cards {
     }
   }
 
-  // 旗を確かめ、PIN の状態を返す（知らない値は未設定と見る = ［許す…］を出さない）
-  async #flag(): Promise<PinState> {
-    const s = await this.#call<{ discord?: { enabled?: unknown; pin?: unknown } }>("GET", "/api/status");
+  async #flag(): Promise<void> {
+    const s = await this.#call<{ discord?: { enabled?: unknown } }>("GET", "/api/status");
     if (s.discord?.enabled !== true) throw new Disabled();
-    const pin = s.discord.pin;
-    return pin === "set" || pin === "locked" ? pin : "unset";
   }
 
   async #view(id: string): Promise<ApprovalView | null> {
@@ -497,7 +495,7 @@ export class Cards {
       try {
         let row = store.card(first.id);
         if (row && row.state !== "posting") return;   // 出した（2 枚目を出さない）
-        const pin = await this.#flag();
+        await this.#flag();
         const a = n === 0 && !row ? first : await this.#view(first.id);
         if (a === null) return;
         if (a.status !== "pending") {
@@ -510,7 +508,7 @@ export class Cards {
           const s = await this.#call<{ session: SessionView }>("GET", `/api/sessions/${encodeURIComponent(a.session_id)}`);
           const built = buildCard(a, {
             project: s.session.project.name, title: s.session.title, reason: await this.#reason(a),
-            ownerId: this.#o.ownerId, strict: this.#o.strictOf(a.turn_id), token: this.#o.token, pin,
+            ownerId: this.#o.ownerId, strict: this.#o.strictOf(a.turn_id), token: this.#o.token,
           });
           const parts: CardPart[] = built.parts.map((text) => ({ text, nonce: randomBytes(12).toString("hex"), id: null }));
           if (!store.addCard({ approvalId: a.id, sessionId: a.session_id, channelId: hand, parts, inputSha256: a.input_sha256, spec: built.spec })) return;
@@ -755,9 +753,8 @@ export class Cards {
         this.#o.log(`Discord の口: Server が押下を断った（${e.code}）`);
         if (e.code.startsWith("pin_")) {
           // PIN の断り（D8）: Server の文（残りの回数など。値は含まない）をそのまま。閉じた時は #右腕 に 1 行
-          await this.#followup(i, e.message);
-          if (e.code === "pin_wrong_locked") await this.#say(PIN_LOCKED_LINE);
-          return;
+          // 閉じた・違えたの #右腕 の 1 行は、Server の知らせ（notices）から流す（onNotice）
+          return void await this.#followup(i, e.message);
         }
         return void await this.#followup(i, `Server が断りました（${e.code}）: ${e.message}`);
       }
@@ -766,13 +763,48 @@ export class Cards {
     }
   }
 
-  // #右腕 に 1 行（オーナーを鳴らす）
+  // #右腕 に 1 行（オーナーを鳴らす）。投げない
   async #say(text: string): Promise<void> {
+    await this.#post1(text).catch(() => undefined);
+  }
+
+  async #post1(text: string): Promise<void> {
     const hand = this.#o.places.hand;
-    if (hand === null || !this.#o.places.inGuild(hand)) return;
+    if (hand === null || !this.#o.places.inGuild(hand)) throw new Retry("#右腕 がまだ無い");
     await this.#o.rest.createMessage(hand, {
       content: `<@${this.#o.ownerId}> ${text}`, allowed_mentions: { parse: [], users: [this.#o.ownerId] }, flags: MessageFlag.SuppressEmbeds,
-    }).catch(() => undefined);
+    });
+  }
+
+  // Server の知らせ（SSE の notice。Progress から）。PIN の物（kind 'pin'）だけを #右腕 に 1 行:
+  // 「本文 · セッション · 時刻」（本文は Server が作った物で、PIN も違えた値も入らない）。送れなければ HOLD_MS まで送り直す
+  onNotice(n: unknown): void {
+    const v = n as { id?: unknown; kind?: unknown; handled?: unknown } | null;
+    if (this.#stopped || !v || typeof v.id !== "string" || v.kind !== "pin" || v.handled === true || this.#noticed.has(v.id)) return;
+    const id = v.id;
+    this.#noticed.add(id);
+    if (this.#noticed.size > 1000) this.#noticed.delete(this.#noticed.values().next().value!);
+    this.#chain(`notice:${id}`, () => this.#notice(id));
+  }
+
+  async #notice(id: string): Promise<void> {
+    const inbox = await this.#call<{ info?: { id: string; kind: string; body: string; created_at: number; session: { title: string } | null }[] }>("GET", "/api/inbox");
+    const n = (inbox.info ?? []).find((x) => x.id === id && x.kind === "pin");
+    if (!n || this.#now() - n.created_at > HOLD_MS) return;
+    const text = [outletLine(n.body, 200).text, ...(n.session ? [outletLine(n.session.title, NAME_MAX).text.replace(/·/g, "･")] : []), `<t:${Math.floor(n.created_at / 1000)}:t>`].join(" · ");
+    const first = this.#now();
+    for (let k = 0; !this.#stopped; k++) {
+      try {
+        return await this.#post1(text);
+      } catch (e) {
+        const retry = e instanceof Retry || (e instanceof DiscordHttpError && (e.status === 0 || e.status === 429 || e.status >= 500));
+        if (!retry || this.#now() - first >= HOLD_MS) {
+          this.#o.log(`Discord の口: PIN の知らせを #右腕 に出せない（${why(e)}）。san inbox で見る`);
+          return;
+        }
+        if (!await this.#sleep(Math.min(RETRY_MAX_MS, (this.#o.retryBaseMs ?? RETRY_BASE_MS) * 2 ** Math.min(k, 10)))) return;
+      }
+    }
   }
 
   async #respond(i: Interaction, body: InteractionResponse): Promise<boolean> {

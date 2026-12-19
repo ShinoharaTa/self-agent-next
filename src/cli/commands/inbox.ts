@@ -9,7 +9,7 @@ type Notice = {
 };
 
 const KIND: Record<string, string> = {
-  approval: "承認", question: "質問", failed: "失敗", interrupted: "中断", done: "完了", signin_expiry: "サインイン",
+  approval: "承認", question: "質問", failed: "失敗", interrupted: "中断", done: "完了", signin_expiry: "サインイン", pin: "PIN",
 };
 
 function noticeLines(c: Cmd, n: Notice): string[] {

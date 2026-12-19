@@ -302,16 +302,23 @@ test("003-digest: 版 2 の台帳を上げると、ターンに digest の列が
   db.close();
 });
 
-test("005-pin: 版 4 の台帳を上げると、servers に PIN の列（未設定・数 0・開いている）と approvals に違えた数が足される", () => {
+test("005-pin: 版 4 の台帳を上げると、servers に PIN の列（未設定・数 0・開いている）と approvals に違えた数が足され、notices の kind に pin が足される", () => {
   const d = tmp();
   const dir = join(d.dir, "upto4");
   mkdirSync(dir, { recursive: true });
   for (const m of listMigrations().filter((x) => x.version <= 4)) copyFileSync(m.file, join(dir, basename(m.file)));
   const v4 = openLedger(d.ledger, { dir });
   const sv = seedServer(v4);
+  v4.prepare("INSERT INTO notices (id, server_id, kind, dedupe_key, body, created_at) VALUES ('n1', ?, 'done', 'k1', '前の知らせ', 1)").run(sv);
+  assert.throws(() => v4.prepare("INSERT INTO notices (id, server_id, kind, dedupe_key, body, created_at) VALUES ('n2', ?, 'pin', 'k2', 'x', 1)").run(sv), /CHECK constraint failed/);
   v4.close();
   const db = openLedger(d.ledger);
   assert.ok(currentVersion(db) >= 5);
+  // notices は作り直して kind に pin を足す（前の行は残る・索引も在る）
+  assert.deepEqual(db.prepare("SELECT id, kind, body FROM notices").all().map((r) => ({ ...r })), [{ id: "n1", kind: "done", body: "前の知らせ" }]);
+  db.prepare("INSERT INTO notices (id, server_id, kind, dedupe_key, body, created_at) VALUES ('n2', ?, 'pin', 'k2', 'x', 1)").run(sv);
+  assert.throws(() => db.prepare("INSERT INTO notices (id, server_id, kind, dedupe_key, body, created_at) VALUES ('n3', ?, 'nope', 'k3', 'x', 1)").run(sv), /CHECK constraint failed/);
+  assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'notices_open'").get());
   assert.deepEqual({ ...db.prepare("SELECT pin_hash, pin_salt, pin_params, pin_set_at, pin_fails, pin_locked_at FROM servers WHERE id = ?").get(sv) },
     { pin_hash: null, pin_salt: null, pin_params: null, pin_set_at: null, pin_fails: 0, pin_locked_at: null });
   assert.ok(db.prepare("SELECT name FROM pragma_table_info('approvals')").all().some((r) => r.name === "pin_fails"));

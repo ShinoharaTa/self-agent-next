@@ -268,7 +268,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
           quotas,
           signin: d.signin(),
           peer_check: d.peerCheck(),   // 要求元の見分けの起動時の自己診断（#50。Linux 以外は skipped）
-          discord: { enabled: discordEnabled(ctx), owner_set: d.config.discord.owner_user_id !== "", pin: pinState(ctx) },   // 値は出さない。pin は unset / set / locked（口がカードの［許す…］を決める。D8）
+          discord: { enabled: discordEnabled(ctx), owner_set: d.config.discord.owner_user_id !== "", ...(req.via === "cli" ? { pin: pinState(ctx) } : {}) },   // 値は出さない。pin（unset / set / locked。D8）はソケットの普通のシェル（via=cli）にだけ
           permission_mode: d.config.claude.permission_mode,   // 承認の形（auto / cards。docs/design/discord.md §3.5）
           counts: {
             inbox: count("SELECT COUNT(*) AS n FROM notices WHERE server_id = ? AND handled_at IS NULL"),

@@ -12,3 +12,25 @@ ALTER TABLE servers ADD COLUMN pin_locked_at INTEGER;
 
 -- カード 1 枚（承認 1 つ）で違えた数。3 回でその承認は Discord から許せない
 ALTER TABLE approvals ADD COLUMN pin_fails INTEGER NOT NULL DEFAULT 0 CHECK (pin_fails >= 0);
+
+-- PIN の知らせ（違えた・閉じた・違いの後に許した）を notices に作る（D8 のレビュー）。kind の CHECK は変えられないので作り直す（中身は写す）
+CREATE TABLE notices_new (
+  id TEXT PRIMARY KEY NOT NULL,
+  server_id TEXT NOT NULL REFERENCES servers(id),
+  kind TEXT NOT NULL CHECK (kind IN ('approval', 'question', 'failed', 'interrupted', 'done', 'signin_expiry', 'pin')),
+  session_id TEXT REFERENCES sessions(id),
+  turn_id TEXT REFERENCES turns(id),
+  approval_id TEXT REFERENCES approvals(id),
+  dedupe_key TEXT NOT NULL UNIQUE,
+  body TEXT NOT NULL,
+  due_at INTEGER,
+  created_at INTEGER NOT NULL,
+  handled_at INTEGER,
+  sent_at INTEGER,
+  send_error TEXT
+) STRICT;
+INSERT INTO notices_new (id, server_id, kind, session_id, turn_id, approval_id, dedupe_key, body, due_at, created_at, handled_at, sent_at, send_error)
+  SELECT id, server_id, kind, session_id, turn_id, approval_id, dedupe_key, body, due_at, created_at, handled_at, sent_at, send_error FROM notices;
+DROP TABLE notices;
+ALTER TABLE notices_new RENAME TO notices;
+CREATE INDEX notices_open ON notices (handled_at, due_at, created_at);

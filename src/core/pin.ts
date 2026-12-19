@@ -4,8 +4,12 @@
 // 違えた数: カード 1 枚（承認 1 つ）で 3 回 → その承認は Discord から許せない。続けて 5 回 → Discord からの危険の許しを閉じる
 // （閉じている間は正しい PIN でも 403。開けるのは CLI の `san pin unlock` か `san pin set`）。数は台帳に持ち、再起動で戻らない。成功で 0。
 // PIN の値は audit・誤りの文・ログのどこにも書かない（audit は成否と数だけ）。
+// 知らせ（notices の kind 'pin'。口が #右腕 に流し、san inbox にも出る）は Server がここで作る（口を通さず A18 を叩かれても出る）:
+// 違えるたび・閉じた時・前回の成功から違いが在った後に許した時。閉じた後・未設定の断りの audit は、同じ承認・同じ理由で 1 分に 1 行まで。
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { newId } from "../lib/id.ts";
 import { audit, type Actor } from "./audit.ts";
+import { createNotice } from "./notices.ts";
 import { CoreError, type Ctx } from "./store.ts";
 
 export const PIN_FAILS_MAX = 5;        // 続けて違えたら閉じる
@@ -20,6 +24,9 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 export type PinState = "unset" | "set" | "locked";
 export type PinStatus = { state: PinState; fails: number; fails_max: number; card_fails_max: number; set_at: number | null; locked_at: number | null };
 export type PinRefusal = { code: string; message: string };
+export const PIN_LOCKED_NOTICE = `PIN を ${PIN_FAILS_MAX} 回違えたので、Discord からの危険の許しを閉じた。CLI で開ける（san pin unlock）`;
+const AUDIT_QUIET_MS = 60_000;   // 閉じた後・未設定の断りの audit の間
+const QUIET = new Set(["pin_unset", "pin_locked"]);
 
 type Row = { pin_hash: string | null; pin_salt: string | null; pin_params: string | null; pin_set_at: number | null; pin_fails: number; pin_locked_at: number | null };
 type Params = { N: number; r: number; p: number; len: number };
@@ -91,10 +98,18 @@ export function unlockPin(ctx: Ctx, actor: Actor): void {
 // 違えた数・閉じたは、断った時もトランザクションに残る（gate は断る物を投げずに返す）
 export function checkPin(ctx: Ctx, approvalId: string, pin: string | undefined, actor: Actor): PinRefusal | null {
   const r = row(ctx);
-  const approval = ctx.db.prepare("SELECT id, pin_fails FROM approvals WHERE id = ? AND server_id = ?").get(approvalId, ctx.serverId) as { id: string; pin_fails: number };
+  const approval = ctx.db.prepare("SELECT id, session_id, turn_id, pin_fails FROM approvals WHERE id = ? AND server_id = ?").get(approvalId, ctx.serverId) as
+    { id: string; session_id: string; turn_id: string; pin_fails: number };
+  const now = ctx.clock.now();
   const refuse = (code: string, message: string, detail: Record<string, unknown> = {}): PinRefusal => {
-    audit(ctx, actor, "approval.refuse_pin", approval.id, { reason: code, ...detail });
+    const quiet = QUIET.has(code) && ctx.db.prepare(
+      `SELECT 1 FROM audit WHERE server_id = ? AND target = ? AND action = 'approval.refuse_pin' AND json_extract(detail, '$.reason') = ? AND at > ? LIMIT 1`,
+    ).get(ctx.serverId, approval.id, code, now - AUDIT_QUIET_MS);
+    if (!quiet) audit(ctx, actor, "approval.refuse_pin", approval.id, { reason: code, ...detail });
     return { code, message };
+  };
+  const notify = (body: string): void => {
+    createNotice(ctx, { kind: "pin", dedupeKey: `pin:${newId("n", now)}`, body, sessionId: approval.session_id, turnId: approval.turn_id });
   };
   if (r.pin_hash === null || r.pin_salt === null || r.pin_params === null) {
     return refuse("pin_unset", "PIN が未設定なので、Discord から危険の印は許せない（CLI で san pin set。許すなら CLI で san approve <id> --danger）");
@@ -112,6 +127,13 @@ export function checkPin(ctx: Ctx, approvalId: string, pin: string | undefined, 
   const got = derive(pinProblem(pin) === null ? pin : "", Buffer.from(r.pin_salt, "hex"), params);
   if (got.length === want.length && timingSafeEqual(got, want) && pinProblem(pin) === null) {
     if (r.pin_fails !== 0) ctx.db.prepare("UPDATE servers SET pin_fails = 0 WHERE id = ?").run(ctx.serverId);
+    // 前回の成功から違えた数（閉じた・開けたをまたいで数える）
+    const since = (ctx.db.prepare(
+      `SELECT COUNT(*) AS n FROM audit WHERE server_id = ? AND action = 'approval.refuse_pin' AND json_extract(detail, '$.reason') IN ('pin_wrong', 'pin_wrong_locked')
+         AND seq > COALESCE((SELECT MAX(seq) FROM audit WHERE server_id = ? AND action = 'pin.ok'), 0)`,
+    ).get(ctx.serverId, ctx.serverId) as { n: number }).n;
+    audit(ctx, actor, "pin.ok", approval.id);
+    if (since > 0) notify(`PIN で危険の印を許した（前回の成功から ${since} 回違えた）`);
     return null;
   }
   const fails = r.pin_fails + 1;
@@ -121,8 +143,10 @@ export function checkPin(ctx: Ctx, approvalId: string, pin: string | undefined, 
   ctx.db.prepare("UPDATE approvals SET pin_fails = ? WHERE id = ?").run(cardFails, approval.id);
   if (locked) {
     audit(ctx, actor, "pin.lock", ctx.serverId, { fails });
+    notify(PIN_LOCKED_NOTICE);
     return refuse("pin_wrong_locked", `PIN が違う。続けて ${PIN_FAILS_MAX} 回違えたので、Discord からの危険の許しを閉じた（CLI の san pin unlock で開ける）`, { fails, card_fails: cardFails });
   }
   const cardLeft = PIN_CARD_FAILS_MAX - cardFails;
+  notify(`PIN を違えた（残り ${PIN_FAILS_MAX - fails} 回で閉じる・このカードは残り ${cardLeft} 回）`);
   return refuse("pin_wrong", `PIN が違う（このカードで残り ${cardLeft} 回・続けて違えて閉じるまで残り ${PIN_FAILS_MAX - fails} 回）`, { fails, card_fails: cardFails });
 }

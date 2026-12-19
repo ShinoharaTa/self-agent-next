@@ -3,7 +3,7 @@
 import { newId } from "../lib/id.ts";
 import { CoreError, type Ctx } from "./store.ts";
 
-export type NoticeKind = "approval" | "question" | "failed" | "interrupted" | "done" | "signin_expiry";
+export type NoticeKind = "approval" | "question" | "failed" | "interrupted" | "done" | "signin_expiry" | "pin";   // pin は D8（005-pin）
 export type NoticeRow = {
   id: string; server_id: string; kind: NoticeKind; session_id: string | null; turn_id: string | null; approval_id: string | null;
   dedupe_key: string; body: string; due_at: number | null; created_at: number; handled_at: number | null; sent_at: number | null; send_error: string | null;

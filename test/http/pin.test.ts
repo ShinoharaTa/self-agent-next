@@ -12,7 +12,7 @@ import type { PeerOrigin } from "../../src/os/peer.ts";
 import { FakeRuntime, type FakeStep } from "../../src/runtime/fake.ts";
 import { san } from "../cli/cli.ts";
 import { FakeScopes, USAGE } from "../helpers/harness.ts";
-import { asClaude, startApp, until, type App, type CallOpts } from "./app.ts";
+import { asClaude, fakeClockOf, startApp, until, type App, type CallOpts } from "./app.ts";
 
 const OWNER_ID = "90001";
 const OTHER_ID = "90002";
@@ -261,6 +261,61 @@ test("A18 の PIN: 無い・違い 403・他人は数えない・正しければ
     if (!f.startsWith("ledger.sqlite")) continue;
     const bytes = readFileSync(join(dir, f));
     for (const v of [PIN, WRONG]) assert.equal(bytes.indexOf(Buffer.from(v)), -1, `${f} に PIN`);
+  }
+});
+
+test("知らせ（口を通さず A18 を直に叩いても Server が作る）: 違えるたび・閉じた時・違いの後に許した時。san inbox に出る。閉じた後・未設定の断りの audit は 1 分に 1 行。A3 の discord.pin は via=cli だけ", async () => {
+  const s = await start([chain([DANGER, DANGER])]);
+  app = s.app;
+  assert.equal((await san(app, ["pin", "set"], { readSecret: typed(PIN, PIN) })).code, 0);
+  const p = await app.project();
+  await app.call("POST", "/api/sessions", { via: "socket", body: { project_id: p.id, title: "#50 の残り", text: "消して" } });
+  const seen = new Set<string>();
+  const decide = (c: { id: string; proof: Record<string, string> }, body: Record<string, unknown>) =>
+    as(app!, s.peer, DISCORD, "POST", `/api/approvals/${c.id}/decision`, { body: { ...c.proof, ...body } });
+  const pins = async (): Promise<{ body: string; session: { title: string } | null; approval?: unknown }[]> =>
+    ((await app!.call("GET", "/api/inbox", { via: "socket" })).json.info as { kind: string; body: string; session: { title: string } | null }[]).filter((n) => n.kind === "pin");
+
+  const c1 = await nextCard(app, s.peer, seen);
+  assert.equal((await decide(c1, { behavior: "allow", confirm: true, pin: WRONG })).json.error.code, "pin_wrong");
+  let n = await pins();
+  assert.deepEqual(n.map((x) => [x.body, x.session?.title, x.approval]), [["PIN を違えた（残り 4 回で閉じる・このカードは残り 2 回）", "#50 の残り", undefined]]);
+  assert.equal((await decide(c1, { behavior: "allow", confirm: true, pin: PIN })).status, 200);
+  n = await pins();
+  assert.equal(n.length, 2);
+  assert.equal(n[1]!.body, "PIN で危険の印を許した（前回の成功から 1 回違えた）");
+  const inbox = await san(app, ["inbox"]);
+  assert.ok(inbox.out.filter((l) => l.startsWith("PIN #50 の残り")).length === 2, inbox.text);
+
+  // 閉じた知らせ（続けて 4 回違えた後の 5 回目）
+  const c2 = await nextCard(app, s.peer, seen);
+  app.running.ctx.db.prepare("UPDATE servers SET pin_fails = 4").run();
+  assert.equal((await decide(c2, { behavior: "allow", confirm: true, pin: WRONG })).json.error.code, "pin_wrong_locked");
+  n = await pins();
+  assert.equal(n.at(-1)!.body, "PIN を 5 回違えたので、Discord からの危険の許しを閉じた。CLI で開ける（san pin unlock）");
+  assert.equal(n.length, 3, "閉じた時は違えたの知らせでなく閉じたの知らせ 1 つ");
+  // 閉じた後の断りは知らせを作らず、audit は同じ承認・同じ理由で 1 分に 1 行
+  const lockedRows = (): number => (app!.running.ctx.db.prepare("SELECT COUNT(*) AS n FROM audit WHERE target = ? AND action = 'approval.refuse_pin' AND json_extract(detail, '$.reason') = 'pin_locked'").get(c2.id) as { n: number }).n;
+  for (let i = 0; i < 3; i++) assert.equal((await decide(c2, { behavior: "allow", confirm: true, pin: PIN })).json.error.code, "pin_locked");
+  assert.equal(lockedRows(), 1);
+  fakeClockOf(app).advance(61_000);
+  assert.equal((await decide(c2, { behavior: "allow", confirm: true, pin: PIN })).json.error.code, "pin_locked");
+  assert.equal(lockedRows(), 2);
+  assert.equal((await pins()).length, 3);
+  // 未設定も同じ
+  assert.equal((await san(app, ["pin", "clear"])).code, 0);
+  for (let i = 0; i < 3; i++) assert.equal((await decide(c2, { behavior: "allow", confirm: true, pin: PIN })).json.error.code, "pin_unset");
+  assert.equal((app.running.ctx.db.prepare("SELECT COUNT(*) AS n FROM audit WHERE target = ? AND action = 'approval.refuse_pin' AND json_extract(detail, '$.reason') = 'pin_unset'").get(c2.id) as { n: number }).n, 1);
+  // 知らせにも PIN の値は無い
+  for (const x of await pins()) for (const v of [PIN, WRONG]) assert.ok(!x.body.includes(v));
+
+  // A3 の discord.pin: ソケットの普通のシェルだけ
+  await app.pair();
+  assert.equal((await app.call("GET", "/api/status", { via: "socket" })).json.discord.pin, "unset");
+  assert.equal((await app.call("GET", "/api/status")).json.discord.pin, undefined, "TCP");
+  for (const who of [DISCORD, HAND, UNKNOWN]) {
+    const r = await as(app, s.peer, who, "GET", "/api/status");
+    assert.equal(r.json?.discord?.pin, undefined, `${who.kind} ${r.status}`);   // 右腕は A3 自体が 403
   }
 });
 

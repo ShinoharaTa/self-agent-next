@@ -28,7 +28,7 @@ approvals(id PK, server_id ! →servers, session_id ! →sessions, turn_id ! →
   -- INDEX(status,expires_at)／INDEX(session_id)。rule = 当たった型の名前（§5.3）。kinds = 当たった型の全部の JSON の配列（D4 の 003-digest。質問と古い行は NULL）。via（決めた入口）: 'web'|'cli'|'discord'|'timer'|'system'。card_* は A26（D2a の 002-discord）
 quotas(server_id ! →servers, runtime !, account !, window ! DEFAULT '', status ! in('allowed','warning','rejected'), resets_at int, seen_at int !, raw,
   PRIMARY KEY(server_id,runtime,account,window))                  -- account = 設定に書いた名前（メールは持たない）。window = 'five_hour' など（無い基盤は ''）
-notices(id PK, server_id ! →servers, kind ! in('approval','question','failed','interrupted','done','signin_expiry'),
+notices(id PK, server_id ! →servers, kind ! in('approval','question','failed','interrupted','done','signin_expiry','pin'),
   session_id →sessions, turn_id →turns, approval_id →approvals, dedupe_key ! UNIQUE, body !, due_at int, created_at int !,
   handled_at int, sent_at int, send_error)                        -- INDEX(handled_at,due_at,created_at)
 devices(id PK, token_hash ! UNIQUE, label !, created_at int !, last_seen_at int, revoked_at int)
@@ -203,7 +203,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 |---|---|---|---|
 | A1 | GET `/api/health` | 0 | → `{ok}` |
 | A2 | GET `/api/me` | 1 | → `{level:1\|2, device?:{id,label}}` |
-| A3 | GET `/api/status` | 1 | → `{server:{id,name,version,boot_at}, quotas:[{runtime,account,window,status,resets_at,seen_at}], signin:[{runtime,signed_in,expires_at,checked_at}], counts:{inbox,running,queued,quota_wait}, peer_check, discord:{enabled,owner_set,pin}}`（最初の画面の上の 1 行。`pin` は `unset` / `set` / `locked`。口がカードの［許す…］を決める。D8）。`peer_check` は要求元の見分け（§5.5 の 5）の起動時の自己診断 `ok` / `broken` / `skipped`（Linux 以外）。signin は `notify/signin` がメモリに持つ最後の `probe` の結果（起動の 30 秒後に 1 回、以後 24 時間ごと。まだ無ければ `[]`）。`discord` は止め手の旗と、設定の `discord.owner_user_id` が在るか（値は出さない） |
+| A3 | GET `/api/status` | 1 | → `{server:{id,name,version,boot_at}, quotas:[{runtime,account,window,status,resets_at,seen_at}], signin:[{runtime,signed_in,expires_at,checked_at}], counts:{inbox,running,queued,quota_wait}, peer_check, discord:{enabled,owner_set,pin?}}`（最初の画面の上の 1 行。`pin` は `unset` / `set` / `locked` で、ソケットの `via=cli` にだけ出す（TCP・discord・hand・unknown には出さない。D8））。`peer_check` は要求元の見分け（§5.5 の 5）の起動時の自己診断 `ok` / `broken` / `skipped`（Linux 以外）。signin は `notify/signin` がメモリに持つ最後の `probe` の結果（起動の 30 秒後に 1 回、以後 24 時間ごと。まだ無ければ `[]`）。`discord` は止め手の旗と、設定の `discord.owner_user_id` が在るか（値は出さない） |
 | A4 | GET `/api/inbox` | 1 右腕 ○ | → `{waiting:[Notice], info:[Notice]}`。waiting = approval・question・failed・interrupted、info = done・signin_expiry。各組は「`due_at` の在る物を近い順 → 無い物を古い順」（時間切れ済みの承認は `due_at` が NULL なので、生きている承認より前に来ない）。Notice = `{id,kind,session:{id,title,project,runtime,server},approval?,body,due_at,created_at}`。留め具の「ほかに N」は、開いているセッションの分を除いてクライアントが数える |
 | A5 | POST `/api/notices/:id/ack` | 1 | → 204（片付ける。pending の承認の行は 409） |
 | A6 | GET `/api/projects` | 1 右腕 ○ | → `[Project]` = `{id,name,path,runtime,policy}` |
@@ -256,7 +256,9 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 - 形: 6 桁以上の数字か、数字だけでない 8 字以上。64 字まで・制御文字と前後の空白は不可
 - A18 の `via=discord`・危険の印の allow の順: 3 項目の照合（403 `discord_mismatch`。数えない）→ `confirm`（409）→ PIN。PIN の 403: `pin_unset`（未設定）・`pin_locked`（閉じている。正しくても）・`pin_card_closed`（その承認で 3 回違えた）・`pin_required`（無い。数えない）・`pin_wrong`（違い。文に残りの回数）・`pin_wrong_locked`（違いで続けて 5 回目 = いま閉じた）。比べ方は `timingSafeEqual`。成功で続けて違えた数は 0
 - 数: 続けて違えた数（`servers.pin_fails`）と承認ごとの数（`approvals.pin_fails`）は台帳に持ち、再起動で戻らない。5 回で閉じる（`pin_locked_at`）。開けるのは A34（`san pin unlock`）か A32（`san pin set`）
-- audit: `approval.refuse_pin`（`{reason, fails?, card_fails?}`）・`pin.lock`・`pin.set`・`pin.clear`・`pin.unlock`。PIN の値はどこにも書かない
+- 知らせ（notices の kind `pin`。Server が照合の中で作る。口を通さず A18 を叩かれても出る）: 違えるたび「PIN を違えた（残り N 回で閉じる・このカードは残り M 回）」・閉じた時「PIN を 5 回違えたので、Discord からの危険の許しを閉じた。CLI で開ける（san pin unlock）」・前回の成功から違いが在った後に許した時「PIN で危険の印を許した（前回の成功から N 回違えた）」。承認に結び付けない（決まっても片付かない。`san ack` で片付ける）。PIN も違えた値も入れない
+- audit: `approval.refuse_pin`（`{reason, fails?, card_fails?}`。`pin_locked`・`pin_unset` は同じ承認・同じ理由で 1 分に 1 行まで）・`pin.ok`・`pin.lock`・`pin.set`・`pin.clear`・`pin.unlock`。PIN の値はどこにも書かない
+- 限界: 口の unit に入った者（同じ uid）は、オーナーが 1 回打てば平文の PIN を見られる（PIN が守るのは Discord のアカウントだけを取られた時）。台帳を読めた者は 6 桁の数字なら手元で約 1 日で総当たりできる（同じ uid は守りの外）。modal の欄は伏せ字にならない
 
 ## 5. 承認
 ### 5.1 判定の順（`src/approvals/rules.ts`。先に当たった物で決まる）
