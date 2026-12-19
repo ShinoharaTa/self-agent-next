@@ -22,7 +22,7 @@ let proxy: Server;
 let settings: string;
 let proxyRun: string;   // 有効と答える Server の XDG_RUNTIME_DIR
 
-// D2a の discord_enabled が入るまでの間、一時の Server の status に discord_enabled:true を足して渡す口（テストの台だけ）
+// 一時の Server の status の discord.enabled を true にして渡す口（テストの台だけ。要求元は外のまま = 進み具合は A27 で断られて出ない）
 function startProxy(target: string, sock: string): Promise<Server> {
   const s = createServer((req, res) => {
     const up = request({ socketPath: target, method: req.method, path: req.url, headers: req.headers, agent: false }, (r) => {
@@ -30,7 +30,10 @@ function startProxy(target: string, sock: string): Promise<Server> {
       r.on("data", (c: Buffer) => chunks.push(c));
       r.on("end", () => {
         let body = Buffer.concat(chunks).toString("utf8");
-        if (req.url === "/api/status" && r.statusCode === 200) body = JSON.stringify({ ...JSON.parse(body), discord_enabled: true });
+        if (req.url === "/api/status" && r.statusCode === 200) {
+          const j = JSON.parse(body);
+          body = JSON.stringify({ ...j, discord: { ...j.discord, enabled: true } });
+        }
         const headers = { ...r.headers };
         delete headers["content-length"];
         res.writeHead(r.statusCode ?? 502, headers);
@@ -98,7 +101,7 @@ test("口の設定: 0600 でなければ・知らない鍵・空のトークン�
   assert.throws(() => loadPortSettings(join(tmp.dir, "none.json")), /ファイルが無い/);
 });
 
-test("Server の status に discord_enabled が無い（D2a の前）なら、繋がずに 3 で終わる", async () => {
+test("Server の status の discord.enabled が true でなければ、繋がずに 3 で終わる", async () => {
   const before = fake.gw.conns.length;
   const logs: string[] = [];
   const port = await startPort({ env: envFor(app.env.XDG_RUNTIME_DIR!), log: (l) => logs.push(l) });

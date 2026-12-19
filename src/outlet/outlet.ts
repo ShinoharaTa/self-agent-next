@@ -4,7 +4,9 @@
 // - 秘密らしい文字列: 英大小・数字（2 個以上）が混ざる 20 字以上の連なり（厳しい設定では 12 字以上。識別子の形は除く）・
 //   名前が秘密らしい KEY=値・KEY: 値・"key": "値" の値・PEM の囲い・Authorization などのヘッダの値・Bearer / Bot / Basic / token の後ろ・
 //   URL の user:pass@・curl -u・sshpass -p・mysql -p
-// - 漏れと伏せ過ぎがぶつかる時は、漏らさない側に倒す
+// - 漏れと伏せ過ぎがぶつかる時は、漏らさない側に倒す。伏せの例外（見本の <…>・関数の呼び出し・$変数・短い語）は、値に英数字の
+//   16 字以上の連なりが在れば使わない。厳しい設定では短い語の例外も使わない（PR #79 の再確認。D6）。比べる式（=== ==）の右の文字列も見る
+// - Discord の記法を無害にする（D6。§5 の「出口で潰す」）: @everyone・@here・<@id> の類・偽のリンク [文](URL)・閉じ忘れの ```
 // - 伏せた所は MASK に替え、伏せた数を末尾に書く。長さの上限を超えたら切って印を付ける
 // 限界（言い換えた秘密・小文字だけの裸の値・日本語の後ろの値など。discord.md §5）は抜ける。鳴子であって柵ではない。
 import { MASK } from "../discord/redact.ts";
@@ -74,13 +76,17 @@ function keyish(name: string, before: string): boolean {
   return KEY_PARTS.some((k) => joined.includes(k)) || KEY_ENDS.some((k) => joined.endsWith(k));
 }
 
-// 値が秘密でない形か（数字だけ・真偽・null の類・8 字未満の小文字の語・小文字の識別子の並び・関数の呼び出し・見本・参照）
-function harmless(raw: string, name: string): boolean {
+// 値が秘密でない形か（数字だけ・真偽・null の類・8 字未満の小文字の語・小文字の識別子の並び・関数の呼び出し・見本・参照）。
+// 英数字の 16 字以上の連なりが在れば、見本・関数・参照の形でも秘密とみる（例外を使って秘密を通さない）。厳しい設定では短い語も秘密とみる
+const LONG_ALNUM = /[A-Za-z0-9]{16,}/;
+function harmless(raw: string, name: string, strict: boolean): boolean {
   const v = raw.replace(/^\\?["']|\\?["']$/g, "");
-  if (v === "" || v.startsWith("$") || v.startsWith("<") || v.includes(MASK) || /^\*+$/.test(v)) return true;
+  if (v === "" || v.includes(MASK) || /^\*+$/.test(v)) return true;
   if (/^-?\d+(?:\.\d+)?$/.test(v)) return !NUMERIC_KEYS.has(nameWords(name).at(-1) ?? "");
   if (/^(?:true|false|null|none|nil|undefined|yes|no|on|off)$/i.test(v)) return true;
-  if (/^[a-z]{1,7}$/.test(v)) return true;
+  if (LONG_ALNUM.test(v)) return false;
+  if (v.startsWith("$") || v.startsWith("<")) return true;
+  if (!strict && /^[a-z]{1,7}$/.test(v)) return true;
   if (/^[a-z]+(?:[_.][a-z]+)+$/.test(v)) return true;
   if (/^[A-Za-z_$][\w$.]*\(/.test(v)) return true;
   return false;
@@ -121,19 +127,19 @@ function secretRun(s: string, min: number): boolean {
 }
 
 // KEY=値 の類。名前が秘密らしくない所は、名前の分だけ進めて探し直す（区切りの : の後ろの URL などを飲み込まない）
-function replaceKv(t: string, masked: () => string): string {
+function replaceKv(t: string, masked: () => string, strict: boolean): string {
   let out = "";
   let last = 0;
   KV.lastIndex = 0;
   for (let m = KV.exec(t); m; m = KV.exec(t)) {
     const [all, q1, k, q2, s1, sep, s2, v] = m as unknown as string[];
-    if (!keyish(k!, t.charAt(m.index - 1)) || harmless(v!, k!)) {
+    if (!keyish(k!, t.charAt(m.index - 1)) || harmless(v!, k!, strict)) {
       KV.lastIndex = m.index + (q1!.length + k!.length || 1);
       continue;
     }
     const tail = /^[^"'\\]/.test(v!) ? (v!.match(/[}\]),;。、]+$/)?.[0] ?? "") : "";
     const quote = /^\\"/.test(v!) ? '\\"' : /^["']/.test(v!) ? v![0]! : "";
-    if (tail && harmless(v!.slice(0, -tail.length), k!)) {
+    if (tail && harmless(v!.slice(0, -tail.length), k!, strict)) {
       KV.lastIndex = m.index + all!.length;
       continue;
     }
@@ -141,6 +147,32 @@ function replaceKv(t: string, masked: () => string): string {
     last = m.index + all!.length;
   }
   return out + t.slice(last);
+}
+
+// 比べる式（token === "値"・password == '値'・!==・!=）の右の文字列。名前が秘密らしく、値が秘密でない形でなければ伏せる
+const COMPARE = /(?<![\w.])([A-Za-z_][\w.]*)(\s*)(===?|!==?)(\s*)(["'])([^"'\n]*)\5/g;
+function replaceCompare(t: string, masked: () => string, strict: boolean): string {
+  return t.replace(COMPARE, (m, k: string, s1: string, op: string, s2: string, q: string, v: string) => {
+    const name = k.split(".").at(-1) ?? k;
+    if (!keyish(name, "") || harmless(v, name, strict)) return m;
+    return `${k}${s1}${op}${s2}${q}${masked()}${q}`;
+  });
+}
+
+// Discord の記法を無害にする（§5・D6）。allowed_mentions は空で送るので鳴りはしないが、見た目でも出さない。
+// - @everyone・@here は全角の ＠ に、<@id>・<@!id>・<@&id>・<#id> は全角の ＜ に
+// - [文](URL) の偽のリンクは「文（URL）」にして、行き先を見せる
+const MENTION_ALL = /@(everyone|here)\b/gi;
+const MENTION_ID = /<(@[!&]?|#)(\d+)>/g;
+const MASKED_LINK = /\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"\n]*")?\s*\)/g;
+function defuse(t: string): string {
+  return t.replace(MASKED_LINK, (_m, text: string, url: string) => `${text}（${url}）`)
+    .replace(MENTION_ALL, "＠$1").replace(MENTION_ID, "＜$1$2>");
+}
+
+const FENCE = "```";
+function fences(t: string): number {
+  return t.split(FENCE).length - 1;
 }
 
 export function outlet(input: string, opts: OutletOptions = {}): OutletResult {
@@ -168,7 +200,8 @@ export function outlet(input: string, opts: OutletOptions = {}): OutletResult {
   // Bearer など: 値が 6 字以上の ASCII で、数字・大文字・記号を含むか 16 字以上なら、後ろに何が続いても伏せる（「Basic authentication」は残す）
   t = t.replace(SCHEME, (m, scheme: string, sp: string, v: string) =>
     v.includes(MASK) || !(/[\dA-Z._~+/=:-]/.test(v) || v.length >= 16) ? m : `${scheme}${sp}${masked()}`);
-  t = replaceKv(t, masked);
+  t = replaceKv(t, masked, opts.strict === true);
+  t = replaceCompare(t, masked, opts.strict === true);
   // check-secrets の型と、足した型
   for (const p of [...SECRET_PATTERNS.map((x) => new RegExp(x.source, x.flags + "g")), ...EXTRA_PATTERNS]) {
     t = t.replace(p, (...a: unknown[]) => {
@@ -186,14 +219,18 @@ export function outlet(input: string, opts: OutletOptions = {}): OutletResult {
   const runMin = opts.strict ? RUN_MIN_STRICT : RUN_MIN;
   t = t.replace(RUN, (m) => (secretRun(m, runMin) ? masked() : m));
 
+  t = defuse(t);
+
   const foot = n > 0 ? `\n（伏せた ${n} か所）` : "";
   let cut = false;
-  if ([...t].length + [...foot].length > max) {
+  // 閉じ忘れの ``` は末尾で閉じる（切った後に数え直す。閉じの分を空けて切る）
+  const close = (s: string): string => (fences(s) % 2 === 1 ? `${s}\n${FENCE}` : s);
+  if ([...close(t)].length + [...foot].length > max) {
     const mark = `…［切った・全 ${[...t].length} 字］`;
-    t = [...t].slice(0, Math.max(0, max - [...foot].length - [...mark].length)).join("") + mark;
+    t = [...t].slice(0, Math.max(0, max - [...foot].length - [...mark].length - FENCE.length - 1)).join("") + mark;
     cut = true;
   }
-  return { text: t + foot, masked: n, cut };
+  return { text: close(t) + foot, masked: n, cut };
 }
 
 // 秘密の置き場を読んだターンの進み具合の 1 行（§3.2 の (1)）。パスの最後の名前まで。中身は出さない

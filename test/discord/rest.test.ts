@@ -218,3 +218,20 @@ test("redact: トークン・webhook の URL・interaction の token・Authoriza
   assert.ok(!j.includes("some-other-secret-value"));
   assert.ok(j.includes(`"token":"${MASK}"`));
 });
+
+test("行き先を変える応答（3xx）は追わずに誤りにする（トークンを別の所へ運ばない）", async () => {
+  fake.rest.on((r) => r.path === "/api/v10/gateway/bot", { status: 302, headers: { Location: "http://127.0.0.1:9/elsewhere" } });
+  await assert.rejects(rest().gatewayBot(), (e: unknown) => e instanceof DiscordHttpError && e.status === 0 && !e.message.includes(TOKEN));
+  assert.equal(fake.rest.requests.length, 1, "追わない");
+});
+
+test("道: guild の channel の一覧・channel の webhook の一覧（D6）", async () => {
+  const r = rest();
+  const ch = await r.createChannel("10", { name: "proj", type: 0 });
+  await r.createWebhook(ch.id, { name: "san" });
+  assert.deepEqual((await r.guildChannels("10")).map((c) => c.name), ["proj"]);
+  const hooks = await r.channelWebhooks(ch.id);
+  assert.equal(hooks.length, 1);
+  assert.equal(hooks[0]!.name, "san");
+  assert.deepEqual(fake.rest.requests.slice(2).map((x) => `${x.method} ${x.path.replace("/api/v10", "")}`), ["GET /guilds/10/channels", `GET /channels/${ch.id}/webhooks`]);
+});

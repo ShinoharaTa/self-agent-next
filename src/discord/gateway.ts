@@ -3,7 +3,7 @@
 //   → identify（初回・やり直せない時）か resume（session_id・seq・resume_gateway_url が在る時）→ dispatch を呼び戻しへ。
 // op 7 は切って resume。op 9 は d が true なら resume、false なら identify し直し（どちらも繋ぎ直しの待ちに数える）。
 // close の番号: やり直せない物（認証・intents・版・shard の誤り）は止まって誤りを出す。4007・4009 は identify し直し。ほかは resume。
-// resume の URL に繋げない（hello が来ない）時は session を捨てて /gateway/bot へ戻る。
+// resume の URL に繋げない（hello が来ない）事が RESUME_BROKEN_MAX 回続いたら session を捨てて /gateway/bot へ戻る（短い回線断では resume する）。
 // identify の嵐の守り: 繋ぎ直しは指数の待ち（1 秒から倍々・上限 5 分 = 1 日の identify が上限 1000 を超えない）。
 //   identify の間は最低 5 秒。/gateway/bot の session_start_limit の残りが少なければ reset_after まで待つ。
 // URL は allowUrl で確かめ、外れたら止まる（行き先の差し替えの守り。main.ts が決める）。
@@ -17,6 +17,7 @@ export const IDENTIFY_INTERVAL_MS = 5_000;      // identify の間の最低
 export const START_LIMIT_FLOOR = 50;            // session_start_limit の残りがこれ以下なら reset_after まで待つ
 export const HELLO_TIMEOUT_MS = 30_000;         // 繋いだ後 hello が来なければ切る
 export const MIN_HEARTBEAT_MS = 1_000;          // heartbeat_interval がこれ未満・有限でなければ切る
+export const RESUME_BROKEN_MAX = 3;             // resume の URL に hello の前に切れる事がこの回数続いたら session を捨てる
 // 口から閉じる時の番号。1000・1001 で閉じると Discord は session を消すので、resume したい時は 4000 番台で閉じる
 const CLOSE_RESUME = 4900;
 
@@ -82,6 +83,7 @@ export class Gateway {
   #acked = true;
   #helloSeen = false;
   #failures = 0;
+  #brokenResumes = 0;   // resume の URL に続けて繋げなかった回数（hello が来たら 0）
   #stopped = false;
   #retry: ReturnType<typeof setTimeout> | null = null;
   #lastIdentifyAt = -Infinity;
@@ -245,6 +247,7 @@ export class Gateway {
     switch (p.op) {
       case Op.Hello: {
         this.#helloSeen = true;
+        this.#brokenResumes = 0;
         if (this.#helloTimer) clearTimeout(this.#helloTimer);
         this.#helloTimer = null;
         const interval = (p.d as Hello | null)?.heartbeat_interval;
@@ -359,11 +362,17 @@ export class Gateway {
     this.#retry = setTimeout(() => { this.#retry = null; void this.#connect(); }, 0);
   }
 
-  // hello の前に切れた: resume の URL なら session を捨てて /gateway/bot へ戻る
+  // hello の前に切れた: resume の URL に RESUME_BROKEN_MAX 回続けて繋げなければ、session を捨てて /gateway/bot へ戻る
   #afterBrokenConnect(): void {
     if (this.#session) {
-      this.#log("Gateway: resume の URL に繋げない。/gateway/bot へ戻って identify する");
-      this.#resetSession();
+      this.#brokenResumes += 1;
+      if (this.#brokenResumes >= RESUME_BROKEN_MAX) {
+        this.#log(`Gateway: resume の URL に ${this.#brokenResumes} 回続けて繋げない。/gateway/bot へ戻って identify する`);
+        this.#brokenResumes = 0;
+        this.#resetSession();
+      } else {
+        this.#log(`Gateway: resume の URL に繋げない（${this.#brokenResumes}/${RESUME_BROKEN_MAX}）。待って resume し直す`);
+      }
     }
     this.#scheduleReconnect();
   }

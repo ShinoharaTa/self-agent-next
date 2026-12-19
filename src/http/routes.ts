@@ -160,8 +160,9 @@ export function projectView(p: ProjectRow): { id: string; name: string; path: st
   return { id: p.id, name: p.name, path: p.path, runtime: p.runtime, policy: json(p.policy) ?? {} };
 }
 
-export function turnView(t: TurnRow): { id: string; status: string; attempt: number; retry_due_at: number | null; error_kind: string | null; usage: unknown; digest: Digest | null } {
-  return { id: t.id, status: t.status, attempt: t.attempt, retry_due_at: t.retry_due_at, error_kind: t.error_kind, usage: json(t.usage), digest: parseDigest(t.digest) };
+// origin・via は頼んだ人（discord.md §1.3 の開始の行。D6 で足した）
+export function turnView(t: TurnRow): { id: string; status: string; attempt: number; retry_due_at: number | null; error_kind: string | null; usage: unknown; digest: Digest | null; origin: string; via: string } {
+  return { id: t.id, status: t.status, attempt: t.attempt, retry_due_at: t.retry_due_at, error_kind: t.error_kind, usage: json(t.usage), digest: parseDigest(t.digest), origin: t.origin, via: t.via };
 }
 
 export function approvalView(a: ApprovalRow): Record<string, unknown> {

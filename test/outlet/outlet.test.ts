@@ -114,3 +114,50 @@ test("右腕への報告の囲い: データの囲い + 固定の注意書き。
   assert.equal(r.match(/<\/?san-report/g)!.length, 2);
   assert.ok(r.includes("＜/san-report>") && r.includes("＜san-report session="));
 });
+
+// PR #79 の再確認（D6 で出口を繋ぐ前に直す）: 伏せの例外（見本の <…>・関数の呼び出し・$変数・${X:-既定値}・短い語・=== / ==）で秘密が素通りしない
+test("伏せの例外で秘密を通さない: 値に英数字の 16 字以上の連なりが在れば例外にしない", () => {
+  const low = rep("abcdefghijkl", 3);   // 小文字だけ 36 字
+  const leak = [
+    `TOKEN=<${low}>`,
+    `{"token": "<${low}>"}`,
+    `API_KEY=getenv(${low}`,
+    `API_KEY=\${X:-${low}}`,
+    `if (token === "${low}") {`,
+    `if (password == '${low}')`,
+    `if (secret !== "${low}")`,
+  ];
+  for (const c of leak) {
+    for (const strict of [false, true]) {
+      const r = outlet(c, { strict });
+      assert.ok(!r.text.includes(low), `${strict ? "厳しい" : "ふつう"}: ${c} → ${r.text}`);
+      assert.ok(r.masked >= 1, c);
+    }
+  }
+  const keep = ["PASSWORD=<your-password>", "const apiKey = getApiKey();", "if (token === null)", "API_KEY=$API_KEY", 'if (mode === "production")'];
+  for (const c of keep) for (const strict of [false, true]) assert.equal(outlet(c, { strict }).text, c, c);
+});
+
+test("厳しい設定では短い語の例外も使わない", () => {
+  assert.equal(outlet("password=hunter").text, "password=hunter", "ふつうは 8 字未満の小文字の語を残す");
+  const r = outlet("password=hunter", { strict: true });
+  assert.ok(!r.text.includes("hunter"), r.text);
+  assert.ok(!outlet("if (password == 'hunter')", { strict: true }).text.includes("hunter"));
+});
+
+test("Discord の記法を無害にする: @everyone・@here・<@id>・偽のリンク・閉じ忘れの ```", () => {
+  const r = outlet("@everyone と @here と <@90001> と <@!90001> と <@&90002> と <#90003>");
+  assert.ok(!/@everyone|@here|<@|<#/.test(r.text), r.text);
+  assert.ok(r.text.includes("＠everyone") && r.text.includes("＜@90001>"), r.text);
+  const link = outlet("ここを押す [安全なページ](https://evil.test/x) です").text;
+  assert.ok(!/\]\(/.test(link), link);
+  assert.ok(link.includes("安全なページ（https://evil.test/x）"), "行き先を見せる");
+  const open = outlet("前\n```sh\nnpm test\n").text;
+  assert.equal(open.split("```").length - 1, 2, "閉じる");
+  assert.ok(open.endsWith("```"));
+  assert.equal(outlet("```a``` と ```b```").text, "```a``` と ```b```", "閉じている物は変えない");
+  // 切った時も閉じた形で上限に収まる
+  const long = outlet("```\n" + rep("x", 3000), { max: 100 });
+  assert.ok(long.cut && [...long.text].length <= 100, long.text);
+  assert.equal(long.text.split("```").length - 1, 2);
+});

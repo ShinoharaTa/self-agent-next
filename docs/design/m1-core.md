@@ -211,7 +211,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | A8 | PATCH `/api/projects/:id` | 2 | `{name?,policy?}` → Project。422: `policy` が §5.4 に反する |
 | A9 | GET `/api/sessions?project=&display=` | 1 右腕 ○ | → `[Session]` = `{id,title,project,runtime,server,status,display,detail,status_at,last_line,pending_approvals,retry_due_at?,caps}`。あなたの番が先頭 |
 | A10 | POST `/api/sessions` | 1 右腕 △ | `{project_id,title?,model?,effort?,text?}`（`via=hand` は `grant` が必須）→ `{session,turn?}`。モデルと effort は後から変えられない |
-| A11 | GET `/api/sessions/:id` | 1 右腕 ○ | → `{session, approvals:[pending], turn?:{id,status,attempt,retry_due_at,error_kind,usage}}` |
+| A11 | GET `/api/sessions/:id` | 1 右腕 ○ | → `{session, approvals:[pending], turn?:{id,status,attempt,retry_due_at,error_kind,usage,digest,origin,via}}`（`digest` は D4。`origin`・`via` は頼んだ人で、Discord の口が開始の行に使う。D6） |
 | A12 | GET `/api/sessions/:id/lines?after=&before=&limit=` | 1 右腕 ○ | → `{lines:[{seq,turn_id,kind,body,created_at}], more}`（既定 100・上限 500） |
 | A13 | POST `/api/sessions/:id/messages` | 1 右腕 △ | `{text}`（`via=hand` は `grant` が必須）→ `{turn}`。409 `turn_active`。quota_wait のときは受けて、待ちを取り消す |
 | A14 | POST `/api/sessions/:id/stop` | 1 右腕 ○ | → `{session}`。queued・running・waiting_approval・quota_wait に効く。ほかは 409 |
