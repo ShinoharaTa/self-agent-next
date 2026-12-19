@@ -218,7 +218,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | A15 | POST `/api/sessions/:id/continue` | 1 右腕 △ | `{}`（`via=hand` は `{grant}`）→ `{turn}`。interrupted・failed・stopped 以外は 409 `not_resumable` |
 | A16 | POST `/api/sessions/:id/cancel-retry` | 1 | → `{session}`（［やり直さない］。quota_wait 以外は 409） |
 | A17 | GET `/api/approvals/:id` | 1 | → Approval = `{id,kind,session_id,turn_id,tool,summary,input,questions?,rule,kinds,danger,status,expires_at,decided_at,via,input_sha256}`。`kinds` は当たった型の全部（質問と古い行は null）・`turn_id` は承認のターン（どちらも D7。口の厳しさの見分けとカードの理由）。`input_sha256` は台帳の `approvals.input`（JSON の文字列のまま。正規化しない）の UTF-8 の SHA-256 の 16 進。口はこれをカードに持たせて A18 に返すだけ（口が自分で作らない） |
-| A18 | POST `/api/approvals/:id/decision` | 2 | `{behavior:"allow"\|"deny", confirm?:true, answers?, message?}` → Approval。409 `already_decided`（時間切れ・取り消しの後を含む）・409 `confirm_required`（`danger` で allow なのに `confirm` が無い）。`via=discord` は `actor_user_id`・`message_id`・`input_sha256` が必須（無ければ 422。ほかの入口は付けられない）で、§5.5 の 5 の照合 |
+| A18 | POST `/api/approvals/:id/decision` | 2 | `{behavior:"allow"\|"deny", confirm?:true, answers?, message?}` → Approval。409 `already_decided`（時間切れ・取り消しの後を含む）・409 `confirm_required`（`danger` で allow なのに `confirm` が無い）。`via=discord` は `actor_user_id`・`message_id`・`input_sha256` が必須（無ければ 422。ほかの入口は付けられない）で、§5.5 の 5 の照合。`via=discord` は `confirm` を受けず（422）、危険の印の付いた承認の allow は必ず 403 `discord_danger`（audit `approval.refuse_discord` の `reasons:["danger"]`。D7。PIN の 2 段は D8 が開ける） |
 | A19 | GET `/api/events` | 1 | SSE（§4.3） |
 | A20 | GET `/api/cache-check` | 1 | → `{total,changed,sessions:[{id,title}]}`（G3。今の版で `prompt_hash` が変わるセッション） |
 | A21 | POST `/api/devices/pair` | 1 | `{code,label}` → 204 + `Set-Cookie`。違う・切れた・使用済み → 403 |

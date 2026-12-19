@@ -210,6 +210,7 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
     cards = new Cards({
       server, rest, store, places: p.places, guildId, ownerId, botId, token: settings.token, log: say,
       strictOf: (turnId) => p.strictOf(turnId),
+      onFailed: (a, line) => p.note(a.session_id, a.turn_id, `cardfail:${a.id}`, line),
       onDisabled,
       ...o.cards,
     });

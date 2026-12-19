@@ -467,8 +467,16 @@ export function buildRoutes(d: RouteDeps): Route[] {
       id: "A18", method: "POST", path: /^\/api\/approvals\/([a-z0-9]+)\/decision$/, level: 2, marked: "gate",
       handle: (req, [id]) => {
         const PROOF = ["actor_user_id", "message_id", "input_sha256"];
-        keys(req.body, ["behavior", "confirm", "answers", "message", ...(req.via === "discord" ? PROOF : [])]);
         const b = req.body;
+        // via=discord は危険の印の付いた承認を許せない（confirm を受けない。PIN の 2 段は D8 が開ける）。断った事は audit に残す
+        if (req.via === "discord" && b.behavior === "allow") {
+          const row = getApproval(ctx, id!);
+          if (row && row.danger === 1) {
+            audit(ctx, actorOf(req), "approval.refuse_discord", id!, { reasons: ["danger"] });
+            throw new CoreError(403, "discord_danger", "危険の印の付いた承認は Discord から許せない（CLI で san approve <id> --danger）");
+          }
+        }
+        keys(req.body, ["behavior", "answers", "message", ...(req.via === "discord" ? PROOF : ["confirm"])]);
         // via=discord は押した人・カードの投稿・input のハッシュが必須（discord.md §3.4）。欠け・形違いも gate が 403 にして audit に残す
         let discord: DiscordProof | undefined;
         if (req.via === "discord") {

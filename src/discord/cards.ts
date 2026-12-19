@@ -25,7 +25,7 @@ import {
 
 export const CARD_ONE_MAX = 1800;       // 1 通に全部（§3.3 の 2）
 export const CARD_SPLIT_MAX = 7200;     // 分けて出す上限。超えたら頭だけ（許すは出さない）
-export const PART_BODY_MAX = 1700;      // 分けた 1 通の入力の字数
+export const PART_MAX = 2000;           // 1 通の上限（UTF-16 の単位。頭・注記・囲いの印を含む）
 export const HEAD_MAX = 1500;           // 切った時に見せる頭
 export const NAME_MAX = 60;             // プロジェクト・セッションの名前
 export const REASON_MAX = 300;          // 分類器の理由
@@ -49,7 +49,7 @@ export type ApprovalView = {
 type SessionView = { id: string; title: string; project: { id: string; name: string } };
 type Question = { question?: unknown; header?: unknown; options?: unknown; multiSelect?: unknown };
 
-export type CardsRest = Pick<Rest, "createMessage" | "editMessage" | "interactionCallback" | "followup">;
+export type CardsRest = Pick<Rest, "createMessage" | "editMessage" | "channelMessages" | "interactionCallback" | "followup">;
 
 export type CardsOptions = {
   server: ServerApi;
@@ -63,6 +63,7 @@ export type CardsOptions = {
   strictOf: (turnId: string) => boolean;      // そのターンが厳しい設定か（Progress の覚え。知らないターンは厳しい側）
   log: (line: string) => void;
   onDisabled: () => void;
+  onFailed?: (a: ApprovalView, line: string) => void;   // カードを出せなかった（スレッドに 1 行。Progress へ）
   now?: () => number;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   retryBaseMs?: number;
@@ -107,20 +108,30 @@ export function inputText(a: Pick<ApprovalView, "tool" | "input">): string {
   return JSON.stringify(i, null, 2);
 }
 
-// 出口を通した 1 行（名前など）。伏せた数を足す
+// 出口を通した 1 行（名前など）。伏せた数を足す。欄の区切りの字（·）は別の字に替える（san の欄と見分けさせない）
 function line(s: string, max: number, count: { masked: number }): string {
   const r = outletLine(s, max);
   count.masked += r.masked;
-  return r.text;
+  return r.text.replace(/·/g, "･");
 }
 
-// 出口を通した文（入力・質問）。末尾の「伏せた N か所」は外して数だけ返す。` は ˋ に替える（囲いを破らせない）
-function block(s: string, o: { strict: boolean; token: string }, count: { masked: number }): { text: string; ticks: boolean } {
-  const ticks = s.includes("`");
-  const r = outlet(s.replace(/`/g, "ˋ"), { strict: o.strict, max: Number.MAX_SAFE_INTEGER, secrets: [o.token] });
-  count.masked += r.masked;
+// カードの入力から除く字（見えない・向きを変える・紛らわしい空白・\n \t のほかの制御文字・タグ文字）。在れば［許す］を出さない
+const REMOVED = /[\u00ad\u115f\u1160\u200b-\u200f\u202a-\u202e\u2028\u2029\u2060-\u2064\u2066-\u2069\u3164\ufeff\uffa0]|[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|[\u{e0000}-\u{e007f}]/gu;
+// 見慣れた字（ASCII・ひらがな・カタカナ・漢字・全角の記号と句読点）。ほかは「見慣れない字」と書く（同形の字。［許す］は出す）
+const FAMILIAR = /[\u0000-\u007f\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/u;
+const LONG_BLANK = /(?:[ \t\u3000]{40,}|\n{10,})[\s\S]*\S/;
+
+// カードの入力（``` の中に出す）: 除く字を除き、` を ˋ に替え、伏せ（秘密）だけを掛ける（記法の無害化は掛けない）。
+// 台帳の生の入力（表示の形）と 1 字でも違えば same = false（［許す］を出さない）。違いの種類を返す
+export function shownInput(raw: string, o: { strict: boolean; token: string }): { text: string; same: boolean; masked: number; removed: number; ticks: boolean; unfamiliar: number; blank: boolean } {
+  const removed = (raw.match(REMOVED) ?? []).length;
+  const clean = raw.replace(REMOVED, "");
+  const ticks = clean.includes("`");
+  const r = outlet(clean.replace(/`/g, "ˋ"), { strict: o.strict, max: Number.MAX_SAFE_INTEGER, secrets: [o.token], markup: false });
   const at = r.masked > 0 ? r.text.lastIndexOf("\n（伏せた") : -1;
-  return { text: at >= 0 ? r.text.slice(0, at) : r.text, ticks };
+  const text = at >= 0 ? r.text.slice(0, at) : r.text;
+  const unfamiliar = [...clean].filter((ch) => !FAMILIAR.test(ch)).length;
+  return { text, same: text === raw, masked: r.masked, removed, ticks, unfamiliar, blank: LONG_BLANK.test(clean) };
 }
 
 function questionsOf(a: ApprovalView): Question[] {
@@ -136,43 +147,79 @@ function optionsOf(q: Question): { label: string; description: string }[] {
 export type CardContext = { project: string; title: string; reason: string | null; ownerId: Snowflake; strict: boolean; token: string };
 export type BuiltCard = { parts: string[]; spec: CardSpec };
 
-// カードの中身（Server の中身を機械的に並べる。§3.3 の 1〜3）。parts は出す順の本文（最後の通にボタン）
+// UTF-16 の単位で数える（Discord の 2000 の数え方は確かめていないので、多く数える側）
+const u16 = (s: string): number => s.length;
+
+// u16 で budget に収まる頭（字の途中で切らない）
+function fit(chars: string[], from: number, budget: number): number {
+  let n = 0;
+  let to = from;
+  while (to < chars.length && n + chars[to]!.length <= budget) n += chars[to++]!.length;
+  return to;
+}
+
+// カードの中身（Server の中身を機械的に並べる。§3.3 の 1〜3）。parts は出す順の本文（最後の通にボタン）。どの通も PART_MAX（UTF-16）以内
 export function buildCard(a: ApprovalView, c: CardContext): BuiltCard {
   const count = { masked: 0 };
-  const where = `${line(c.project, NAME_MAX, count)} · ${line(c.title, NAME_MAX, count)}`;
   const left = `残り <t:${Math.floor(a.expires_at / 1000)}:R>`;
-  if (a.kind === "question") return buildQuestion(a, c, where, left, count);
+  // 題・理由は san の欄（道具・型・残り）の後ろ
+  const where = `${line(c.project, NAME_MAX, count)} · ${line(c.title, NAME_MAX, count)}`;
+  if (a.kind === "question") return buildQuestion(a, c, `<@${c.ownerId}> 【質問】${left} · ${where}`, count);
 
   const kinds = (a.kinds ?? [a.rule]).filter((k) => !(k in RULE_TEXT));
   const why: string[] = [];
-  if (a.rule in RULE_TEXT) why.push(RULE_TEXT[a.rule]! + (c.reason ? `（理由: ${line(c.reason, REASON_MAX, count)}）` : ""));
+  if (a.rule in RULE_TEXT) why.push(RULE_TEXT[a.rule]!);
   if (kinds.length > 0) why.push(`型 ${kinds.map((k) => line(k, 40, count)).join("・")}`);
   if (a.danger) why.push("危険の印");
-  const head = `<@${c.ownerId}> 【承認】${where} · ${line(a.tool, 80, count)} · ${why.join(" · ") || "型 ?"} · ${left}`;
+  const reason = c.reason ? ` · 理由: ${line(c.reason, REASON_MAX, count)}` : "";
+  const head = `<@${c.ownerId}> 【承認】${line(a.tool, 80, count)} · ${why.join(" · ") || "型 ?"} · ${left} · ${where}${reason}`;
+  const headMasked = count.masked;
 
   const raw = inputText(a);
-  const body = block(raw, c, count);
-  const shown = len(body.text);
-  const tooLong = shown > CARD_SPLIT_MAX;
+  const body = shownInput(raw, c);
+  const tooLong = len(body.text) > CARD_SPLIT_MAX;
+  const same = body.same && headMasked === 0 && !tooLong;
   const notes: string[] = [];
-  if (body.ticks) notes.push("（入力の ` は ˋ に替えて見せている）");
-  if (count.masked > 0) notes.push(`伏せた ${count.masked} か所。全文は CLI（\`san approval show ${a.id}\`）。許すのは CLI で`);
-  if (tooLong) notes.push(`全 ${len(raw)} 字のうち頭 ${HEAD_MAX} 字だけ出した。全文は CLI（\`san approval show ${a.id}\`）。許すのは CLI で`);
+  if (!same) {
+    const diff: string[] = [];
+    if (body.masked > 0) diff.push(`伏せた ${body.masked} か所`);
+    if (headMasked > 0) diff.push(`名前で伏せた ${headMasked} か所`);
+    if (body.ticks) diff.push("` を ˋ に置き換えた");
+    if (body.removed > 0) diff.push(`見えない字を ${body.removed} 個除いた`);
+    if (tooLong) diff.push(`切った（全 ${len(raw)} 字のうち頭だけ）`);
+    if (diff.length === 0) diff.push("表示が元と違う");
+    notes.push(`見せた物が元の入力と違う（${diff.join("・")}）。全文は CLI（\`san approval show ${a.id}\`）。許すのは CLI で`);
+  }
+  if (body.unfamiliar > 0) notes.push(`見慣れない字が ${body.unfamiliar} 個（似た形の別の字かもしれない）`);
+  if (body.blank) notes.push("長い空白の後ろに続きが在る");
   if (a.danger) notes.push(`危険の印: 2 段目と PIN は次の PR。許すなら CLI で \`san approve ${a.id} --danger\``);
-  const foot = [`全 ${len(raw)} 字・${tooLong ? "切った" : "切れ無し"} · input ${a.input_sha256.slice(0, 12)}`, ...notes].join("\n");
-  const spec: CardSpec = { kind: "permission", allow: !a.danger && count.masked === 0 && !tooLong, deny: true };
-  const fence = (s: string): string => `\`\`\`\n${s}\n\`\`\``;
+  const foot = [`全 ${len(raw)} 字・${tooLong ? "切った" : "切れ無し"}`, ...notes].join("\n");
+  const spec: CardSpec = { kind: "permission", allow: !a.danger && same, deny: true };
+  const fence = (t: string): string => `\`\`\`\n${t}\n\`\`\``;
 
-  if (tooLong) return { parts: [`${head}\n${fence(cut(body.text, HEAD_MAX) + " …［切った］")}\n${foot}`], spec };
-  if (len(head) + shown + len(foot) + 10 <= CARD_ONE_MAX) return { parts: [`${head}\n${fence(body.text)}\n${foot}`], spec };
+  if (tooLong) {
+    const chars = [...body.text];
+    const mark = " …［切った］";
+    const to = Math.min(HEAD_MAX, fit(chars, 0, PART_MAX - u16(head) - u16(foot) - u16(mark) - 12));
+    return { parts: [`${head}\n${fence(chars.slice(0, to).join("") + mark)}\n${foot}`], spec };
+  }
+  const one = `${head}\n${fence(body.text)}\n${foot}`;
+  if (len(body.text) <= CARD_ONE_MAX && u16(one) <= PART_MAX) return { parts: [one], spec };
+  // 分ける: 本体の通（最初の通だけ頭の行）と、ボタンの付く最後の通（頭の行・上の N 通が本体・字数と注記）
   const chars = [...body.text];
   const chunks: string[] = [];
-  for (let i = 0; i < chars.length; i += PART_BODY_MAX) chunks.push(chars.slice(i, i + PART_BODY_MAX).join(""));
-  const parts = chunks.map((ch, i) => `${i === 0 ? `${head}\n` : ""}（${i + 1}/${chunks.length}）\n${fence(ch)}${i === chunks.length - 1 ? `\n${foot}` : ""}`);
+  for (let i = 0; i < chars.length;) {
+    const over = (chunks.length === 0 ? u16(head) + 1 : 0) + 30;   // （i/n）と囲い
+    const to = Math.max(i + 1, fit(chars, i, PART_MAX - over));
+    chunks.push(chars.slice(i, to).join(""));
+    i = to;
+  }
+  const parts = chunks.map((ch, i) => `${i === 0 ? `${head}\n` : ""}（${i + 1}/${chunks.length}）\n${fence(ch)}`);
+  parts.push(`${head}\n上の ${chunks.length} 通が本体（入力の全文）\n${foot}`);
   return { parts, spec };
 }
 
-function buildQuestion(a: ApprovalView, c: CardContext, where: string, left: string, count: { masked: number }): BuiltCard {
+function buildQuestion(a: ApprovalView, c: CardContext, head: string, count: { masked: number }): BuiltCard {
   const qs = questionsOf(a);
   const lines: string[] = [];
   for (const q of qs) {
@@ -181,30 +228,33 @@ function buildQuestion(a: ApprovalView, c: CardContext, where: string, left: str
     optionsOf(q).forEach((o, i) => lines.push(`${i + 1}. ${o.label}${o.description ? ` — ${o.description}` : ""}`));
     if (q.multiSelect === true) lines.push("（複数選べる）");
   }
-  const body = block(lines.join("\n"), c, count);
+  // ``` の外に出すので、出口と記法の無害化を両方掛ける
+  const r = outlet(lines.join("\n"), { strict: c.strict, max: Number.MAX_SAFE_INTEGER, secrets: [c.token] });
+  count.masked += r.masked;
+  const at = r.masked > 0 ? r.text.lastIndexOf("\n（伏せた") : -1;
+  let text = at >= 0 ? r.text.slice(0, at) : r.text;
   const q = qs[0];
   const options = q ? optionsOf(q) : [];
+  const shown = options.map((o) => outletLine(o.label, LABEL_MAX).text);
   const notes: string[] = [];
   let answerable = qs.length === 1 && typeof q?.question === "string" && options.length > 0 && options.length <= OPTIONS_MAX
-    && options.every((o) => o.label !== "");
+    && options.every((o) => o.label !== "" && u16(o.label) <= LABEL_MAX) && new Set(shown).size === shown.length;
   if (qs.length > 1) notes.push(`問いが ${qs.length} 個あるので Discord では答えられない。CLI で \`san answer ${a.id} …\``);
-  else if (!answerable) notes.push(`この問いは Discord では答えられない。CLI で \`san answer ${a.id} …\``);
+  else if (!answerable) notes.push(`この問いは Discord では答えられない（選択肢が長い・同じに見える・多いなど）。CLI で \`san answer ${a.id} …\``);
   if (count.masked > 0) {
     answerable = false;
     notes.push(`伏せた ${count.masked} か所。全文は CLI（\`san approval show ${a.id}\`）。答えるのは CLI で`);
   }
-  let text = body.text;
-  const room = CARD_ONE_MAX - 300;
-  if (len(text) > room) {
+  const room = PART_MAX - u16(head) - 400;
+  if (u16(text) > room) {
     answerable = false;
-    text = cut(text, room) + " …［切った］";
+    text = [...text].slice(0, fit([...text], 0, room)).join("") + " …［切った］";
     notes.push(`長いので切った。全文は CLI（\`san approval show ${a.id}\`）。答えるのは CLI で`);
   }
   const spec: CardSpec = {
     kind: "question", allow: false, deny: false,
     ...(answerable && q ? { question: { text: q.question as string, labels: options.map((o) => o.label), multi: q.multiSelect === true, other: true } } : {}),
   };
-  const head = `<@${c.ownerId}> 【質問】${where} · ${left}`;
   return { parts: [[head, text, ...notes].join("\n")], spec };
 }
 
@@ -249,6 +299,7 @@ export const REFUSE = {
   dead: "このカードは Server に登録できなかったので押せません。CLI で答えてください",
   decided: "もう決まっています",
   notReady: "今は受けられません。CLI で答えてください",
+  partsGone: "カードの前の通（本体）が消えているので受けません。CLI で答えてください",
 } as const;
 
 class Disabled extends Error {}
@@ -418,12 +469,38 @@ export class Cards {
           this.#o.log(`Discord の口: カードを出せない（${why(e)}）。CLI で答えてください`);
           const row = store.card(first.id);
           if (row && row.state === "posting") store.setCardState(first.id, row.messageId === null ? "final" : "dead");
+          await this.#failed(first);
           return;
         }
         if (this.#now() >= until) return;
         this.#o.log(`Discord の口: カードを出せない（${why(e)}）。待って出し直す`);
         if (!await this.#sleep(Math.min(RETRY_MAX_MS, (this.#o.retryBaseMs ?? RETRY_BASE_MS) * 2 ** Math.min(n, 10)))) return;
       }
+    }
+  }
+
+  // カードを出せなかった: スレッドに 1 行（Progress）と、#右腕 に 1 行（オーナーを鳴らす）
+  async #failed(a: ApprovalView): Promise<void> {
+    const text = `カードを出せなかった。CLI で \`san approval show ${a.id}\``;
+    this.#o.onFailed?.(a, text);
+    const hand = this.#o.places.hand;
+    if (hand === null || !this.#o.places.inGuild(hand)) return;
+    await this.#o.rest.createMessage(hand, {
+      content: `<@${this.#o.ownerId}> ${text}`, allowed_mentions: { parse: [], users: [this.#o.ownerId] }, flags: MessageFlag.SuppressEmbeds,
+    }).catch(() => undefined);
+  }
+
+  // 分けたカードの前の通（本体）が全部まだ在るか（押下の時に 1 回だけ GET。最初の通より後の投稿を 100 まで）
+  async #partsAlive(row: CardRow): Promise<boolean> {
+    const before = row.parts.slice(0, -1).map((p) => p.id);
+    if (before.length === 0) return true;
+    if (before.some((id) => id === null)) return false;
+    try {
+      const list = await this.#o.rest.channelMessages(row.channelId, { after: (BigInt(before[0]!) - 1n).toString(), limit: 100 });
+      const have = new Set(list.map((m) => m.id));
+      return before.every((id) => have.has(id!));
+    } catch {
+      return false;   // 確かめられなければ受けない
     }
   }
 
@@ -579,6 +656,7 @@ export class Cards {
     }
     if (!await this.#respond(i, { type: CallbackType.DeferredUpdateMessage })) return;
     const id = p.row.approvalId;
+    if (!await this.#partsAlive(p.row)) return void await this.#followup(i, REFUSE.partsGone);
     try {
       const a = await this.#call<ApprovalView>("POST", `/api/approvals/${encodeURIComponent(id)}/decision`, "body" in p ? p.body : {});
       this.#chain(id, () => this.#finish(a));
@@ -629,7 +707,9 @@ export function ephemeral(content: string): InteractionResponse {
 }
 
 function clip2000(s: string): string {
-  return len(s) <= 2000 ? s : cut(s, 1990) + " …";
+  if (s.length <= PART_MAX) return s;
+  const chars = [...s];
+  return chars.slice(0, fit(chars, 0, PART_MAX - 2)).join("") + " …";
 }
 
 function isView(a: unknown): a is ApprovalView {

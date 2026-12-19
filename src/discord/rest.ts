@@ -213,6 +213,11 @@ export class Rest {
     return this.request("POST", `/channels/${channelId}/messages`, { body });
   }
 
+  // channel の投稿（after より後を古い順に。limit は 100 まで）
+  channelMessages(channelId: Snowflake, o: { after: Snowflake; limit: number }): Promise<Message[]> {
+    return this.request("GET", `/channels/${channelId}/messages`, { query: { after: o.after, limit: o.limit } });
+  }
+
   editMessage(channelId: Snowflake, messageId: Snowflake, body: MessageBody): Promise<Message> {
     return this.request("PATCH", `/channels/${channelId}/messages/${messageId}`, { body });
   }

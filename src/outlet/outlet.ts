@@ -23,6 +23,7 @@ export type OutletOptions = {
   strict?: boolean;             // 秘密の置き場を読んだターン（§3.2）
   max?: number;                 // 長さの上限（既定 OUTLET_MAX）
   secrets?: readonly string[];  // 在れば必ず伏せる値（口のトークンなど。8 字未満は使わない）
+  markup?: boolean;             // false で Discord の記法を無害にしない（``` の中に出すカードの入力。既定 true。D7）
 };
 export type OutletResult = { text: string; masked: number; cut: boolean };
 
@@ -181,7 +182,7 @@ function replaceCompare(t: string, masked: () => string, strict: boolean): strin
 // Discord の記法を無害にする（§5・D6）。allowed_mentions は空・SuppressEmbeds で送るので鳴りも先読みもしないが、見た目でも出さない。
 // - 向きを変える字（U+202A〜202E・U+2066〜2069）・幅の無い字（U+200B〜200D・U+2060・U+FEFF）・改行とタブのほかの制御文字は除く（最初に。検査も効くように）
 // - @everyone・@here は全角の ＠ に。<@id>・<#id>・</cmd:id>・<:emoji:id>・<t:…>・<id:…> は全角の ＜ に
-// - [文](URL) の偽のリンク（入れ子の [ ]・改行を挟む形も）は「文（URL）」にして行き先を見せる。<https://…> と裸の URL はそのまま（SuppressEmbeds）
+// - [文](URL "題") の偽のリンク（入れ子の [ ]・改行を挟む形も）は、題も含めて全部残し、括弧を全角にする（「［文］（URL "題"）」。行き先も題も見せる。D7）。<https://…> と裸の URL はそのまま（SuppressEmbeds）
 // - 招待（discord.gg/・discord.com/invite/）は . を全角に。行頭の >>>・#・-# と ||（隠し）は全角に。閉じ忘れの ``` と ` は末尾で閉じる
 const INVISIBLE = /[\u202a-\u202e\u2066-\u2069\u200b-\u200d\u2060\ufeff]|[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 const MENTION_ALL = /@(everyone|here)\b/gi;
@@ -193,7 +194,7 @@ export function stripInvisible(t: string): string {
   return t.replace(INVISIBLE, "");
 }
 function defuse(t: string): string {
-  return t.replace(MASKED_LINK, (_m, text: string, url: string) => `${text.replace(/\s+/g, " ")}（${url}）`)
+  return t.replace(MASKED_LINK, (m: string) => m.replace(/\[/g, "［").replace(/\]/g, "］").replace(/\(/g, "（").replace(/\)/g, "）"))
     .replace(MENTION_ALL, "＠$1").replace(MENTION_ID, "＜$1>")
     .replace(INVITE, "$1．$2")
     .replace(LINE_HEAD, (_m, sp: string, mark: string) => sp + mark.replace(/>/g, "＞").replace(/#/g, "＃"))
@@ -264,7 +265,7 @@ export function outlet(input: string, opts: OutletOptions = {}): OutletResult {
   const runMin = opts.strict ? RUN_MIN_STRICT : RUN_MIN;
   t = t.replace(RUN, (m) => (secretRun(m, runMin) ? masked() : m));
 
-  t = defuse(t);
+  if (opts.markup !== false) t = defuse(t);
 
   const foot = n > 0 ? `\n（伏せた ${n} か所）` : "";
   let cut = false;

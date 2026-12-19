@@ -282,6 +282,12 @@ export class Progress {
     }).catch(() => undefined);
   }
 
+  // スレッドに 1 行（カードを出せなかった時など。key で重ねない）
+  note(sessionId: string, turnId: string | null, key: string, text: string): void {
+    this.#flush(sessionId);
+    this.#enqueue({ sessionId, turnId, seqs: [], key, hold: true, start: false, build: () => text });
+  }
+
   // そのターンが厳しい設定か（カードの出口。知らないターンは厳しい側）
   strictOf(turnId: string | null): boolean {
     return this.#memo(turnId).strict;

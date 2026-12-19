@@ -215,6 +215,12 @@ export class FakeRest {
   appId = "777";                                        // application の id（followup の道 /webhooks/<appId>/<token>）
   #interaction = 0;
 
+  // 投稿を消す（Discord の側で消された）
+  deleteMessage(id: string): void {
+    this.messages.delete(id);
+    this.gone.add(id);
+  }
+
   // channel に出した Bot の投稿（作った順）
   channelMessages(channelId?: string): FakeMessage[] {
     return [...this.messages.values()].filter((m) => channelId === undefined || m.channel_id === channelId);
@@ -276,6 +282,15 @@ export class FakeRest {
     }
     const p = r.path.replace(/^\/api\/v10/, "");
     let m: RegExpExecArray | null;
+    // content の上限（UTF-16 の単位で 2000。実物の数え方は試験 1）
+    if ((r.method === "POST" || r.method === "PATCH") && typeof r.body?.content === "string" && r.body.content.length > 2000) {
+      return { status: 400, body: { code: 50035, message: "Invalid Form Body (content: Must be 2000 or fewer in length.)" } };
+    }
+    if ((m = /^\/channels\/(\w+)\/messages$/.exec(p)) && r.method === "GET") {
+      const after = BigInt(r.query.get("after") ?? "0");
+      const limit = Number(r.query.get("limit") ?? "50");
+      return { status: 200, body: [...this.messages.values()].filter((x) => x.channel_id === m![1] && BigInt(x.id) > after).sort((x, y) => Number(BigInt(x.id) - BigInt(y.id))).slice(0, limit) };
+    }
     if (r.method === "GET" && p === "/gateway/bot") {
       return { status: 200, body: { url: this.gatewayUrl, shards: 1, session_start_limit: this.startLimit } };
     }
