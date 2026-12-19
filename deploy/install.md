@@ -40,7 +40,7 @@ chmod 600 ~/.config/self-agent-next/config.json
 - `public_origin` は 5 の `tailscale serve` の URL と同じにする（Host と Origin の検査に使う。違うと全部 403 `bad_host`）
 - 承認の形は `claude.permission_mode`（既定 `"auto"`。`docs/design/discord.md` §3.5）。`"auto"` は Claude のオートモードで、カードになるのは危険の印・`self`・`remote_destroy`・`secret` と、分類器が止め続けた物・質問だけ。**退き方**（オートモードが使えない・ターンが「オートモードで起きなかった」で失敗する時）: 設定に `"claude": { "permission_mode": "cards" }` を足し（`claude` が在ればその中に足す）、`systemctl --user restart self-agent-next` で上げ直す。今の判定のまま全部カードに戻る。走っているターンには効かない
 - **上げ直す前に確かめる**: `"auto"` では、user（`~/.claude/settings.json`）・プロジェクトの `settings.json` の `permissions.allow` に当たる呼び出しが、分類器もカードも通らずに走りうる。`permissions.allow` を見て、push・マージ・削除・秘密の置き場などの許しを外しておく（`docs/design/discord.md` §3.5）
-- 知らせを Discord に送るなら `"webhook_url": "<Discord の Webhook の URL>"` を足す（ログには出ない）
+- 知らせを Discord に送るなら `"webhook_url": "<Discord の Webhook の URL>"` を足す（ログには出ない）。**Discord の口が有効な間（`san status --json` の `discord.enabled` が true）は送らない**（知らせは口が `#右腕` に出す。D11）。`san discord off` の間だけ送る。鍵は消さなくてよい
 
 ## 2. `san`（CLI）を入れる
 
@@ -201,6 +201,9 @@ systemctl --user stop self-agent-next-discord      # 止める（Gateway を閉�
 - 口は Server が有効と言う時（`san status --json` の `discord.enabled` が true）だけ繋ぐ。無効なら繋がずに終わり、上げ直さない（終了コード 3）。動いている間に無効にされた時も、次に出す前に気付いて何も出さずに 3 で終わる
 - 進み具合（D6）は Server の設定の `discord.guild_id` と `discord.owner_user_id` が両方在る時だけ出す。category `san`・`#右腕`・プロジェクトの channel・webhook・スレッドは口が作る（在れば使う）。対応表と webhook の token は口の DB `~/.local/share/self-agent-next/discord.sqlite`（0600。Server の置き場の下）に置き、ログに出さない。category・channel が @everyone に見える（VIEW_CHANNEL の deny が無い）と分かったら、進み具合を出さずに止まる（ログに 1 行。権限を直して口を上げ直す）
 - カード（D7）は `#右腕` に Bot の投稿で出る。押せるのはオーナーだけ。見せた入力が元と違う物（伏せた・見えない字を除いた・` を替えた）・長すぎる物は［許す］が無く、`san approve <id> [--danger]` で答える。問いが 2 つ以上の質問は `san answer`
+- `/san`（D11）: 口は起動の時に、設定の `discord.guild_id` の guild の command として `/san` を 1 つ登録する（global にはしない。同じなら送らない）。使えるのはオーナーだけ・`#右腕`・プロジェクトの channel・スレッドの中だけ。返事は押した本人にだけ見える。`new` `send` `stop` は右腕を通さず Server に直に頼む（右腕が落ちた・枠が無い時の道）。`full` は終わったターンの返事の全文（秘密を読んだかもしれないターンは出さない。CLI の `san read`）
+- **`/san` が出ない時**: ログに「/san を登録できない（applications.commands の scope か権限が無い…）」が出ていれば、Bot を `applications.commands` の scope 付きで招き直す（Developer Portal の OAuth2 → URL Generator で scope に `bot` と `applications.commands` の両方を選び、出た URL で同じ guild に招く。Bot の役割と権限はそのまま）。口を上げ直すと登録する。登録できなくても口は `/san` なしで動く
+- 毎朝の記録（D11）: Server が設定の `timezone` の 08:00 に前の 24 時間を数え、口が `#右腕` に 1 通出す（鳴らさない）。Server が落ちていて時刻を過ぎた時は上がった後に 1 回（抜けた日は遡らない）。同じ物は `san report`（日は `san report --date YYYY-MM-DD`）
 - 危険の印（D8）は［許す…（PIN）］が出る（押すと PIN を打つ modal。PIN が未設定・閉じている時は Server が断る）。見えない所・見慣れない字・長い空白が在る時は［断る］だけで、許すのは `san approve <id> --danger`
 4. PIN を決める（D8。オーナーの手作業。SSH の普通のシェルで。Discord・右腕・作業セッションの中からは断られる）
 

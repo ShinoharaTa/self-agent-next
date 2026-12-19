@@ -245,3 +245,17 @@ test("stop は送っている最中の物も止め、send_error=stopped。以後
   assert.equal(calls, 1);
   assert.equal(e.clock.pending(), 0);
 });
+
+test("D11: Discord の口が有効な間（discord_enabled = 1）は送らない（send_error に discord_on）。止め手（off）の間は今までどおり送る", async () => {
+  const e = setup({ turns: [okTurn("c1")] });
+  e.tmp.db.prepare("UPDATE servers SET discord_enabled = 1").run();
+  const on = createNotice(e.ctx, { kind: "signin_expiry", dedupeKey: "signin:claude:on", body: "サインインの期限" })!;
+  await e.hook.idle();
+  assert.equal(e.sent.length, 0);
+  assert.deepEqual(row(e, on), { sent_at: null, send_error: "discord_on" });
+  e.tmp.db.prepare("UPDATE servers SET discord_enabled = 0").run();
+  const off = createNotice(e.ctx, { kind: "signin_expiry", dedupeKey: "signin:claude:off", body: "サインインの期限" })!;
+  await e.hook.idle();
+  assert.equal(e.sent.length, 1, "off の知らせだけ送る（on の間の知らせは送り直さない）");
+  assert.equal(row(e, off).sent_at, e.clock.now());
+});

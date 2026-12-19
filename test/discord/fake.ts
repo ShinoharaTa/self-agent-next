@@ -152,7 +152,7 @@ export class FakeGateway {
       this.sessions.add(id);
       conn.dispatch("READY", {
         v: 10, session_id: id, resume_gateway_url: `${this.base}/resume`,
-        user: { id: "1", username: "fake-bot", bot: true }, guilds: [{ id: "10", unavailable: true }],
+        user: { id: "1", username: "fake-bot", bot: true }, guilds: [{ id: "10", unavailable: true }], application: { id: "777", flags: 0 },
       });
     } else if (p.op === 6) {
       if (this.resumeOk && this.sessions.has(p.d?.session_id)) {
@@ -214,7 +214,25 @@ export class FakeRest {
   readonly messages = new Map<string, FakeMessage>();   // Bot の投稿（channel の投稿の作成で出た物。編集を当てる）
   readonly #msgNonces = new Map<string, FakeMessage>(); // channel の投稿の nonce → 出した投稿
   appId = "777";                                        // application の id（followup の道 /webhooks/<appId>/<token>）
+  readonly commands = new Map<string, any[]>();         // guild の id → 登録した application command（D11 の /san）
   #interaction = 0;
+
+  // /san の command（type 2）・autocomplete（type 4）の INTERACTION_CREATE の d（D11）。options は副コマンドの中の値。dm で guild の外（DM）
+  command(o: { user: string; sub: string; options?: { name: string; value: string; focused?: boolean }[]; type?: 2 | 4; guildId?: string; channelId?: string; dm?: boolean; bot?: boolean }): any {
+    const n = ++this.#interaction;
+    const who = { id: o.user, username: `user-${o.user}`, ...(o.bot ? { bot: true } : {}) };
+    return {
+      id: String(800000 + n), application_id: this.appId, type: o.type ?? 2, token: `fake-interaction-token-${n}`,
+      ...(o.dm ? { user: who } : { guild_id: o.guildId ?? "90004", member: { user: who } }),
+      channel_id: o.channelId ?? "20",
+      data: { id: "60001", name: "san", type: 1, ...(o.dm ? {} : { guild_id: o.guildId ?? "90004" }), options: [{ type: 1, name: o.sub, options: (o.options ?? []).map((x) => ({ type: 3, ...x })) }] },
+    };
+  }
+
+  // 応えの後の書き換え（PATCH /webhooks/<appId>/<token>/messages/@original）
+  originals(token?: string): RestRecord[] {
+    return this.requests.filter((r) => r.method === "PATCH" && /^\/api\/v10\/webhooks\/\w+\/[\w-]+\/messages\/@original$/.test(r.path) && (token === undefined || r.path.split("/")[5] === token));
+  }
 
   // 投稿を消す（Discord の側で消された）
   deleteMessage(id: string): void {
@@ -377,6 +395,14 @@ export class FakeRest {
       return reply;
     }
     if (/^\/interactions\/\w+\/[\w-]+\/callback$/.test(p) && r.method === "POST") return { status: 204 };
+    if ((m = /^\/applications\/(\w+)\/guilds\/(\w+)\/commands$/.exec(p)) && r.method === "GET") return { status: 200, body: this.commands.get(m[2]!) ?? [] };
+    if ((m = /^\/applications\/(\w+)\/guilds\/(\w+)\/commands$/.exec(p)) && r.method === "POST") {
+      const list = (this.commands.get(m[2]!) ?? []).filter((c) => c.name !== r.body?.name);
+      const c = { id: this.#nextId(), application_id: m[1], guild_id: m[2], version: this.#nextId(), ...r.body };
+      this.commands.set(m[2]!, [...list, c]);
+      return { status: 201, body: c };
+    }
+    if (/^\/webhooks\/\w+\/[\w-]+\/messages\/@original$/.test(p) && r.method === "PATCH") return { status: 200, body: { id: this.#nextId(), channel_id: "0", content: r.body?.content ?? "", author: { id: "1", username: "fake-bot", bot: true } } };
     return { status: 404, body: { code: 0, message: "404: Not Found" } };
   }
 }

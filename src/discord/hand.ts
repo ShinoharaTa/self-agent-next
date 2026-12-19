@@ -14,12 +14,14 @@
 // - 短い発言に前の発言を足す件（§2.1）は、設計に「短い」の決めが無いので入れていない
 import { setTimeout as delay } from "node:timers/promises";
 import { ApiError } from "../cli/client.ts";
+import { ringOf, type Ring, type RingEvent } from "../core/ring.ts";
 import { outlet, outletLine } from "../outlet/outlet.ts";
 import type { Places } from "./places.ts";
 import type { ServerApi } from "./progress.ts";
 import type { Rest } from "./rest.ts";
+import { ringed } from "./ring.ts";
 import type { PortStore } from "./store.ts";
-import { MessageFlag, MessageType, type MessageCreate, type Snowflake } from "./types.ts";
+import { MessageType, type MessageCreate, type Snowflake } from "./types.ts";
 
 export const POST_MAX = 2000;                 // 1 通の上限（UTF-16 で数える。§0.4）
 export const REPLY_TEXT_MAX = 6000;           // 出口に通す返事の上限（字）。Server の HAND_REPLY_MAX と同じ
@@ -61,7 +63,7 @@ export type HandLinkOptions = {
 type ServerReply = { reply_to: string; channel_id?: string; text?: string; unavailable?: string; to?: "hand"; session_id?: string; head?: string; mention?: boolean };
 const HEAD_MAX = 120;
 
-type Place = { kind: "hand" } | { kind: "project"; projectId: string } | { kind: "session"; projectId: string; sessionId: string };
+export type Place = { kind: "hand" } | { kind: "project"; projectId: string } | { kind: "session"; projectId: string; sessionId: string };
 
 const utf16 = (s: string): number => s.length;
 const fences = (s: string): number => (s.match(/```/g) ?? []).length;
@@ -110,6 +112,20 @@ export function messageText(m: Pick<MessageCreate, "content" | "attachments" | "
   return t === "" ? null : t;
 }
 
+// 口の置き場（#右腕・プロジェクトの channel・セッションのスレッド）。ほかの場所は null（/san もここでだけ受ける。D11）
+export function placeOf(o: { store: PortStore; places: Pick<Places, "hand">; guildId: Snowflake }, channelId: Snowflake): Place | null {
+  const { store, places, guildId } = o;
+  if (places.hand !== null && channelId === places.hand) return { kind: "hand" };
+  const key = store.placeKeyOf(channelId);
+  if (key?.startsWith("project:") && store.placeIn(channelId, guildId)) return { kind: "project", projectId: key.slice("project:".length) };
+  const th = store.threadBy(channelId);
+  if (th && store.placeIn(th.channelId, guildId)) {
+    const pk = store.placeKeyOf(th.channelId);
+    if (pk?.startsWith("project:")) return { kind: "session", projectId: pk.slice("project:".length), sessionId: th.sessionId };
+  }
+  return null;
+}
+
 export class HandLink {
   readonly #o: HandLinkOptions;
   readonly #ac = new AbortController();
@@ -133,16 +149,7 @@ export class HandLink {
 
   // 発言の場所。受けない場所は null
   #place(channelId: Snowflake): Place | null {
-    const { store, places, guildId } = this.#o;
-    if (places.hand !== null && channelId === places.hand) return { kind: "hand" };
-    const key = store.placeKeyOf(channelId);
-    if (key?.startsWith("project:") && store.placeIn(channelId, guildId)) return { kind: "project", projectId: key.slice("project:".length) };
-    const th = store.threadBy(channelId);
-    if (th && store.placeIn(th.channelId, guildId)) {
-      const pk = store.placeKeyOf(th.channelId);
-      if (pk?.startsWith("project:")) return { kind: "session", projectId: pk.slice("project:".length), sessionId: th.sessionId };
-    }
-    return null;
+    return placeOf(this.#o, channelId);
   }
 
   // MESSAGE_CREATE。受けない物は黙って捨てる（ログにも中身を書かない）
@@ -164,7 +171,7 @@ export class HandLink {
         this.#oldDropped = 0;
         this.#oldTimer = null;
         const hand = this.#o.places.hand;
-        if (!this.#stopped && hand !== null && n > 0) void this.#post(hand, { kind: "hand" }, oldText(n));
+        if (!this.#stopped && hand !== null && n > 0) void this.#post(hand, { kind: "hand" }, oldText(n), "old_messages");
       }, OLD_NOTE_DELAY_MS);
       return;
     }
@@ -196,14 +203,12 @@ export class HandLink {
   }
 
   // 出す（出口の関数を通す。鳴らすのは #右腕 だけ）。失敗はログだけ
-  async #post(channelId: Snowflake, place: Place | null, text: string): Promise<void> {
-    const quiet = place?.kind !== "hand";
+  async #post(channelId: Snowflake, place: Place | null, text: string, e: RingEvent = "hand_reply"): Promise<void> {
+    // #右腕 の返事は表のとおり（plain）。プロジェクトの channel・スレッドは鳴らさない（progress と同じ quiet）
+    const ring = place?.kind === "hand" ? ringOf(e) : "quiet";
     for (const content of replyPosts(text, [this.#o.token])) {
       try {
-        await this.#o.rest.createMessage(channelId, {
-          content, allowed_mentions: { parse: [] },
-          flags: MessageFlag.SuppressEmbeds | (quiet ? MessageFlag.SuppressNotifications : 0),
-        });
+        await this.#o.rest.createMessage(channelId, ringed(ring === "mention" ? "quiet" : ring, this.#o.ownerId, content));
       } catch (e) {
         this.#o.log(`Discord の口: 右腕の返事を出せない（${e instanceof Error ? e.message : String(e)}）`);
         return;
@@ -220,8 +225,9 @@ export class HandLink {
       return;
     }
     const th = x.session_id === undefined ? null : store.thread(x.session_id);
+    // 鳴らすのは Server が決めた時だけ（表は src/core/ring.ts の report_*）。右腕の 1 行の知らせ（head の無い物）は hand_note（鳴らさない）
+    const ring: Ring = x.mention === true ? "mention" : "quiet";
     const head = [
-      ...(x.mention === true ? [`<@${ownerId}>`] : []),
       ...(x.head === undefined ? [] : [`【${outletLine(x.head, HEAD_MAX).text}】`]),
       ...(th ? [`→ <#${th.threadId}>`] : []),
     ].join(" ");
@@ -229,10 +235,7 @@ export class HandLink {
     const parts = splitPosts(head === "" ? body : `${head}\n${body}`);
     for (const [i, content] of parts.entries()) {
       try {
-        await this.#o.rest.createMessage(hand, {
-          content, allowed_mentions: i === 0 && x.mention === true ? { parse: [], users: [ownerId] } : { parse: [] },
-          flags: MessageFlag.SuppressEmbeds,
-        });
+        await this.#o.rest.createMessage(hand, ringed(ring, ownerId, content, i === 0));
       } catch (e) {
         this.#o.log(`Discord の口: 右腕の報告の返事を出せない（${e instanceof Error ? e.message : String(e)}）`);
         return;

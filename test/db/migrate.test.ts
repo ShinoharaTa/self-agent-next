@@ -11,7 +11,7 @@ import { newId } from "../../src/lib/id.ts";
 import { makeTmpDir, openTmpDb, type TmpDir } from "../helpers/tmp-db.ts";
 
 const TABLES = [
-  "approvals", "audit", "devices", "grant_uses", "grants", "hand_uses", "lines", "notices", "projects",
+  "approvals", "audit", "daily_reports", "devices", "discord_commands", "grant_uses", "grants", "hand_uses", "lines", "notices", "projects",
   "quotas", "schema_migrations", "servers", "sessions", "turns",
 ];
 
@@ -344,5 +344,22 @@ test("006-reports: 版 5 の台帳を上げると、grant_uses に turn_id・han
   assert.ok(db.prepare("SELECT name FROM pragma_table_info('grant_uses')").all().some((r) => r.name === "turn_id"));
   db.prepare("INSERT INTO hand_uses (server_id, kind, at) VALUES (?, 'event', 1)").run(sv);
   assert.throws(() => db.prepare("INSERT INTO hand_uses (server_id, kind, at) VALUES (?, 'approve', 1)").run(sv), /CHECK constraint failed/);
+  db.close();
+});
+
+test("007-daily: 版 6 の台帳を上げると、毎朝の記録（1 日 1 行）と /san の interaction の表が足される", () => {
+  const d = tmp();
+  const dir = join(d.dir, "upto6");
+  mkdirSync(dir, { recursive: true });
+  for (const m of listMigrations().filter((x) => x.version <= 6)) copyFileSync(m.file, join(dir, basename(m.file)));
+  const v6 = openLedger(d.ledger, { dir });
+  const sv = seedServer(v6);
+  v6.close();
+  const db = openLedger(d.ledger);
+  assert.ok(currentVersion(db) >= 7);
+  db.prepare("INSERT INTO daily_reports (server_id, date, from_at, to_at, body, created_at) VALUES (?, '2026-12-19', 1, 2, '{}', 3)").run(sv);
+  assert.throws(() => db.prepare("INSERT INTO daily_reports (server_id, date, from_at, to_at, body, created_at) VALUES (?, '2026-12-19', 1, 2, '{}', 3)").run(sv), /UNIQUE constraint failed/);
+  db.prepare("INSERT INTO discord_commands (interaction_sha256, server_id, action, at) VALUES ('h', ?, 'send', 1)").run(sv);
+  assert.throws(() => db.prepare("INSERT INTO discord_commands (interaction_sha256, server_id, action, at) VALUES ('h', ?, 'stop', 1)").run(sv), /UNIQUE constraint failed/);
   db.close();
 });

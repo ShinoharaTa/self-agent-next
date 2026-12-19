@@ -2,7 +2,7 @@
 // docs/design/discord.md §3.3 の 1〜3（1 通・分ける・頭だけ・伏せ・囲いを破る字）と、「見せた物が元の入力と 1 字でも違えば許さない」（PR #87 のレビュー）。
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildCard, CARD_SPLIT_MAX, componentsOf, inputText, PART_MAX, resultLine, shownInput, type ApprovalView } from "../../src/discord/cards.ts";
+import { buildCard, CARD_SPLIT_MAX, componentsOf, inputText, PART_MAX, plainText, resultLine, shownInput, type ApprovalView } from "../../src/discord/cards.ts";
 
 const view = (o: Partial<ApprovalView> = {}): ApprovalView => ({
   id: "a1", kind: "permission", session_id: "s1", turn_id: "t1", tool: "Bash", summary: "", input: { command: "ls" },
@@ -188,7 +188,11 @@ test("質問: 本文と選択肢は記法を潰す。1 つ選ぶ（ボタン）�
   assert.deepEqual(one.spec.question, { text: "どれ？", labels: ["A", "B"], multi: false, other: true });
   assert.deepEqual(componentsOf("a1", one.spec).map((r) => r.components.map((x: any) => x.custom_id)), [["san:o:a1:0", "san:o:a1:1"], ["san:x:a1"]]);
   const md = buildCard(qv([q({ question: "どれ？ [安全](https://evil.test) @everyone" })]), ctx);
-  assert.ok(md.parts[0]!.includes("［安全］（https://evil.test） ＠everyone"), md.parts[0]);
+  assert.ok(md.parts[0]!.includes("［安全］（https[:]//evil.test） ＠everyone"), md.parts[0]);   // 裸の URL は押せない形に（D11）
+  // 質問の本文の太字・行頭の > ・裸の URL は効かない形に（D11 の親の issue の宿題）
+  const styled = buildCard(qv([q({ question: "**今すぐ** 決めて\n> 引用のふり\nhttp://evil.test/x を開く" })]), ctx);
+  assert.ok(styled.parts[0]!.includes("＊＊今すぐ＊＊ 決めて\n＞ 引用のふり\nhttp[:]//evil.test/x を開く"), styled.parts[0]);
+  assert.equal(plainText("  > a\n*b*"), "  ＞ a\n＊b＊");
   const multi = buildCard(qv([q({ multiSelect: true })]), ctx);
   const sel = componentsOf("a1", multi.spec)[0]!.components[0] as any;
   assert.equal(sel.type, 3);

@@ -259,7 +259,8 @@ test("右腕の上限の知らせ（Server の notices の kind hand）は #右�
   const hand = handChannel(c);
   const ctx = c.app.running.ctx;
   for (let i = 0; i < 20; i++) ctx.db.prepare("INSERT INTO hand_uses (server_id, kind, at) VALUES (?, 'send', ?)").run(ctx.serverId, Date.now());
-  const s = (await c.app.call("POST", "/api/sessions", { via: "socket", body: { project_id: c.projectId } })).json.session.id as string;
+  // 口（via=discord）から起こすのは /san の直の道と同じ照合（D11: 押した人 = owner・interaction の id）
+  const s = (await c.app.call("POST", "/api/sessions", { via: "socket", body: { project_id: c.projectId, actor_user_id: OWNER_ID, interaction_id: String(idSeq++) } })).json.session.id as string;
   const g = await c.app.call("POST", "/api/grants", { via: "socket", body: { actor_user_id: OWNER_ID, message_id: String(idSeq++), text: "送って" } });
   const r = await c.app.call("POST", `/api/sessions/${s}/messages`, { via: "socket", headers: { "X-Test-As": "hand" }, body: { text: "x", grant: g.json.grant } });
   assert.equal(r.status, 403);

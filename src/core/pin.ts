@@ -25,8 +25,8 @@ export type PinState = "unset" | "set" | "locked";
 export type PinStatus = { state: PinState; fails: number; fails_max: number; card_fails_max: number; set_at: number | null; locked_at: number | null };
 export type PinRefusal = { code: string; message: string };
 export const PIN_LOCKED_NOTICE = `PIN を ${PIN_FAILS_MAX} 回違えたので、Discord からの危険の許しを閉じた。CLI で開ける（san pin unlock）`;
-const AUDIT_QUIET_MS = 60_000;   // 閉じた後・未設定の断りの audit の間
-const QUIET = new Set(["pin_unset", "pin_locked"]);
+const AUDIT_QUIET_MS = 60_000;   // 閉じた後・未設定・カードで閉じた後の断りの audit の間（同じ承認・同じ理由は 1 分に 1 行）
+const QUIET = new Set(["pin_unset", "pin_locked", "pin_card_closed"]);   // pin_card_closed は D11（親の宿題）
 
 type Row = { pin_hash: string | null; pin_salt: string | null; pin_params: string | null; pin_set_at: number | null; pin_fails: number; pin_locked_at: number | null };
 type Params = { N: number; r: number; p: number; len: number };

@@ -6,7 +6,8 @@
 //   決まった文（SECRET_WITHHELD）。データの囲い（<san-report tool=report session=… kind=data> と固定の注意書き）に入れる
 // - 続きの札: issueFollow で出す（同じプロジェクト・起点から 3 回・報告から 10 分・起点の発言から 24 時間）。札は道具の層だけが持ち、
 //   モデルには「続きを送れる・送れない（訳）」の決まった 1 行だけ
-// - 鳴らすか（Server が決める）: 誤り・中断 = 鳴らす／終わり = 右腕がそのターンで続きを送らなかった時だけ鳴らす
+// - 鳴らすか（Server が決める。表は src/core/ring.ts）: 終わり = 右腕がそのターンで続きを送らなかった時だけ鳴らす／誤り・中断 = 報告の返事は
+//   鳴らさない（同じ出来事は口が #右腕 に出す 1 行が鳴らす。2 か所で鳴らさない。D11）
 // - 右腕が落ちている・列が溢れた・1 時間の上限（HAND_EVENT_PER_HOUR）の時は捨てて数だけ残す（上限は知らせを 1 時間に 1 回）
 // Bus の聞き手の中では台帳に書かない（setImmediate で後に回す）。
 import { audit } from "../core/audit.ts";
@@ -115,7 +116,7 @@ export class HandReports {
     const event: HandEvent = {
       sessionId: s.id,
       head: `${p.name} · ${s.title}`,
-      mention: kind === "failed" || kind === "interrupted" ? "always" : "unless_follow",
+      ring: `report_${kind}`,
     };
     const grant = "grant" in follow ? follow.grant : null;
     if (!this.#sink.enqueueEvent({ text, grant, event })) {

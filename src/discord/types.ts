@@ -42,7 +42,7 @@ export type Resume = { token: string; session_id: string; seq: number };
 
 // dispatch の事象のうち使う物（名前 → d の型）
 export type User = { id: Snowflake; username: string; bot?: boolean };
-export type Ready = { v: number; user: User; session_id: string; resume_gateway_url: string; guilds: { id: Snowflake; unavailable?: boolean }[] };
+export type Ready = { v: number; user: User; session_id: string; resume_gateway_url: string; guilds: { id: Snowflake; unavailable?: boolean }[]; application?: { id: Snowflake } };
 export type GuildCreate = { id: Snowflake; name?: string; channels?: Channel[]; threads?: Channel[] };
 export type MessageCreate = Message & { guild_id?: Snowflake };
 
@@ -157,7 +157,21 @@ export type Modal = { custom_id: string; title: string; components: ActionRow[] 
 
 // ---- interaction ----
 
-export const InteractionType = { Ping: 1, ApplicationCommand: 2, MessageComponent: 3, ModalSubmit: 5 } as const;
+export const InteractionType = { Ping: 1, ApplicationCommand: 2, MessageComponent: 3, Autocomplete: 4, ModalSubmit: 5 } as const;
+
+// slash command（D11 の /san）。guild の command だけ（global にしない）。使う欄だけ
+export const CommandOptionType = { SubCommand: 1, String: 3 } as const;
+export type CommandOption = {
+  type: number; name: string; description: string; required?: boolean; autocomplete?: boolean;
+  min_length?: number; max_length?: number; options?: CommandOption[];
+};
+export type ApplicationCommand = {
+  id?: Snowflake; type?: number; name: string; description: string; options?: CommandOption[];
+  default_member_permissions?: string | null; contexts?: number[] | null;
+};
+// interaction の data の options（押された・打たれた値）。focused は autocomplete の打っている欄
+export type InteractionOption = { type: number; name: string; value?: string | number | boolean; focused?: boolean; options?: InteractionOption[] };
+export type AutocompleteChoice = { name: string; value: string };
 
 export type Interaction = {
   id: Snowflake;
@@ -169,7 +183,7 @@ export type Interaction = {
   member?: { user: User };
   user?: User;
   message?: Message;
-  data?: { custom_id?: string; component_type?: number; values?: string[]; components?: ActionRow[] };
+  data?: { custom_id?: string; component_type?: number; values?: string[]; components?: ActionRow[]; id?: Snowflake; name?: string; type?: number; options?: InteractionOption[]; guild_id?: Snowflake };
 };
 
 // 応答の type（§3.3 の 5: 押したら type 6 で即応答）
@@ -178,12 +192,14 @@ export const CallbackType = {
   DeferredChannelMessageWithSource: 5,
   DeferredUpdateMessage: 6,
   UpdateMessage: 7,
+  AutocompleteResult: 8,
   Modal: 9,
 } as const;
 
 export type InteractionResponse =
   | { type: 4 | 7; data: MessageBody }
   | { type: 5 | 6; data?: { flags?: number } }
+  | { type: 8; data: { choices: AutocompleteChoice[] } }
   | { type: 9; data: Modal };
 
 // REST の誤りの本文（JSON の誤り）
