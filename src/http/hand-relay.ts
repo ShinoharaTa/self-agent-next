@@ -1,0 +1,134 @@
+// 口と右腕の受け渡し（docs/design/discord.md §1 の図「右腕 ◀── 発言 ── Server」・§2・§2.1。D9a）。Server のメモリだけに持つ（台帳に書かない）。
+// - 口（via=discord）が、オーナーの発言を札（A29）と一緒に積む（A35）。Server が頭に場所の 1 行（[場所=…]）を付ける
+// - 右腕（via=hand）が待ち受けで受け取る（A36。長く待つ GET）。受け取りに来ているかで「右腕が生きている」を見る
+// - 右腕の返事（か「今答えられない」の印）は、発言の在った channel に返す（A37 → 口が A38 で受け取って Bot の投稿にする）
+// 右腕が生きていない・列が一杯の時は積まずに断り（503 hand_down・429 hand_busy）、札をその場で失効させる（口が「右腕は今答えられない」を出す）。
+// Server の上げ直しで列は消える（札も Server の起動で失効する。src/core/grants.ts）。
+import { CoreError } from "../core/store.ts";
+import type { Clock } from "../ports.ts";
+
+export const HAND_WAIT_MAX_MS = 25_000;      // 長く待つ GET の上限（Server の requestTimeout 60 秒の内）
+export const HAND_ALIVE_MS = 60_000;         // 最後に受け取りに来てからこの間は生きているとみる
+export const HAND_QUEUE_MAX = 10;            // 右腕への発言の列の上限
+export const HAND_REPLY_MAX = 6000;          // 右腕の返事の上限（口が 2000 字ずつ 3 通まで）。超えた分は切る
+export const HAND_KNOWN_MS = 60 * 60_000;    // 返事を返せる発言の覚え（積んでからこの間）
+export const REPLY_QUEUE_MAX = 50;           // 口への返事の列の上限（口が落ちている間。超えたら古い物から捨てる）
+
+export type Unavailable = "down" | "quota" | "limit" | "busy";
+export const UNAVAILABLE: readonly Unavailable[] = ["down", "quota", "limit", "busy"];
+
+export type HandMessage = { id: string; message_id: string; text: string; grant: string; at: number };
+export type HandReply = { reply_to: string; channel_id: string; text?: string; unavailable?: Unavailable };
+
+type Waiter<T> = { resolve: (items: T[]) => void };
+
+// 積む列と、待っている受け手。積んだら最初の受け手に全部渡す
+class LongPoll<T> {
+  readonly items: T[] = [];
+  readonly #waiters: Waiter<T>[] = [];
+
+  get waiting(): number {
+    return this.#waiters.length;
+  }
+
+  push(item: T): void {
+    this.items.push(item);
+    const w = this.#waiters.shift();
+    if (w) w.resolve(this.items.splice(0));
+  }
+
+  // 在れば全部すぐ。無ければ waitMs 待つ（closed で受け手が居なくなったら列に残す）
+  take(waitMs: number, closed: Promise<void>): Promise<T[]> {
+    if (this.items.length > 0 || waitMs <= 0) return Promise.resolve(this.items.splice(0));
+    return new Promise((resolve) => {
+      const w: Waiter<T> = { resolve: (items) => { clearTimeout(timer); resolve(items); } };
+      const drop = (): void => {
+        const i = this.#waiters.indexOf(w);
+        if (i >= 0) this.#waiters.splice(i, 1);
+      };
+      const timer = setTimeout(() => {
+        drop();
+        resolve([]);
+      }, waitMs);
+      void closed.then(() => {
+        drop();
+        clearTimeout(timer);
+        resolve([]);
+      });
+      this.#waiters.push(w);
+    });
+  }
+
+  // 待っている受け手を全部空で帰す（Server を閉じる時）
+  release(): void {
+    for (const w of this.#waiters.splice(0)) w.resolve([]);
+  }
+}
+
+export class HandRelay {
+  readonly #clock: Clock;
+  readonly #messages = new LongPoll<HandMessage>();
+  readonly #replies = new LongPoll<HandReply>();
+  readonly #known = new Map<string, { channelId: string; at: number }>();   // message_id → 返す channel
+  #lastPoll = -Infinity;
+  #seq = 0;
+
+  constructor(clock: Clock) {
+    this.#clock = clock;
+  }
+
+  // 右腕が受け取りに来ている（待っている）か、最後に来てから HAND_ALIVE_MS の内
+  alive(): boolean {
+    return this.#messages.waiting > 0 || this.#clock.now() - this.#lastPoll <= HAND_ALIVE_MS;
+  }
+
+  #forget(): void {
+    const old = this.#clock.now() - HAND_KNOWN_MS;
+    for (const [k, v] of this.#known) if (v.at < old) this.#known.delete(k);
+  }
+
+  // 口が積む。断る時は CoreError（呼び手が札を失効させる）
+  enqueue(m: { messageId: string; channelId: string; text: string; grant: string }): HandMessage {
+    this.#forget();
+    if (this.#known.has(m.messageId)) throw new CoreError(409, "message_exists", "同じ発言はもう右腕に渡した");
+    if (!this.alive()) throw new CoreError(503, "hand_down", "右腕が受け取りに来ていない（落ちている・上がり直し中）");
+    if (this.#messages.items.length >= HAND_QUEUE_MAX) throw new CoreError(429, "hand_busy", `右腕への発言が ${HAND_QUEUE_MAX} 件溜まっている`);
+    const at = this.#clock.now();
+    const msg: HandMessage = { id: `h${at.toString(36)}${(this.#seq++).toString(36)}`, message_id: m.messageId, text: m.text, grant: m.grant, at };
+    this.#known.set(m.messageId, { channelId: m.channelId, at });
+    this.#messages.push(msg);
+    return msg;
+  }
+
+  // 右腕が受け取る（A36）
+  async takeMessages(waitMs: number, closed: Promise<void>): Promise<HandMessage[]> {
+    this.#lastPoll = this.#clock.now();
+    try {
+      return await this.#messages.take(waitMs, closed);
+    } finally {
+      this.#lastPoll = this.#clock.now();
+    }
+  }
+
+  // 右腕が返す（A37）。知らない・もう返した発言は 404。返事は 1 つの発言に 1 つ
+  reply(r: { replyTo: string; text?: string; unavailable?: Unavailable }): void {
+    this.#forget();
+    const k = this.#known.get(r.replyTo);
+    if (!k) throw new CoreError(404, "unknown_message", "返す先の発言を知らない（もう返した・古い・渡していない）");
+    this.#known.delete(r.replyTo);
+    let text = r.text;
+    if (text !== undefined && [...text].length > HAND_REPLY_MAX) text = [...text].slice(0, HAND_REPLY_MAX - 6).join("") + "…［切った］";
+    if (this.#replies.items.length >= REPLY_QUEUE_MAX) this.#replies.items.shift();
+    this.#replies.push({ reply_to: r.replyTo, channel_id: k.channelId, ...(text === undefined ? {} : { text }), ...(r.unavailable ? { unavailable: r.unavailable } : {}) });
+  }
+
+  // 口が受け取る（A38）
+  takeReplies(waitMs: number, closed: Promise<void>): Promise<HandReply[]> {
+    return this.#replies.take(waitMs, closed);
+  }
+
+  close(): void {
+    this.#messages.release();
+    this.#replies.release();
+  }
+}

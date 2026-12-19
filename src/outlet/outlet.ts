@@ -303,3 +303,11 @@ export function reportEnvelope(sessionId: string, digest: string, o: { secret: b
   const sid = sessionId.replace(/[^a-z0-9]/gi, "");
   return `<san-report session=${sid} kind=data>\n${REPORT_NOTE}\n${body}\n</san-report>`;
 }
+
+// 右腕の読む道具（session_read・session_list・inbox_list・project_list。D9a）の結果の囲い（§2 の「終わりの報告」と同じ形・同じ注意書き）。
+// 中身は Server が via=hand の view で出口を通した物なので、ここでは伏せを掛け直さない。見えない字を除き、囲いを破る字だけ替える
+export function dataEnvelope(tool: string, body: string, sessionId?: string): string {
+  const t = tool.replace(/[^a-z_]/g, "");
+  const sid = sessionId === undefined ? "" : ` session=${sessionId.replace(/[^a-z0-9]/gi, "")}`;
+  return `<san-report tool=${t}${sid} kind=data>\n${REPORT_NOTE}\n${stripInvisible(body).replace(REPORT_TAG, "＜$1")}\n</san-report>`;
+}

@@ -1,6 +1,6 @@
 // Discord の口の入口（docs/design/discord.md §1・§6・§8 の D3・D6）。Server とは別の user unit（self-agent-next-discord.service）で動く。
 // 口の設定（トークン）を読み → Server のソケットで有効かを見る → Gateway に繋ぎ → 最初の READY で進み具合（D6。progress.ts）と
-// カード（D7。cards.ts）を始める。押下（INTERACTION_CREATE）はカードへ渡す。会話の中身は後の PR（D9a）。
+// カード（D7。cards.ts）と右腕との受け渡し（D9a。hand.ts）を始める。押下（INTERACTION_CREATE）はカードへ、オーナーの発言（MESSAGE_CREATE）は右腕へ渡す。
 // 有効かは Server の status の discord.enabled（D2a）。true の時だけ繋ぐ。無い・false なら繋がずに終わる（§6 の止め手）。
 // 進み具合が要る設定（Server の設定の discord.guild_id と owner_user_id。A27）が空なら、進み具合は出さない（Gateway は繋ぐ）。
 // 口の DB（対応表・webhook）は Server の置き場の下の discord.sqlite（store.ts）。
@@ -17,11 +17,12 @@ import { ApiError, Client, Unreachable } from "../cli/client.ts";
 import { resolvePaths } from "../paths.ts";
 import { Cards, ephemeral, REFUSE, type CardsOptions } from "./cards.ts";
 import { Gateway, type WebSocketLike } from "./gateway.ts";
+import { HandLink, type HandLinkOptions } from "./hand.ts";
 import { Progress, type ProgressOptions } from "./progress.ts";
 import { redact } from "./redact.ts";
 import { API_BASE, Rest } from "./rest.ts";
 import { PortStore, portDbPath } from "./store.ts";
-import { InteractionType, type Interaction, type Ready } from "./types.ts";
+import { InteractionType, type Interaction, type MessageCreate, type Ready } from "./types.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -100,6 +101,7 @@ export type PortOptions = {
   serverRetryMaxMs?: number;
   progress?: Partial<Pick<ProgressOptions, "batchMs" | "retryBaseMs" | "sseRetryBaseMs" | "now" | "sleep">>;   // テストの台
   cards?: Partial<Pick<CardsOptions, "retryBaseMs" | "now" | "sleep">>;   // テストの台
+  hand?: Partial<Pick<HandLinkOptions, "pollWaitMs" | "retryBaseMs">>;     // テストの台
 };
 
 export type Port = {
@@ -168,6 +170,7 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
   const disabled = Promise.withResolvers<number>();
   let progress: Progress | null = null;
   let cards: Cards | null = null;
+  let link: HandLink | null = null;
   let stopped = false;
   // 最初の READY で進み具合を始める（Bot の id は READY から。guild とオーナーの id は Server の設定から）
   const startProgress = async (botId: string): Promise<void> => {
@@ -192,6 +195,7 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
       return;
     }
     const onDisabled = (): void => {
+      link?.stop();
       cards?.stop();
       progress?.stop();
       disabled.resolve(EXIT.disabled);
@@ -201,7 +205,10 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
       server, rest, store, guildId, ownerId, botId, token: settings.token, log: say,
       onDisabled,
       // 置き場が非公開でない: 進み具合もカードも止める（Gateway は繋いだまま。押下は「今は受けられない」。口を上げ直すと起動の時に確かめ直す）
-      onUnsafe: () => cards?.stop(),
+      onUnsafe: () => {
+        cards?.stop();
+        link?.stop();
+      },
       onApproval: (a) => cards?.onApproval(a),
       onNotice: (n) => cards?.onNotice(n),
       onHello: () => cards?.onHello(),
@@ -215,6 +222,9 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
       onDisabled,
       ...o.cards,
     });
+    // 右腕との受け渡し（D9a）: オーナーの発言を右腕へ、右腕の返事を発言の在った場所へ
+    link = new HandLink({ server, rest, store, places: p.places, guildId, ownerId, token: settings.token, log: say, onDisabled, ...o.hand });
+    link.run().catch((e: unknown) => say(`Discord の口: 右腕の返事の受け取りが止まった: ${e instanceof Error ? e.message : String(e)}`));
     progress.run().catch((e: unknown) => say(`Discord の口: 進み具合が止まった: ${e instanceof Error ? e.message : String(e)}`));
   };
   let readySeen = false;
@@ -234,6 +244,7 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
         }
       } else if (ev.t === "RESUMED") say("Discord の口: RESUMED");
       else if (ev.t === "INTERACTION_CREATE") void onInteraction(ev.d as Interaction);
+      else if (ev.t === "MESSAGE_CREATE") void link?.onMessage(ev.d as MessageCreate).catch((e: unknown) => say(`Discord の口: 発言を右腕に渡せない: ${e instanceof Error ? e.message : String(e)}`));
     },
   });
   // 押下: カードが動いていればカードへ。まだ・もう動いていない時は、押した人にだけ「今は受けられない」（3 秒の内に）
@@ -247,6 +258,7 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
   return {
     done: Promise.race([disabled.promise, ended]).then((code) => {
       stopped = true;
+      link?.stop();
       cards?.stop();
       progress?.stop();
       store?.close();
@@ -254,6 +266,7 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
     }),
     stop: () => {
       stopped = true;
+      link?.stop();
       cards?.stop();
       progress?.stop();
       gateway.stop();
