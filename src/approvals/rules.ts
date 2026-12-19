@@ -400,18 +400,23 @@ const GLOBAL: Record<string, OptSpec> = {
 // git の大域オプションのうち、作業する場所や実行の元を差し替える物（通す側に当てない）
 const GIT_MOVE = ["-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--exec-path", "--attr-source"];
 // git の設定のうち、後で自動で走る物・取ってくる先を差し替える鍵（小文字で比べる。git config・git -c・--config-env で guard。#85）。alias は値が ! で始まる物だけ
-const GIT_GUARD_KEYS = [/^core\.(hookspath|sshcommand|fsmonitor|editor|pager)$/, /^credential\.(.+\.)?helper$/, /^filter\..+\.(clean|smudge|process)$/,
-  /^diff\..+\.(textconv|command)$/, /^url\..+\.(pushinsteadof|insteadof)$/, /^include\.path$/, /^includeif\..+\.path$/];
+const GIT_GUARD_KEYS = [/^core\.(hookspath|sshcommand|fsmonitor|editor|pager|askpass|gitproxy|attributesfile)$/, /^credential\.(.+\.)?helper$/, /^filter\..+\.(clean|smudge|process)$/,
+  /^diff\..+\.(textconv|command)$/, /^diff\.external$/, /^pager\..+$/, /^merge\..+\.driver$/, /^sequence\.editor$/, /^gpg\.(.+\.)?program$/, /^init\.templatedir$/,
+  /^url\..+\.(pushinsteadof|insteadof)$/, /^remote\..+\.(url|pushurl|uploadpack|receivepack)$/, /^submodule\..+\.update$/, /^protocol\.(.+\.)?allow$/,
+  /^include\.path$/, /^includeif\..+\.path$/];
 function gitGuardKey(key: string, value: string | undefined): boolean {
   const k = key.toLowerCase();
   if (k.startsWith("alias.")) return value === undefined || value.trimStart().startsWith("!");   // 値の分からない alias（--config-env）も
   return GIT_GUARD_KEYS.some((r) => r.test(k));
 }
 // git config の読むだけの形（--get・-l など）と、値を取るオプション
-const GIT_CONFIG_READ = ["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "-l", "--list", "--show-origin", "--show-scope", "--name-only"];
+const GIT_CONFIG_READ = ["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "-l", "--list"];   // --show-origin などは読みの印にしない（値が在れば書き）
 const GIT_CONFIG_VALS = ["-f", "--file", "--blob", "--type", "--default", "--comment", "--value"];
 // 前置きの VAR=値 のうち、git・npm の設定と ssh の命令を差し替える物（#85）
-const GUARD_ENV = /^(GIT_CONFIG[A-Z0-9_]*|GIT_SSH|GIT_SSH_COMMAND|npm_config_[A-Za-z0-9_]*)\+?=/i;
+const GUARD_ENV = new RegExp(`^(GIT_CONFIG(_[A-Z0-9_]+)?|GIT_SSH|GIT_SSH_COMMAND|GIT_EXTERNAL_DIFF|GIT_EXEC_PATH|GIT_ASKPASS|SSH_ASKPASS|GIT_EDITOR|GIT_SEQUENCE_EDITOR`
+  + `|GIT_PAGER|GIT_PROXY_COMMAND|GIT_TEMPLATE_DIR|npm_config_[A-Z0-9_]+|YARN_[A-Z0-9_]+|BUN_CONFIG_[A-Z0-9_]+)\\+?=`, "i");
+// npm の config・pkg の前で値を取るオプション（npm config --location project set …）
+const NPM_CONFIG_VALS = ["--location", "-L", "--registry", "--userconfig", "--globalconfig", "--prefix"];
 // 副コマンドで命令を受ける物。語が展開なら opaque（副コマンドやオプションを読めない）
 const SUBCMD_CMDS = ["git", "gh", "npm", "pnpm", "yarn", "npx", "docker", "tailscale", "systemctl", "loginctl", "kubectl", "helm", "terraform",
   "fly", "flyctl", "vercel", "wrangler", "netlify", "firebase", "coolify", "san", "san.ts", "pkill", "killall", "pgrep", "find", "rg", "sed", "xargs"];
@@ -528,13 +533,16 @@ function under(p: string, dir: string): boolean {
 }
 
 const GUARD_DIRS = [".git", ".claude", ".husky", ".githooks"];
+// git・npm・yarn・bun が読んで命令や取ってくる先を決める設定（場所を問わない。~/.config/git/config は isGuard で。#85）
+const GUARD_NAMES = [".mcp.json", ".gitconfig", ".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml", ".bunfig.toml", ".gitmodules", ".gitattributes"];
 // グロブが当たると困る名前（当たりうるなら opaque）
 const SENSITIVE_NAMES = [".env", ".env.local", ".envrc", ".git", ".claude", ".husky", ".githooks", ".mcp.json", ".ssh", ".gnupg", ".aws", ".netrc",
   ".npmrc", ".git-credentials", ".docker", ".kube", ".config", ".codex", ".credentials.json", "id_rsa", "id_ed25519", "x.pem", "x.key"];
 // ホームの下の秘密（フォルダかファイル）
 const HOME_SECRETS = [".ssh", ".gnupg", ".aws", ".netrc", ".npmrc", ".git-credentials", ".docker/config.json", ".kube", ".config/gh", ".codex",
   ".bash_history", ".zsh_history", ".python_history", ".node_repl_history", ".psql_history", ".claude.json", ".claude/backups",
-  ".claude/projects", ".claude/history.jsonl", ".claude/todos", ".claude/shell-snapshots"];   // Claude の会話の記録・入力の履歴・todo・シェルの写し（#85）
+  ".claude/projects", ".claude/history.jsonl", ".claude/todos", ".claude/shell-snapshots",
+  ".claude/file-history", ".claude/paste-cache", ".claude/sessions", ".claude/session-env"];   // Claude の会話の記録・入力の履歴・todo・シェルの写し・編集の控え・貼った物（#85）
 
 type Where = {
   cwd: string; tmp: string; home: string; b: Budget;
@@ -615,8 +623,9 @@ function isGuard(abs: string, real: string, at: Where): boolean {
   for (const p of [abs, real]) {
     const rel = under(p, at.cwd) ? relative(at.cwd, p) : p;
     const parts = rel.split("/");
-    if (parts.some((x) => GUARD_DIRS.includes(x)) || basename(p) === ".mcp.json") return true;
+    if (parts.some((x) => GUARD_DIRS.includes(x)) || GUARD_NAMES.includes(basename(p))) return true;
   }
+  if ([abs, real].some((p) => p === join(at.home, ".config", "git", "config"))) return true;
   return looksLikeRepo(real, at);
 }
 
@@ -1860,8 +1869,12 @@ function analyzeSeg(seg: Seg, st: State, depth: number): boolean {
     if ((sub === "run" || sub === "run-script") && sub2 !== undefined && /^deploy/.test(sub2)) hit(acc, "deploy");
     if (rest.some((t) => longIs(t, "script-shell"))) hit(acc, "exec");
     // package.json の scripts と .npmrc（script-shell・node-options など命令を差し替える鍵が在る）を書く形は guard。資格の鍵は secret も（#85）
-    if (sub === "pkg" && sub2 === "set" && positional(after).slice(1).some((t) => /^scripts([.[=]|$)/.test(t))) hit(acc, "guard");
-    const cset = sub === "set" ? positional(after) : (sub === "config" || sub === "c") && sub2 === "set" ? positional(after).slice(1) : null;
+    // 副コマンドの略（c・con〜config・pk）も。値を取るオプションは飛ばして読む
+    const npos = positional(rest, NPM_CONFIG_VALS);
+    const s0 = npos[0] ?? "";
+    const isConfig = s0 === "c" || (s0.length >= 3 && "config".startsWith(s0));
+    if ((s0 === "pk" || s0 === "pkg") && (npos[1] === "set" || npos[1] === "delete") && npos.slice(2).some((t) => /^scripts([.[=]|$)/.test(t))) hit(acc, "guard");
+    const cset = s0 === "set" ? npos.slice(1) : isConfig && ["set", "delete", "edit"].includes(npos[1] ?? "") ? npos.slice(2) : null;
     if (cset) {
       hit(acc, "guard");
       if (cset.some((t) => /(^|:)_(auth|authToken|password)\b/i.test(t))) hit(acc, "secret");

@@ -330,7 +330,7 @@ test("許可の組: 読んだ後の語の並びの接頭辞で比べる。全部
   assert.equal(b("X=1; npm test", p), "ask:default");
   assert.equal(b("npm test $(x)", p), "MUST:opaque");
   assert.equal(b("npm test", { bash_allow: ["npm te"] }), "ask:default");
-  assert.equal(b("GIT_EXTERNAL_DIFF='sh ./x.sh' git diff", { bash_allow: ["git diff"] }), "ask:default");
+  assert.equal(b("GIT_EXTERNAL_DIFF='sh ./x.sh' git diff", { bash_allow: ["git diff"] }), "MUST:guard");   // #85
 });
 
 test("Blocker 2: 判定でも git・gh の書く副コマンドの項目は使わない（DB に直に書いた形）", () => {
