@@ -9,7 +9,8 @@
 //   押すと押した人にだけ modal（要点 = 道具・命令の頭・危険の理由と、PIN の欄）。送信を受けて A18 に 3 項目 + confirm + pin を付けて送る。
 //   PIN は口のログ・口の DB・応えのどこにも残さない（A18 に渡すだけ）。PIN が未設定か閉じているかは口に見せない（A3 は via=cli だけ）ので、
 //   その時は送信を Server が断り、その文を押した人にだけ返す
-// - PIN の知らせ（Server の notices の kind 'pin'。違えた・閉じた・違いの後に許した）: SSE で受け、#右腕 に 1 行。送れなければ HOLD_MS まで送り直す
+// - PIN の知らせ（Server の notices の kind 'pin'。違えた・閉じた・違いの後に許した）と右腕の上限の知らせ（kind 'hand'。D9b）: SSE で受け、
+//   #右腕 に 1 行。送れなければ HOLD_MS まで送り直す
 // - 質問: 問いが 1 つの時だけ、選択肢のボタン（複数選べる問いは select）と［その他（自由入力）］（modal）。問いが 2 つ以上は CLI
 // - 押下（INTERACTION_CREATE）: 押した人がオーナーか・Bot 自身の投稿（webhook でない）か・口の DB に登録したカードの投稿か・本文の
 //   SHA-256 が合うか・custom_id がそのカードの物か、を見てから type 6 で即応答（3 秒の内）→ A18 に actor_user_id・message_id・
@@ -776,11 +777,11 @@ export class Cards {
     });
   }
 
-  // Server の知らせ（SSE の notice。Progress から）。PIN の物（kind 'pin'）だけを #右腕 に 1 行:
+  // Server の知らせ（SSE の notice。Progress から）。PIN の物（kind 'pin'）と右腕の上限の物（kind 'hand'。D9b）だけを #右腕 に 1 行:
   // 「本文 · セッション · 時刻」（本文は Server が作った物で、PIN も違えた値も入らない）。送れなければ HOLD_MS まで送り直す
   onNotice(n: unknown): void {
     const v = n as { id?: unknown; kind?: unknown; handled?: unknown } | null;
-    if (this.#stopped || !v || typeof v.id !== "string" || v.kind !== "pin" || v.handled === true || this.#noticed.has(v.id)) return;
+    if (this.#stopped || !v || typeof v.id !== "string" || (v.kind !== "pin" && v.kind !== "hand") || v.handled === true || this.#noticed.has(v.id)) return;
     const id = v.id;
     this.#noticed.add(id);
     if (this.#noticed.size > 1000) this.#noticed.delete(this.#noticed.values().next().value!);
@@ -789,7 +790,7 @@ export class Cards {
 
   async #notice(id: string): Promise<void> {
     const inbox = await this.#call<{ info?: { id: string; kind: string; body: string; created_at: number; session: { title: string } | null }[] }>("GET", "/api/inbox");
-    const n = (inbox.info ?? []).find((x) => x.id === id && x.kind === "pin");
+    const n = (inbox.info ?? []).find((x) => x.id === id && (x.kind === "pin" || x.kind === "hand"));
     if (!n || this.#now() - n.created_at > HOLD_MS) return;
     const text = [outletLine(n.body, 200).text, ...(n.session ? [outletLine(n.session.title, NAME_MAX).text.replace(/·/g, "･")] : []), `<t:${Math.floor(n.created_at / 1000)}:t>`].join(" · ");
     const first = this.#now();
@@ -799,7 +800,7 @@ export class Cards {
       } catch (e) {
         const retry = e instanceof Retry || (e instanceof DiscordHttpError && (e.status === 0 || e.status === 429 || e.status >= 500));
         if (!retry || this.#now() - first >= HOLD_MS) {
-          this.#o.log(`Discord の口: PIN の知らせを #右腕 に出せない（${why(e)}）。san inbox で見る`);
+          this.#o.log(`Discord の口: 知らせを #右腕 に出せない（${why(e)}）。san inbox で見る`);
           return;
         }
         if (!await this.#sleep(Math.min(RETRY_MAX_MS, (this.#o.retryBaseMs ?? RETRY_BASE_MS) * 2 ** Math.min(k, 10)))) return;

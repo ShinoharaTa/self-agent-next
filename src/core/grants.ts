@@ -1,6 +1,6 @@
 // 右腕の札（docs/design/discord.md §2.1。D2b）。右腕（via=hand）が起こす・送る・続ける（A10・A13・A15）のは、オーナーの発言が起点の時だけ。
 // 札はオーナーの発言 1 つに 1 枚（口が出す）。使える回数 5・右腕のそのターンの result で失効・上限 10 分。原文は Server が持ち、送りに機械的に添える。
-// 続きの札（follow）は、札で送ったセッションの報告を右腕に流す時に出す（出す側は D9b）。起点の札の「続きの送り 3 回」を減らし、報告したプロジェクトにだけ送れる。
+// 続きの札（follow）は、札の送りで始まったターンの報告を右腕に流す時に出す（D9b。src/http/hand-reports.ts）。起点の札の「続きの送り 3 回」を減らし、報告したプロジェクトにだけ送れる。
 // 札の id は台帳にも audit にも書かない（台帳は SHA-256、audit はその頭 8 字）。発言の id・押した人の id も audit には SHA-256 の頭 8 字だけ。
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { audit, type Actor } from "./audit.ts";
@@ -104,31 +104,59 @@ export function issueGrant(ctx: Ctx, owner: string, input: IssueInput, actor: Ac
   return { grant: token, expires_at: expiresAt, uses_left: GRANT_USES, follow_left: FOLLOW_USES };
 }
 
-// 続きの札を出す（D9b の報告の配りが Server の中から呼ぶ。API は無い）。報告したセッションに最後に送った札（grant_uses）から起点の札を引く。
-// 起点の札（またはその続きの札）で送ったセッションの報告からだけ出す。期限は出してから FOLLOW_TTL_MS（起点の発言から FOLLOW_MAX_AGE_MS まで）。
-// 起点の続きの送りが残っていない・期限を過ぎた・札で送っていないセッションなら出さない（null）。
-export function issueFollow(ctx: Ctx, reportSessionId: string, actor: Actor): { grant: string; expires_at: number } | null {
-  const session = getSession(ctx.db, reportSessionId);
-  if (!session || session.server_id !== ctx.serverId) return null;
-  const used = ctx.db.prepare(
-    `SELECT g.* FROM grant_uses u JOIN grants g ON g.token_sha256 = u.token_sha256
-     WHERE u.session_id = ? AND g.server_id = ? ORDER BY u.seq DESC LIMIT 1`,
-  ).get(reportSessionId, ctx.serverId) as GrantRow | undefined;
-  const owner = used?.kind === "follow" ? getGrant(ctx, used.parent!) : used;
-  if (!owner || owner.kind !== "owner") return null;
+// 報告したターンの起点の札（D9b）。報告したターンが、札の送りで始まったターン（やり直し retry_of をたどった元のターン）の時だけ、
+// その送りの札から起点のオーナーの札を引く（続きの札の送りなら parent）。札の送りの後にオーナーが CLI で直に送ったターン・
+// 札で起こしただけ（本文無し）のセッションのターンは null（D2b のレビューの宿題: 「そのセッションに最後に使った札」で引かない）
+export function followOrigin(ctx: Ctx, turnId: string): GrantRow | null {
+  let id: string | null = turnId;
+  for (let k = 0; id !== null && k < 50; k++) {
+    const t = ctx.db.prepare(
+      "SELECT t.id, t.retry_of, t.origin FROM turns t JOIN sessions s ON s.id = t.session_id WHERE t.id = ? AND s.server_id = ?",
+    ).get(id, ctx.serverId) as { id: string; retry_of: string | null; origin: string } | undefined;
+    if (!t) return null;
+    if (t.origin === "retry" && t.retry_of !== null) {
+      id = t.retry_of;
+      continue;
+    }
+    const used = ctx.db.prepare(
+      `SELECT g.* FROM grant_uses u JOIN grants g ON g.token_sha256 = u.token_sha256
+       WHERE u.turn_id = ? AND g.server_id = ? ORDER BY u.seq DESC LIMIT 1`,
+    ).get(t.id, ctx.serverId) as GrantRow | undefined;
+    const owner = used?.kind === "follow" ? getGrant(ctx, used.parent!) : used;
+    return owner && owner.kind === "owner" ? owner : null;
+  }
+  return null;
+}
+
+export type FollowNone = "not_grant" | "used_up" | "too_old";
+
+// 続きの札を出す（D9b の報告の配りが Server の中から呼ぶ。API は無い）。報告したターン（turnId）を札の送りと結んで起点の札を引く（followOrigin）。
+// 期限は出してから FOLLOW_TTL_MS（起点の発言から FOLLOW_MAX_AGE_MS まで）。出さない時は訳（札の送りのターンでない・使い切った・24 時間を過ぎた）
+export function issueFollow(ctx: Ctx, turnId: string, actor: Actor): { grant: string; expires_at: number; follow_left: number } | { none: FollowNone } {
+  const turn = ctx.db.prepare("SELECT t.session_id FROM turns t JOIN sessions s ON s.id = t.session_id WHERE t.id = ? AND s.server_id = ?").get(turnId, ctx.serverId) as { session_id: string } | undefined;
+  const session = turn ? getSession(ctx.db, turn.session_id) : undefined;
+  const owner = session ? followOrigin(ctx, turnId) : null;
+  if (!session || !owner) return { none: "not_grant" };
   const now = ctx.clock.now();
   const maxAt = owner.created_at + FOLLOW_MAX_AGE_MS;
-  if (now >= maxAt || (owner.follow_left ?? 0) <= 0) return null;
+  if (now >= maxAt) return { none: "too_old" };
+  if ((owner.follow_left ?? 0) <= 0) return { none: "used_up" };
   const expiresAt = Math.min(now + FOLLOW_TTL_MS, maxAt);
   const { token, hash } = newToken();
   ctx.tx(() => {
     ctx.db.prepare(
       `INSERT INTO grants (token_sha256, server_id, kind, parent, project_id, report_session_id, created_at, expires_at)
        VALUES (?, ?, 'follow', ?, ?, ?, ?, ?)`,
-    ).run(hash, ctx.serverId, owner.token_sha256, session.project_id, reportSessionId, now, expiresAt);
-    audit(ctx, actor, "grant.follow", target(hash), { parent: owner.token_sha256.slice(0, 8), session: reportSessionId });
+    ).run(hash, ctx.serverId, owner.token_sha256, session.project_id, session.id, now, expiresAt);
+    audit(ctx, actor, "grant.follow", target(hash), { parent: owner.token_sha256.slice(0, 8), session: session.id, turn: turnId });
   });
-  return { grant: token, expires_at: expiresAt };
+  return { grant: token, expires_at: expiresAt, follow_left: owner.follow_left! };
+}
+
+// 続きの札がもう使われたか（右腕の出来事のターンで続きを送ったか。報告の返事を鳴らすかの見分け）
+export function followUsed(ctx: Ctx, token: string): boolean {
+  if (!/^[0-9a-f]{32}$/.test(token)) return false;
+  return ctx.db.prepare("SELECT 1 FROM grant_uses WHERE token_sha256 = ? LIMIT 1").get(sha256(token)) !== undefined;
 }
 
 // 右腕の送りの札を検べる（A10・A13・A15）。projectId は送り先のプロジェクト。断る時は audit に残して 403。
@@ -154,12 +182,13 @@ export function checkGrant(ctx: Ctx, token: unknown, projectId: string, action: 
 }
 
 // 検べた札を 1 回使う（送りが受かった後に、同じ同期の処理の中で）。オーナーの札は使える回数、続きの札は起点の続きの送りを 1 減らす。
-export function consumeGrant(ctx: Ctx, g: CheckedGrant, sessionId: string, action: GrantAction, actor: Actor): void {
+// turnId はその送りで始まったターン（本文の無い起こすは null）。続きの札は、このターンの報告からだけ出る（followOrigin）
+export function consumeGrant(ctx: Ctx, g: CheckedGrant, sessionId: string, turnId: string | null, action: GrantAction, actor: Actor): void {
   ctx.tx(() => {
     const now = ctx.clock.now();
     if (g.row.kind === "owner") ctx.db.prepare("UPDATE grants SET uses_left = uses_left - 1 WHERE token_sha256 = ?").run(g.row.token_sha256);
     else ctx.db.prepare("UPDATE grants SET follow_left = follow_left - 1 WHERE token_sha256 = ?").run(g.owner.token_sha256);
-    ctx.db.prepare("INSERT INTO grant_uses (token_sha256, session_id, action, at) VALUES (?, ?, ?, ?)").run(g.row.token_sha256, sessionId, action, now);
+    ctx.db.prepare("INSERT INTO grant_uses (token_sha256, session_id, turn_id, action, at) VALUES (?, ?, ?, ?, ?)").run(g.row.token_sha256, sessionId, turnId, action, now);
     audit(ctx, actor, "grant.use", target(g.row.token_sha256), { kind: g.row.kind, action, session: sessionId });
   });
 }

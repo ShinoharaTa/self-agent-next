@@ -6,7 +6,7 @@ import type { Socket } from "node:net";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { setDiscordEnabled } from "../../src/core/discord-flag.ts";
-import { ATTACHMENT_NOTE, MESSAGE_TEXT_MAX, POST_MAX, splitPosts, TOO_LONG_TEXT, UNAVAILABLE_TEXT } from "../../src/discord/hand.ts";
+import { ATTACHMENT_NOTE, MESSAGE_TEXT_MAX, oldText, POST_MAX, splitPosts, TOO_LONG_TEXT, UNAVAILABLE_TEXT } from "../../src/discord/hand.ts";
 import { GRANT_TEXT_MAX } from "../../src/core/grants.ts";
 import { startPort, type Port } from "../../src/discord/main.ts";
 import { HAND_NAME } from "../../src/discord/places.ts";
@@ -91,6 +91,7 @@ function message(c: Ctx, o: { channel: string; author?: string; content?: string
     author: { id: o.author ?? OWNER_ID, username: "someone", ...(o.bot ? { bot: true } : {}) },
     ...(o.webhook ? { webhook_id: "91999" } : {}), type: o.type ?? 0,
     attachments: Array.from({ length: o.attachments ?? 0 }, (_, i) => ({ id: String(92000 + i) })),
+    timestamp: new Date().toISOString(),
   });
   return id;
 }
@@ -204,3 +205,66 @@ test("長すぎる発言（添付の 1 行を足して上限を超える物も�
   assert.equal(grants(c), 0);
 });
 
+
+// ---- D9b: 出来事起点の返事・古い発言・上限の知らせ ----
+
+test("報告の返事は #右腕 に、どのセッションの件か（頭）とスレッドへのリンクを付けて出る。続きを送らなかった終わりの報告は鳴らす", async () => {
+  const c = await setup();
+  const hand = handChannel(c);
+  await take(c, 0);
+  const g = await c.app.call("POST", "/api/grants", { via: "socket", body: { actor_user_id: OWNER_ID, message_id: String(idSeq++), text: "proj で ls して" } });
+  assert.equal(g.status, 200, g.text);
+  const r = await c.app.call("POST", "/api/sessions", { via: "socket", headers: { "X-Test-As": "hand" }, body: { project_id: c.projectId, text: "ls して", grant: g.json.grant } });
+  assert.equal(r.status, 200, r.text);
+  assert.equal((await c.app.call("POST", "/api/grants/end", { via: "socket", headers: { "X-Test-As": "hand" }, body: { grant: g.json.grant } })).status, 204);
+  const got = await take(c);
+  const m = got.json.messages[0];
+  assert.equal(m.kind, "event");
+  await until(() => [...c.fake.rest.channels.values()].some((x) => x.type === ChannelType.PublicThread), "スレッド", 10_000);
+  const thread = [...c.fake.rest.channels.values()].find((x) => x.type === ChannelType.PublicThread)!.id;
+  assert.equal((await giveBack(c, { reply_to: m.message_id, text: `終わりました @everyone token=${SECRET_RUN}` })).status, 204);
+  await until(() => posts(c, hand).some((p) => String(p.body.content).includes("終わりました")), "#右腕 に返事", 10_000);
+  const p = posts(c, hand).find((x) => String(x.body.content).includes("終わりました"))!;
+  const content = p.body.content as string;
+  assert.ok(content.startsWith(`<@${OWNER_ID}> 【proj · 右腕: ls して】 → <#${thread}>\n`), content);
+  assert.deepEqual(p.body.allowed_mentions, { parse: [], users: [OWNER_ID] });
+  assert.ok(!content.includes("@everyone") && !content.includes(SECRET_RUN), "出口を通す");
+});
+
+test("古い発言（投稿から 10 分より前・時刻の無い物）は札を取らずに捨て、数を #右腕 に 1 回", async () => {
+  const c = await setup();
+  const hand = handChannel(c);
+  const waiting = take(c, 1500);
+  await new Promise((r) => setTimeout(r, 100));
+  const id = String(idSeq++);
+  c.conn!.dispatch("MESSAGE_CREATE", {
+    id, channel_id: hand, guild_id: GUILD_ID, content: "落ちていた間の発言", type: 0,
+    author: { id: OWNER_ID, username: "someone" }, timestamp: new Date(Date.now() - 11 * 60_000).toISOString(),
+  });
+  c.conn!.dispatch("MESSAGE_CREATE", { id: String(idSeq++), channel_id: hand, guild_id: GUILD_ID, content: "時刻の無い発言", type: 0, author: { id: OWNER_ID, username: "someone" } });
+  assert.equal((await waiting).json.messages.length, 0);
+  assert.equal(grants(c), 0);
+  assert.ok(c.logs.some((l) => l.includes("10 分より前（か時刻の無い）発言は右腕に渡さない")));
+  await until(() => posts(c, hand).some((p) => p.body.content === oldText(2)), "捨てた数を 1 行", 10_000);
+  assert.equal(posts(c, hand).filter((p) => String(p.body.content).startsWith("古い発言")).length, 1);
+  // 新しい発言は渡る
+  const w2 = take(c);
+  await new Promise((r) => setTimeout(r, 100));
+  c.conn!.dispatch("MESSAGE_CREATE", { id: String(idSeq++), channel_id: hand, guild_id: GUILD_ID, content: "今の発言", type: 0, author: { id: OWNER_ID, username: "someone" }, timestamp: new Date().toISOString() });
+  assert.equal((await w2).json.messages.length, 1);
+});
+
+test("右腕の上限の知らせ（Server の notices の kind hand）は #右腕 に 1 行（オーナーを鳴らす）", async () => {
+  const c = await setup();
+  const hand = handChannel(c);
+  const ctx = c.app.running.ctx;
+  for (let i = 0; i < 20; i++) ctx.db.prepare("INSERT INTO hand_uses (server_id, kind, at) VALUES (?, 'send', ?)").run(ctx.serverId, Date.now());
+  const s = (await c.app.call("POST", "/api/sessions", { via: "socket", body: { project_id: c.projectId } })).json.session.id as string;
+  const g = await c.app.call("POST", "/api/grants", { via: "socket", body: { actor_user_id: OWNER_ID, message_id: String(idSeq++), text: "送って" } });
+  const r = await c.app.call("POST", `/api/sessions/${s}/messages`, { via: "socket", headers: { "X-Test-As": "hand" }, body: { text: "x", grant: g.json.grant } });
+  assert.equal(r.status, 403);
+  assert.equal(r.json.error.code, "hand_limit");
+  await until(() => posts(c, hand).some((p) => String(p.body.content).includes("1 時間 20 回の上限")), "#右腕 に知らせ", 10_000);
+  const p = posts(c, hand).find((x) => String(x.body.content).includes("1 時間 20 回の上限"))!;
+  assert.ok(String(p.body.content).startsWith(`<@${OWNER_ID}> `));
+});

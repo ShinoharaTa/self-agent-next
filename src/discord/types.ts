@@ -116,6 +116,7 @@ export type Message = {
   author: User;
   content: string;
   type?: number;                     // 0 = 普通・19 = 返信（ほかは system の投稿）
+  timestamp?: string;                // 投稿の時刻（ISO 8601。古い発言を捨てる。D9b）
   attachments?: { id: Snowflake }[];
   sticker_items?: unknown[];
   webhook_id?: Snowflake;

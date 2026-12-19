@@ -6,10 +6,15 @@
 //   右腕が来ていない・溜まっている時は、決まった文「右腕は今答えられない」をその場所に出す（右腕に頼らない）
 // - 返事: Server から受け（A38）、出口の関数（伏せ・記法の無害化）を通し、2000 字ずつ（UTF-16）に分けて、発言の在った場所に Bot の投稿で出す。
 //   「今答えられない」の印は決まった文に替える。鳴らすのは `#右腕` だけ（プロジェクトの channel・スレッドは鳴らさない）。mention は出さない
+// - 出来事起点の返事（D9b）: Server が `to:"hand"` で返す。`#右腕` に、どのセッションの件か（head。出口を通す）とスレッドへのリンクを頭に付けて出す。
+//   鳴らすか（mention）は Server が決めた物（誤り・中断・続きを送らなかった終わりの報告）。右腕の 1 行の知らせ（会話を引き継げなかった）も `#右腕` に
+// - 古い発言（右腕・口が落ちていた間に書かれ、繋ぎ直しで届いた物）は、投稿の時刻から OLD_MESSAGE_MS を過ぎていれば（時刻が無ければも）
+//   札を取らずに捨て、捨てた数を #右腕 に 1 行まとめて出す
+// - 転送（forward。参照の型が転送の投稿）・埋め込み・返信の引用の中身は右腕に渡さない（本文だけ）
 // - 短い発言に前の発言を足す件（§2.1）は、設計に「短い」の決めが無いので入れていない
 import { setTimeout as delay } from "node:timers/promises";
 import { ApiError } from "../cli/client.ts";
-import { outlet } from "../outlet/outlet.ts";
+import { outlet, outletLine } from "../outlet/outlet.ts";
 import type { Places } from "./places.ts";
 import type { ServerApi } from "./progress.ts";
 import type { Rest } from "./rest.ts";
@@ -25,6 +30,9 @@ export const TOO_LONG_TEXT = `右腕は受けられない（発言が長すぎ�
 export const POLL_WAIT_MS = 20_000;
 export const RETRY_BASE_MS = 1_000;
 export const RETRY_MAX_MS = 30_000;
+export const OLD_MESSAGE_MS = 10 * 60_000;   // これより古い発言は右腕に渡さない（D9b。設計に数が無いので札の 10 分と同じ）
+export const OLD_NOTE_DELAY_MS = 2_000;      // 捨てた古い発言の数をまとめて #右腕 に 1 行出すまでの待ち
+export const oldText = (n: number): string => `古い発言 ${n} 件は受けなかった（右腕か口が落ちていた間の発言）。要る物は書き直してください`;
 
 export const UNAVAILABLE_TEXT: Record<string, string> = {
   down: "右腕は今答えられない（落ちている・上がり直し中）。カードと進み具合はこのまま出ます。急ぐ時は CLI で",
@@ -47,7 +55,11 @@ export type HandLinkOptions = {
   onDisabled: () => void;
   pollWaitMs?: number;
   retryBaseMs?: number;
+  now?: () => number;
 };
+
+type ServerReply = { reply_to: string; channel_id?: string; text?: string; unavailable?: string; to?: "hand"; session_id?: string; head?: string; mention?: boolean };
+const HEAD_MAX = 120;
 
 type Place = { kind: "hand" } | { kind: "project"; projectId: string } | { kind: "session"; projectId: string; sessionId: string };
 
@@ -102,6 +114,8 @@ export class HandLink {
   readonly #o: HandLinkOptions;
   readonly #ac = new AbortController();
   #stopped = false;
+  #oldDropped = 0;
+  #oldTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(o: HandLinkOptions) {
     this.#o = o;
@@ -114,6 +128,7 @@ export class HandLink {
   stop(): void {
     this.#stopped = true;
     this.#ac.abort();
+    if (this.#oldTimer) clearTimeout(this.#oldTimer);
   }
 
   // 発言の場所。受けない場所は null
@@ -139,6 +154,20 @@ export class HandLink {
     if (m.type !== undefined && m.type !== MessageType.Default && m.type !== MessageType.Reply) return;
     const place = this.#place(m.channel_id);
     if (!place) return;
+    // 時刻の無い・読めない発言も捨てる側に倒す。捨てた数は #右腕 に 1 回まとめて
+    const at = m.timestamp === undefined ? NaN : Date.parse(m.timestamp);
+    if (!Number.isFinite(at) || (this.#o.now ?? Date.now)() - at > OLD_MESSAGE_MS) {
+      log(`Discord の口: ${OLD_MESSAGE_MS / 60_000} 分より前（か時刻の無い）発言は右腕に渡さない（落ちていた間の発言）`);
+      this.#oldDropped++;
+      this.#oldTimer ??= setTimeout(() => {
+        const n = this.#oldDropped;
+        this.#oldDropped = 0;
+        this.#oldTimer = null;
+        const hand = this.#o.places.hand;
+        if (!this.#stopped && hand !== null && n > 0) void this.#post(hand, { kind: "hand" }, oldText(n));
+      }, OLD_NOTE_DELAY_MS);
+      return;
+    }
     const text = messageText(m);
     if (text === null) return;
     if (text.length > MESSAGE_TEXT_MAX) return this.#post(m.channel_id, place, TOO_LONG_TEXT);   // 札を取らない
@@ -182,16 +211,50 @@ export class HandLink {
     }
   }
 
+  // 出来事起点の返事・右腕の知らせを #右腕 に（D9b）。頭にどのセッションの件か（出口を通す）とスレッドへのリンク。鳴らすのは Server が決めた時だけ
+  async #postHand(x: ServerReply): Promise<void> {
+    const { places, store, ownerId, token } = this.#o;
+    const hand = places.hand;
+    if (hand === null || x.text === undefined) {
+      this.#o.log("Discord の口: #右腕 がまだ無いので、右腕の報告の返事を出さない");
+      return;
+    }
+    const th = x.session_id === undefined ? null : store.thread(x.session_id);
+    const head = [
+      ...(x.mention === true ? [`<@${ownerId}>`] : []),
+      ...(x.head === undefined ? [] : [`【${outletLine(x.head, HEAD_MAX).text}】`]),
+      ...(th ? [`→ <#${th.threadId}>`] : []),
+    ].join(" ");
+    const body = outlet(x.text, { max: REPLY_TEXT_MAX, secrets: [token] }).text;
+    const parts = splitPosts(head === "" ? body : `${head}\n${body}`);
+    for (const [i, content] of parts.entries()) {
+      try {
+        await this.#o.rest.createMessage(hand, {
+          content, allowed_mentions: i === 0 && x.mention === true ? { parse: [], users: [ownerId] } : { parse: [] },
+          flags: MessageFlag.SuppressEmbeds,
+        });
+      } catch (e) {
+        this.#o.log(`Discord の口: 右腕の報告の返事を出せない（${e instanceof Error ? e.message : String(e)}）`);
+        return;
+      }
+    }
+  }
+
   // 返事の受け取り（A38）。止めるまで
   async run(): Promise<void> {
     let fails = 0;
     const wait = this.#o.pollWaitMs ?? POLL_WAIT_MS;
     while (!this.#stopped) {
       try {
-        const r = await this.#o.server.call<{ replies: { reply_to: string; channel_id: string; text?: string; unavailable?: string }[] }>("GET", `/api/hand/replies?wait=${wait}`);
+        const r = await this.#o.server.call<{ replies: ServerReply[] }>("GET", `/api/hand/replies?wait=${wait}`);
         fails = 0;
         for (const x of r.replies ?? []) {
           if (this.#stopped) return;
+          if (x.to === "hand") {
+            await this.#postHand(x);
+            continue;
+          }
+          if (x.channel_id === undefined) continue;
           const place = this.#place(x.channel_id);
           if (!place) {
             this.#o.log("Discord の口: 右腕の返事の場所がもう置き場に無いので出さない");
