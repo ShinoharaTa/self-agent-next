@@ -1,12 +1,14 @@
 // Claude のアダプタ。SDK の query と spawn を差し替えて、ネットワークもサインインも使わずに回す。
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import type { HookCallback, Options, PermissionResult, SDKMessage, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 import type { Scopes } from "../../../src/ports.ts";
-import { APPEND, ClaudeRuntime, NO_REPLY_TEXT, type QueryFn, type SpawnFn } from "../../../src/runtime/claude/adapter.ts";
+import { APPEND, ClaudeRuntime, HARD_DENY, NO_REPLY_TEXT, type QueryFn, type SpawnFn } from "../../../src/runtime/claude/adapter.ts";
 import type { Event, TurnSpec } from "../../../src/runtime/types.ts";
 import { makeTmpDir } from "../../helpers/tmp-db.ts";
 
@@ -1059,4 +1061,76 @@ test("D5b: resume で result の permission_denials に前のターンの分が�
   }, autoOpts({ classifier: () => "deny" }));
   const events = await collect(h.rt.run({ ...h.spec, conversationId: "c0" }));
   assert.deepEqual(events.filter((e) => e.type === "auto_denied").map((e) => e.type === "auto_denied" && e.callId), ["now1"]);
+});
+
+// ---- #85: オートモードの守りの足し ----
+
+test("#85: auto は flag 層の autoMode.classifyAllShell=true と disallowedTools（EnterPlanMode・ExitPlanMode）を渡す。soft_deny は足さない。cards は渡さない", async () => {
+  const a = harness(async function* () { yield initAuto; yield success; }, autoOpts());
+  await collect(a.rt.run(a.spec));
+  const o = a.seen[0]!;
+  const am = (o.settings as { autoMode?: Record<string, unknown> }).autoMode!;
+  assert.equal(am.classifyAllShell, true);
+  assert.equal("soft_deny" in am, false);
+  assert.equal("allow" in am, false);
+  assert.deepEqual(o.disallowedTools, ["EnterPlanMode", "ExitPlanMode"]);
+  const c = harness(async function* () { yield init; yield success; });
+  await collect(c.rt.run(c.spec));
+  assert.equal(c.seen[0]!.disallowedTools, undefined);
+});
+
+test("#85: auto で status が plan に変わったら（渡していないのに入った）、今までどおりターンを止める", async () => {
+  const h = harness(async function* () {
+    yield initAuto;
+    yield { type: "system", subtype: "status", status: null, permissionMode: "plan", session_id: "c1" };
+    yield success;
+  }, autoOpts());
+  const last = (await collect(h.rt.run(h.spec))).at(-1)!;
+  assert.deepEqual(last.type === "error" && [last.cause, last.message, last.raw], ["not_auto", "途中でオートモードから外れた", { permissionMode: "plan" }]);
+});
+
+test("#85: auto で user の autoMode.allow に規則が在れば、子を起こさず error(kind=runtime)。文に規則の文は入らない。cards では断らない", async () => {
+  const user = join(tmp.dir, "user-auto-allow");
+  mkdirSync(user, { recursive: true });
+  writeFileSync(join(user, "settings.json"), JSON.stringify({ autoMode: { allow: ["$defaults", "leak-secret-rule"] } }));
+  const parentEnv = { PATH: "/usr/bin", CLAUDE_CONFIG_DIR: user };
+  const h = harness(async function* () { yield initAuto; yield success; }, autoOpts({ parentEnv }));
+  const out = await collect(h.rt.run(h.spec));
+  assert.equal(h.seen.length, 0);
+  assert.equal(h.spawns.length, 0);
+  const e = out[0]!;
+  assert.ok(e.type === "error" && e.kind === "runtime" && e.message.includes("autoMode.allow") && e.message.includes(join(user, "settings.json")));
+  assert.ok(!e.message.includes("leak-secret-rule"));
+  assert.deepEqual(h.stops, ["san-sv1-t1.scope"]);
+  const c = harness(async function* () { yield init; yield success; }, { parentEnv });
+  assert.equal((await collect(c.rt.run(c.spec))).at(-1)!.type, "result");
+});
+
+test("#85: auto で soft_deny・permissions.allow が在れば、soft_deny に $defaults を足し、始めの前に notice（数と道具の名前だけ）を出す", async () => {
+  const cwd = join(tmp.dir, "repo-auto-notice");
+  const user = join(tmp.dir, "user-auto-notice");
+  mkdirSync(join(cwd, ".claude"), { recursive: true });
+  mkdirSync(user, { recursive: true });
+  writeFileSync(join(user, "settings.json"), JSON.stringify({ autoMode: { soft_deny: ["leak-secret-rule"], environment: ["e"] }, permissions: { allow: ["Bash(gh pr merge:*)", "Read"] } }));
+  writeFileSync(join(cwd, ".claude", "settings.json"), JSON.stringify({ permissions: { allow: ["mcp__x__y", "Bash(leak-secret-value:*)"] } }));
+  const h = harness(async function* () { yield initAuto; yield success; }, autoOpts({ cwd, parentEnv: { PATH: "/usr/bin", CLAUDE_CONFIG_DIR: user } }));
+  const events = await collect(h.rt.run(h.spec));
+  const am = (h.seen[0]!.settings as { autoMode: Record<string, unknown> }).autoMode;
+  assert.deepEqual(am.soft_deny, ["$defaults"]);
+  assert.equal(am.classifyAllShell, true);
+  assert.equal("environment" in am, false);   // user の environment は CLI がそのまま読む（flag 層では触らない）
+  const notices = events.filter((e) => e.type === "notice");
+  assert.deepEqual(notices, [
+    { type: "notice", kind: "auto_settings", reason: "auto-soft-deny", count: 1, tools: [] },
+    { type: "notice", kind: "auto_settings", reason: "permissions-allow", count: 4, tools: ["Bash", "Read", "mcp__x__y"] },
+  ]);
+  assert.ok(events.indexOf(notices[0]!) < events.findIndex((e) => e.type === "started"));
+  assert.ok(!JSON.stringify(events).includes("leak-secret"));
+});
+
+test("#85: fingerprint は auto の時に classifyAllShell・渡さない道具の分も入る（cards は変わらない）", () => {
+  const spec = { model: null, effort: null };
+  const auto = harness(async function* () {}, autoOpts()).rt;
+  const parts = [APPEND, JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.resolve("@anthropic-ai/claude-agent-sdk"))), "package.json"), "utf8")).version, null, null, "auto", HARD_DENY];
+  assert.notEqual(auto.fingerprint(spec), createHash("sha256").update(JSON.stringify(parts)).digest("hex"));
 });

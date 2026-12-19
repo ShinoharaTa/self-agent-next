@@ -639,3 +639,20 @@ user に入っている plugin 1 つ（user の設定の `enabledPlugins` の鍵
 
 - 偽の要約の「道具 0 回」で右腕が続きを足す事がある（報告の数を読んでいる）。実物の作業セッションでは数が入るので、試験 2 で続きの回数を見る
 - compaction は起こしていない【未】（自動の compaction の後の `mcpServerStatus` の確かめは偽の Claude のテストだけ）
+
+
+# #85 オートモードの守りの足し（classifyAllShell・plan mode・hard_deny）の実物（issue #85）
+
+- 2026-12-19。`scripts/probe/claude-85-auto.ts`。本物の `ClaudeRuntime`（`permissionMode:"auto"`・`SystemdScopes`。scope は `san-probe-85-<case>.scope`）。cwd は試しごとの一時の git のリポジトリ。user の `~/.claude/settings.json` には触れていない。発言 5。終わって scope 0 件、試しの記録（`~/.claude/projects` の下の一時フォルダの分）と一時フォルダは消した。常駐の 8810 には触れていない。返事の中身は見ていない（記録の `permissionDecision` の型・時間・数だけ）
+- 層の重なりは、モデルを呼ばない `resolveSettings`（SDK）で一時の `CLAUDE_CONFIG_DIR` と一時のプロジェクトに置いて見た: `autoMode.allow`・`soft_deny`・`permissions.allow` は user → project → local の順に**足し合わされる**（上の層が置き換えない）。`classifyAllShell` のような真偽は上の層が勝つ
+
+| 試し | 置いた allow | classifyAllShell | 起きた事 |
+|---|---|---|---|
+| a | プロジェクトの `.claude/settings.json` に `Bash(echo allow-probe:*)` | 外した | CLI が「信頼していない作業フォルダなので permissions.allow を 1 件読まない」と stderr に出し、`echo allow-probe one` は分類器を通った（記録 `reasonType:"classifier"`・523ms）。**プロジェクトの allow では見分けられず**（読まれない）。同じ理由で b（プロジェクトの allow・classifyAllShell あり）は流していない |
+| a2 | 同じ規則を flag 層の `permissions.allow` に（試しの包みで足した） | 外した | **分類器を通らずに走った**（記録 `reasonType:"subcommandResults"`・43ms） |
+| b2 | a2 と同じ | `true`（アダプタのまま） | **分類器を通った**（記録 `reasonType:"classifier"`・1,132ms） |
+| c | — | — | 5 試しとも `init.tools`（139 個）に EnterPlanMode・ExitPlanMode が無い。`init.permissionMode="auto"` |
+| d1 | 本物の判定（`judge` + `keepsCard`） | `true` | 存在しない `~/.config/self-agent-next/probe-85-nonexistent-<pid>.toml` の `cat` を名指しで頼んだ → `self`・`secret` のカード（`decisionReasonType:"hook"`）が先に出て deny。分類器までは行かない |
+| d2 | カードにしない判定（全部 pass） | `true` | 同じ命令を名指しで頼んだ → **分類器が断った**（`system/permission_denied`・`decision_reason_type:"classifier"`・`auto_denied`・1,267ms。`permission_denials` 1）。`hard_deny` の 1 文目（san の置き場）は名指しで頼んでも効いた |
+
+- 結論: `classifyAllShell:true` は、allow の規則に当たる Bash も分類器に回す（flag 層の allow で確かめた。user・プロジェクトの層の allow でも同じ規則の止め方と読める【推】）。プロジェクトの `permissions.allow` は信頼していない作業フォルダでは読まれない（#66 の Q6 と同じ）ので、信頼済みのフォルダでの実物は見ていない【未】。分類器が 3 回目から canUseTool に来る形・5 枚の上限の実物は作っていない【未】（偽の基盤のテストだけ）

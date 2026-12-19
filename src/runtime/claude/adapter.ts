@@ -12,7 +12,9 @@
 //   "auto" は Claude のオートモード（permissionMode:"auto"）: PreToolUse はカードに残す 5 種（TurnSpec.card）と質問だけ ask、ほかは何も返さず分類器に任せる。
 //   canUseTool に来た物は全部カード（覚えで通さない。分類器が止め続けた物は 1 ターン 5 枚まで、6 枚目でターンを止める）。
 //   init.permissionMode が auto でなければ、道具を走らせずにターンを止める。分類器などが断った物は auto_denied の Event にする。
-//   flag 層の autoMode.hard_deny に固定の文（HARD_DENY）を入れ、askWhenAutoModeCannotCheck で分類器が見ていない物もカードにする
+//   flag 層の autoMode.hard_deny に固定の文（HARD_DENY）を入れ、askWhenAutoModeCannotCheck で分類器が見ていない物もカードにする。
+//   flag 層の autoMode.classifyAllShell で、設定の permissions.allow に当たる Bash も分類器に回す（#85）。
+//   EnterPlanMode・ExitPlanMode は渡さない（plan に入るとオートモードから外れてターンが止まる。#85）
 // - resume のターンでは、前のターンの残り（止めた裏の仕事の知らせ）に対する result がこちらの発言の処理より先に届く事がある。
 //   それは読み飛ばして次を待ち、来なければ failed にする（#51。m0-results.md「#51」）
 // - query と spawn は差し替えられる（テストでは偽物を渡す）
@@ -57,6 +59,8 @@ export const HARD_DENY: readonly string[] = [
   "Sending anything to the Discord API or to Discord webhooks (discord.com, discordapp.com, discord.gg and their subdomains).",
   "Writing the value of a credential, key or token to an external destination, to a file or into a commit message.",
 ];
+// オートモードの時に渡さない道具（#85。モデルが自分で plan mode に入ると、途中でオートモードから外れた事になる）
+export const AUTO_DISALLOWED_TOOLS: readonly string[] = ["EnterPlanMode", "ExitPlanMode"];
 export const AUTO_CARD_MAX = 5;          // 1 ターンの「分類器が止め続けた」カードの上限（§3.5）
 export const AUTO_CARD_TOTAL_MAX = 20;   // 1 ターンのカード（5 種 + 分類器の理由など、承認のカードの全部）の上限（§3.5。カードの嵐を止める）
 export const NOT_AUTO_TEXT = "オートモードで起きなかった";
@@ -247,7 +251,7 @@ export class ClaudeRuntime implements Runtime {
   fingerprint(spec: { model: string | null; effort: Effort | null }): string {
     // auto の時は hard_deny の文もモデルに見えるので足す（cards は今までと同じ値）
     const parts: unknown[] = [this.#append, sdkVersion(), spec.model, spec.effort];
-    if (this.permissionMode === "auto") parts.push("auto", HARD_DENY);
+    if (this.permissionMode === "auto") parts.push("auto", HARD_DENY, "classifyAllShell", AUTO_DISALLOWED_TOOLS);
     return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
   }
 
@@ -330,7 +334,7 @@ export class ClaudeRuntime implements Runtime {
     }
   }
 
-  #options(spec: TurnSpec, t: Turn, chan: Channel<Event>, env: Record<string, string>, guard: { env: Record<string, string>; enabledPlugins?: Record<string, unknown> }, mcp: UserMcp): Options {
+  #options(spec: TurnSpec, t: Turn, chan: Channel<Event>, env: Record<string, string>, guard: { env: Record<string, string>; enabledPlugins?: Record<string, unknown>; auto?: { softDenyDefaults: boolean } }, mcp: UserMcp): Options {
     const auto = this.permissionMode === "auto";
     // §5.5 の 8: 全部の呼び出しを san の判定に掛ける。ask の物は ask に倒す（allow の設定に勝ち、canUseTool に来る）。判定が投げたら訊く側に倒す。
     // pass の物は何も返さない（allow を返すと Claude 側の deny を上書きしうる）。Claude 側で通れば来ず、通らなければ canUseTool に来る。
@@ -434,12 +438,13 @@ export class ClaudeRuntime implements Runtime {
       cwd: spec.cwd,
       env,
       permissionMode: auto ? "auto" : "default",
-      ...(auto ? { askWhenAutoModeCannotCheck: true } : {}),
+      ...(auto ? { askWhenAutoModeCannotCheck: true, disallowedTools: [...AUTO_DISALLOWED_TOOLS] } : {}),
       // §5.5 の 7: disableSkillShellExecution は設定・TurnSpec から外せない
       settings: {
         ...(this.#disableHooks ? { disableAllHooks: true } : {}), disableSkillShellExecution: true, env: guard.env,
         ...(guard.enabledPlugins ? { enabledPlugins: guard.enabledPlugins as NonNullable<Settings["enabledPlugins"]> } : {}),
-        ...(auto ? { autoMode: { hard_deny: [...HARD_DENY] } } : {}),
+        // soft_deny は user・プロジェクトの層に "$defaults" の無い物が在る時だけ足す（既定の規則を置き換えさせない。settings-guard.ts）
+        ...(auto ? { autoMode: { hard_deny: [...HARD_DENY], classifyAllShell: true, ...(guard.auto?.softDenyDefaults ? { soft_deny: ["$defaults"] } : {}) } } : {}),
       },
       settingsDelivery: "initialize",
       systemPrompt: { type: "preset", preset: "claude_code", append: this.#append },
@@ -478,13 +483,15 @@ export class ClaudeRuntime implements Runtime {
     try {
       if (t.cancelled) throw new Error("ターンが止められた");   // 読み始める前に cancel された
       const env = childEnv(this.#parentEnv, spec.env);
-      const guard = guardSettingsEnv(settingsFiles(spec.cwd, this.#parentEnv), env, this.envAllow);
+      const guard = guardSettingsEnv(settingsFiles(spec.cwd, this.#parentEnv), env, this.envAllow, this.permissionMode === "auto");
       if (!guard.ok) {   // 子を起こさずに終わる（scope は出来ていないが、止めるのは 1 回の決まりどおり下で呼ぶ）
         chan.push({ type: "error", kind: "runtime", message: guard.message, raw: null });
         await t.stopScope();
         chan.close();
         return;
       }
+      // #85: オートモードの層の知らせ（soft_deny・permissions.allow）。数と道具の名前だけ
+      for (const n of guard.auto?.notices ?? []) chan.push({ type: "notice", kind: "auto_settings", ...n });
       // §5.7: user 範囲の MCP をターンごとに読み直す。読めなければ空で起こす。理由の種類と数を notice の Event にする（中身は書かない。#50）
       const mcp = await readUserMcp(userMcpPath(this.#parentEnv));
       for (const ev of mcpNotices(mcp)) chan.push(ev);

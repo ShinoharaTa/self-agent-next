@@ -227,3 +227,17 @@ test("MCP の notice: 行は同じ理由が続く間は最初の 1 回、理由�
   const kinds = h.db.prepare("SELECT kind FROM lines WHERE session_id = ? ORDER BY seq").all(other.session.id).map((r) => r.kind);
   assert.deepEqual(kinds, ["user", "system", "assistant"]);
 });
+
+test("#85: オートモードの層の notice: 理由ごとに行を 1 回（数と道具の名前だけ）。MCP の知らせ（BusEvent）は出さない", async () => {
+  const allow = { emit: { type: "notice", kind: "auto_settings", reason: "permissions-allow", count: 3, tools: ["Bash", "Read"] } } as FakeStep;
+  const soft = { emit: { type: "notice", kind: "auto_settings", reason: "auto-soft-deny", count: 2, tools: [] } } as FakeStep;
+  h = makeHarness({ turns: [[allow, ...okTurn("c1")], [allow, soft, ...okTurn("c1")]] });
+  const { session: s, turn } = h.core.createSession({ projectId: h.project.id, text: "1" }, WEB);
+  await waitFor(() => turnStatus(h, turn!.id) === "done");
+  const ALLOW = "許可の一覧（permissions.allow）に 3 件在る（道具: Bash・Read）。オートモードでは分類器を飛ばしうる（Bash・PowerShell の分は分類器に回す）";
+  assert.deepEqual(systemLines(h, s.id), [ALLOW]);
+  const t = h.core.send(s.id, "2", WEB);
+  await waitFor(() => turnStatus(h, t.id) === "done");
+  assert.deepEqual(systemLines(h, s.id), [ALLOW, "オートモードの soft_deny に規則が 2 件在る（既定の規則は残した）"]);
+  assert.deepEqual(mcpBus(h), []);
+});

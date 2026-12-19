@@ -277,3 +277,57 @@ test("local の syncClaudeAiPlugins は断る（同期した plugin をその wo
     assert.ok(!r.message.includes("false"), r.message);
   }
 });
+
+// ---- #85: オートモードの層 ----
+
+const autoOf = (r: GuardResult) => {
+  assert.ok(r.ok, r.ok ? "" : r.message);
+  return r.auto;
+};
+
+test("#85: auto でなければ autoMode・permissions.allow を見ない（auto を返さず、allow が在っても断らない）", () => {
+  const p = place({ user: { autoMode: { allow: ["x"] }, permissions: { allow: ["Bash"] } } });
+  assert.equal(autoOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [])), undefined);
+});
+
+test("#85: auto で autoMode.allow に $defaults 以外の規則が在れば断る（user・project・local のどれでも）。文にファイルの場所が入り、規則の文は入らない", () => {
+  for (const where of ["user", "project", "local"] as const) {
+    const p = place({ [where]: { autoMode: { allow: ["$defaults", "leak-secret-rule"] } } });
+    const r = guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [], true);
+    assert.ok(!r.ok, where);
+    assert.ok(r.message.includes("autoMode.allow"), where);
+    assert.ok(!r.message.includes("leak-secret-rule"), where);
+  }
+  const p = place({ user: { autoMode: { allow: ["$defaults"] } } });
+  assert.deepEqual(autoOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [], true)), { softDenyDefaults: false, notices: [] });
+});
+
+test("#85: auto で autoMode がオブジェクトでない・allow・soft_deny が配列でなければ断る", () => {
+  for (const user of [{ autoMode: [] }, { autoMode: { allow: "x" } }, { autoMode: { soft_deny: { a: 1 } } }]) {
+    const p = place({ user });
+    const r = guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [], true);
+    assert.ok(!r.ok, JSON.stringify(user));
+  }
+});
+
+test("#85: auto で soft_deny が在れば $defaults を足す印と知らせ（数だけ）。どれかの層が $defaults を持てば足さない。environment・hard_deny は通す", () => {
+  const p = place({ user: { autoMode: { soft_deny: ["a", "b"], environment: ["e"], hard_deny: ["h"] } }, local: { autoMode: { soft_deny: ["c"] } } });
+  assert.deepEqual(autoOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [], true)),
+    { softDenyDefaults: true, notices: [{ reason: "auto-soft-deny", count: 3, tools: [] }] });
+  const q = place({ user: { autoMode: { soft_deny: ["$defaults", "a"] } } });
+  assert.deepEqual(autoOf(guardSettingsEnv(settingsFiles(q.cwd, q.parentEnv), {}, [], true)),
+    { softDenyDefaults: false, notices: [{ reason: "auto-soft-deny", count: 1, tools: [] }] });
+  const e = place({ user: { autoMode: { environment: ["e"] } } });
+  assert.deepEqual(autoOf(guardSettingsEnv(settingsFiles(e.cwd, e.parentEnv), {}, [], true)), { softDenyDefaults: false, notices: [] });
+});
+
+test("#85: auto で permissions.allow が在れば、全部の層の数と道具の名前（括弧の前だけ・重ねない・10 個まで）を知らせる", () => {
+  const many = Array.from({ length: 12 }, (_, i) => `T${i}`);
+  const p = place({ user: { permissions: { allow: ["Bash(gh pr merge:*)", "Read"] } }, project: { permissions: { allow: ["Bash(leak-secret:*)", ...many] } } });
+  const a = autoOf(guardSettingsEnv(settingsFiles(p.cwd, p.parentEnv), {}, [], true))!;
+  assert.equal(a.notices.length, 1);
+  assert.equal(a.notices[0]!.reason, "permissions-allow");
+  assert.equal(a.notices[0]!.count, 15);
+  assert.deepEqual(a.notices[0]!.tools, ["Bash", "Read", ...many.slice(0, 8)]);
+  assert.ok(!JSON.stringify(a).includes("leak-secret"));
+});
