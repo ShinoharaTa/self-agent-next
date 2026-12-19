@@ -8,7 +8,8 @@
 // - プロジェクト側の enabledPlugins は、出てくる名前と user の名前の全部を flag 層の settings.enabledPlugins で user の値（無ければ false）に戻す（issue #50 の決定 4）
 // - プロジェクト側のファイルに PLUGIN_SOURCE_KEYS の鍵が在る → 子を起こさない（plugin の取得元・設定を変える）
 // - オートモードの時（issue #85）: user・プロジェクト側の autoMode.allow に規則が在る → 子を起こさない（層の配列は足し合わされ、flag 層で落とせない）。
-//   autoMode.soft_deny が在る → flag 層に "$defaults" を足して既定の規則を残し、知らせる。permissions.allow が在る → 数と道具の名前を知らせる
+//   知らせるだけの物: autoMode.soft_deny（flag 層は常に "$defaults" を足す）・shell 以外の permissions.allow（数と道具の名前）・
+//   permissions.additionalDirectories（数だけ）・プロジェクト側の autoMode.environment（数だけ。信頼先を広げうる）
 import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -45,9 +46,11 @@ export const PLUGIN_SOURCE_KEYS: readonly string[] = ["extraKnownMarketplaces", 
 
 const MAX_BYTES = 1024 * 1024;
 const AUTO_TOOLS_MAX = 10;   // 知らせに載せる道具の名前の数の上限
+const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;   // 知らせに載せてよい道具の名前の形（合わない規則は other に数える）
+const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);   // classifyAllShell で分類器に回る（知らせに数えない）
 
-// オートモードの知らせ（issue #85。数と道具の名前だけ。規則の文・値は載せない）
-export type AutoNotice = { reason: "auto-soft-deny" | "permissions-allow"; count: number; tools: string[] };
+// オートモードの知らせ（issue #85。数と道具の名前だけ。規則の文・パス・値は載せない）。other は名前の形に合わない規則の数
+export type AutoNotice = { reason: "auto-soft-deny" | "permissions-allow" | "additional-directories" | "auto-environment"; count: number; tools: string[]; other: number };
 
 export type SettingsFiles = { user: string; project: string[]; refuse?: string };
 
@@ -150,55 +153,64 @@ function readSettings(path: string): Read {
 const envOf = (obj: Record<string, unknown>): Record<string, unknown> => (obj.env ?? {}) as Record<string, unknown>;
 
 // enabledPlugins は、プロジェクト側のファイルに enabledPlugins が在る時だけ在る（user の名前とプロジェクトの名前の全部 → user の値か false）。
-// auto はオートモードの時だけ在る（softDenyDefaults = flag 層の autoMode.soft_deny に "$defaults" を足す）。
+// auto はオートモードの時だけ在る。
 export type GuardResult =
-  | { ok: true; env: Record<string, string>; enabledPlugins?: Record<string, unknown>; auto?: { softDenyDefaults: boolean; notices: AutoNotice[] } }
+  | { ok: true; env: Record<string, string>; enabledPlugins?: Record<string, unknown>; auto?: { notices: AutoNotice[] } }
   | { ok: false; message: string };
 
 // オートモードの層の見張り（issue #85）。settings の層の配列は足し合わされる【確: m0-results.md「#85」】ので、
-// 分類器を緩める autoMode.allow は flag 層で落とせない → 断る。soft_deny は "$defaults" の無い物が既定を置き換えるので、flag 層で "$defaults" を足す
-function guardAutoMode(layers: { path: string; obj: Record<string, unknown> }[]): { ok: true; softDenyDefaults: boolean; notices: AutoNotice[] } | { ok: false; message: string } {
-  let softDeny = 0;
+// 分類器を緩める autoMode.allow は flag 層で落とせない → 断る。ほかは知らせるだけ（soft_deny の既定は flag 層が常に残す。adapter.ts）
+type Layer = { path: string; obj: Record<string, unknown>; user: boolean };
+const FIX_ALLOW = "その規則を外すか、設定 claude.permission_mode を cards にする";
+function guardAutoMode(layers: Layer[]): { ok: true; notices: AutoNotice[] } | { ok: false; message: string } {
   let softFound = false;
-  let softHasDefaults = false;
+  let softDeny = 0;
+  let envCount = 0;
   let allowCount = 0;
+  let allowOther = 0;
+  let dirs = 0;
   const tools = new Set<string>();
-  for (const { path, obj } of layers) {
+  for (const { path, obj, user } of layers) {
     if (Object.hasOwn(obj, "autoMode")) {
       const am = obj.autoMode;
       if (!isObject(am)) return { ok: false, message: `設定ファイル ${path} の autoMode がオブジェクトでないので、子を起こさない` };
-      for (const k of ["allow", "soft_deny"] as const) {
+      for (const k of ["allow", "soft_deny", "environment"] as const) {
         if (Object.hasOwn(am, k) && !Array.isArray(am[k])) return { ok: false, message: `設定ファイル ${path} の autoMode.${k} が配列でないので、子を起こさない` };
       }
       const allow = (am.allow ?? []) as unknown[];
-      if (allow.some((r) => r !== "$defaults")) return { ok: false, message: `設定ファイル ${path} の autoMode.allow に規則が在る（オートモードの分類器を緩め、san から落とせない）ので、子を起こさない` };
+      if (allow.some((r) => r !== "$defaults")) return { ok: false, message: `設定ファイル ${path} の autoMode.allow に規則が在る（オートモードの分類器を緩め、san から落とせない）ので、子を起こさない（直し方: ${FIX_ALLOW}）` };
       if (Object.hasOwn(am, "soft_deny")) {
-        const sd = am.soft_deny as unknown[];
         softFound = true;
-        if (sd.includes("$defaults")) softHasDefaults = true;
-        softDeny += sd.filter((r) => r !== "$defaults").length;
+        softDeny += (am.soft_deny as unknown[]).filter((r) => r !== "$defaults").length;
       }
+      if (!user) envCount += ((am.environment ?? []) as unknown[]).filter((r) => r !== "$defaults").length;
     }
     const perms = obj.permissions;
-    if (isObject(perms) && Array.isArray(perms.allow)) {
+    if (!isObject(perms)) continue;
+    if (Array.isArray(perms.allow)) {
       for (const r of perms.allow) {
+        const name = String(r).split("(")[0]!.trim();
+        if (SHELL_TOOLS.has(name)) continue;
         allowCount++;
-        const name = String(r).split("(")[0]!.trim().slice(0, 64);
-        if (name && tools.size < AUTO_TOOLS_MAX) tools.add(name);
+        if (!TOOL_NAME.test(name)) allowOther++;
+        else if (tools.size < AUTO_TOOLS_MAX) tools.add(name);
       }
     }
+    if (Array.isArray(perms.additionalDirectories)) dirs += perms.additionalDirectories.length;
   }
   const notices: AutoNotice[] = [];
-  if (softFound) notices.push({ reason: "auto-soft-deny", count: softDeny, tools: [] });
-  if (allowCount > 0) notices.push({ reason: "permissions-allow", count: allowCount, tools: [...tools] });
-  return { ok: true, softDenyDefaults: softFound && !softHasDefaults, notices };
+  if (softFound) notices.push({ reason: "auto-soft-deny", count: softDeny, tools: [], other: 0 });
+  if (allowCount > 0) notices.push({ reason: "permissions-allow", count: allowCount, tools: [...tools], other: allowOther });
+  if (dirs > 0) notices.push({ reason: "additional-directories", count: dirs, tools: [], other: 0 });
+  if (envCount > 0) notices.push({ reason: "auto-environment", count: envCount, tools: [], other: 0 });
+  return { ok: true, notices };
 }
 
 // childEnv はアダプタが子に渡す環境（env.ts の childEnv の結果）。返す env を SDK の settings.env に、enabledPlugins を settings.enabledPlugins に入れる。
 // auto はオートモードで起こす時（autoMode・permissions.allow の層を見る。issue #85）
 export function guardSettingsEnv(files: SettingsFiles, childEnv: Record<string, string>, envAllow: readonly string[], auto: boolean = false): GuardResult {
   if (files.refuse) return { ok: false, message: files.refuse };
-  const layers: { path: string; obj: Record<string, unknown> }[] = [];
+  const layers: Layer[] = [];
   const projectNames = new Set<string>();
   const projectPlugins = new Set<string>();
   let pluginsFound = false;
@@ -211,7 +223,7 @@ export function guardSettingsEnv(files: SettingsFiles, childEnv: Record<string, 
     if (helpers.length) return { ok: false, message: `プロジェクトの設定ファイル ${path} に ${helpers.join("・")} が在るので、子を起こさない` };
     const sources = PLUGIN_SOURCE_KEYS.filter((k) => Object.hasOwn(r.obj!, k));
     if (sources.length) return { ok: false, message: `プロジェクトの設定ファイル ${path} に ${sources.join("・")} が在るので、子を起こさない` };
-    layers.push({ path, obj: r.obj });
+    layers.push({ path, obj: r.obj, user: false });
     if (Object.hasOwn(r.obj, "enabledPlugins")) {
       const plugins = r.obj.enabledPlugins;
       if (!isObject(plugins)) return { ok: false, message: `プロジェクトの設定ファイル ${path} の enabledPlugins がオブジェクトでないので、子を起こさない` };
@@ -226,12 +238,12 @@ export function guardSettingsEnv(files: SettingsFiles, childEnv: Record<string, 
   const user = readSettings(files.user);
   if (user.found && user.obj === null) return { ok: false, message: `user の設定ファイル ${files.user} を読めない（JSON でない・通常のファイルでない・1MiB を超える）ので、子を起こさない` };
   const userEnv = user.found && user.obj ? envOf(user.obj) : {};
-  if (user.found && user.obj) layers.unshift({ path: files.user, obj: user.obj });
-  let autoOut: { softDenyDefaults: boolean; notices: AutoNotice[] } | undefined;
+  if (user.found && user.obj) layers.unshift({ path: files.user, obj: user.obj, user: true });
+  let autoOut: { notices: AutoNotice[] } | undefined;
   if (auto) {
     const g = guardAutoMode(layers);
     if (!g.ok) return g;
-    autoOut = { softDenyDefaults: g.softDenyDefaults, notices: g.notices };
+    autoOut = { notices: g.notices };
   }
   const extra = autoOut ? { auto: autoOut } : {};
   for (const k of Object.keys(userEnv)) if (!where.has(k)) where.set(k, files.user);

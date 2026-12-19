@@ -1065,13 +1065,13 @@ test("D5b: resume で result の permission_denials に前のターンの分が�
 
 // ---- #85: オートモードの守りの足し ----
 
-test("#85: auto は flag 層の autoMode.classifyAllShell=true と disallowedTools（EnterPlanMode・ExitPlanMode）を渡す。soft_deny は足さない。cards は渡さない", async () => {
+test("#85: auto は flag 層の autoMode.classifyAllShell=true と disallowedTools（EnterPlanMode・ExitPlanMode）を渡す。soft_deny は層の中身に関わらず常に $defaults。cards は渡さない", async () => {
   const a = harness(async function* () { yield initAuto; yield success; }, autoOpts());
   await collect(a.rt.run(a.spec));
   const o = a.seen[0]!;
   const am = (o.settings as { autoMode?: Record<string, unknown> }).autoMode!;
   assert.equal(am.classifyAllShell, true);
-  assert.equal("soft_deny" in am, false);
+  assert.deepEqual(am.soft_deny, ["$defaults"]);
   assert.equal("allow" in am, false);
   assert.deepEqual(o.disallowedTools, ["EnterPlanMode", "ExitPlanMode"]);
   const c = harness(async function* () { yield init; yield success; });
@@ -1100,6 +1100,7 @@ test("#85: auto で user の autoMode.allow に規則が在れば、子を起こ
   assert.equal(h.spawns.length, 0);
   const e = out[0]!;
   assert.ok(e.type === "error" && e.kind === "runtime" && e.message.includes("autoMode.allow") && e.message.includes(join(user, "settings.json")));
+  assert.ok(e.message.includes("その規則を外すか、設定 claude.permission_mode を cards にする"));
   assert.ok(!e.message.includes("leak-secret-rule"));
   assert.deepEqual(h.stops, ["san-sv1-t1.scope"]);
   const c = harness(async function* () { yield init; yield success; }, { parentEnv });
@@ -1121,8 +1122,8 @@ test("#85: auto で soft_deny・permissions.allow が在れば、soft_deny に $
   assert.equal("environment" in am, false);   // user の environment は CLI がそのまま読む（flag 層では触らない）
   const notices = events.filter((e) => e.type === "notice");
   assert.deepEqual(notices, [
-    { type: "notice", kind: "auto_settings", reason: "auto-soft-deny", count: 1, tools: [] },
-    { type: "notice", kind: "auto_settings", reason: "permissions-allow", count: 4, tools: ["Bash", "Read", "mcp__x__y"] },
+    { type: "notice", kind: "auto_settings", reason: "auto-soft-deny", count: 1, tools: [], other: 0 },
+    { type: "notice", kind: "auto_settings", reason: "permissions-allow", count: 2, tools: ["Read", "mcp__x__y"], other: 0 },
   ]);
   assert.ok(events.indexOf(notices[0]!) < events.findIndex((e) => e.type === "started"));
   assert.ok(!JSON.stringify(events).includes("leak-secret"));

@@ -40,9 +40,15 @@ export function mcpLine(ev: Extract<Event, { type: "notice"; kind: "mcp_degraded
 
 // オートモードの層の notice の行（#85）。数と道具の名前だけ。規則の文・値は書かない
 export function autoSettingsLine(ev: Extract<Event, { type: "notice"; kind: "auto_settings" }>): string {
-  return ev.reason === "auto-soft-deny"
-    ? `オートモードの soft_deny に規則が ${ev.count} 件在る（既定の規則は残した）`
-    : `許可の一覧（permissions.allow）に ${ev.count} 件在る（道具: ${ev.tools.join("・") || "不明"}）。オートモードでは分類器を飛ばしうる（Bash・PowerShell の分は分類器に回す）`;
+  switch (ev.reason) {
+    case "auto-soft-deny": return `オートモードの soft_deny に規則が ${ev.count} 件在る（既定の規則は残した）`;
+    case "additional-directories": return `作業フォルダの外の許し（permissions.additionalDirectories）が ${ev.count} 件在る。オートモードでは、その中の操作が分類器を通らずに走りうる`;
+    case "auto-environment": return `プロジェクト側の設定にオートモードの environment が ${ev.count} 件在る（分類器の信頼先を広げうる）`;
+    case "permissions-allow": {
+      const names = [...ev.tools, ...(ev.other > 0 ? [`ほか ${ev.other} 件`] : [])].join("・");
+      return `許可の一覧（permissions.allow）に Bash・PowerShell 以外が ${ev.count} 件在る（道具: ${names || "不明"}）。オートモードでは分類器を飛ばしうる`;
+    }
+  }
 }
 const noticeKey = (ev: Extract<Event, { type: "notice" }>): string => `${ev.kind}:${ev.reason}`;
 
