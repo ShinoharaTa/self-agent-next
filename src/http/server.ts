@@ -16,6 +16,7 @@ import { CoreError } from "../core/store.ts";
 import { defaultPeerCheck, type PeerCheck, type PeerOrigin } from "../os/peer.ts";
 import { allowedOrigins, COOKIE, Devices, hostOk, originOk, ownerOk, OWNER_HEADER, Pairing, parseCookies, TURN_HEADER, type Device } from "./auth.ts";
 import { buildRoutes, hubViews, type AppDeps, type Level, type Reply, type Route, type Via } from "./routes.ts";
+import { HandRelay } from "./hand-relay.ts";
 import { EventHub } from "./sse.ts";
 
 export const HOST = "127.0.0.1";
@@ -161,7 +162,8 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
   const hub = new EventHub({ ctx, bus: deps.bus, bootId: deps.bootId, views: hubViews(ctx, deps.core), ...(o.pingMs ? { pingMs: o.pingMs } : {}) });
   let port = o.port;
   let peerState: PeerState = "skipped";
-  const routes = buildRoutes({ ...deps, devices, pairing, hub, port: () => port, peerCheck: () => peerState });
+  const relay = new HandRelay(ctx.clock);   // 口と右腕の受け渡し（D9a）
+  const routes = buildRoutes({ ...deps, devices, pairing, hub, relay, port: () => port, peerCheck: () => peerState });
   let origins = allowedOrigins(deps.config.public_origin, port);
   const peer = o.peer === undefined ? defaultPeerCheck() : o.peer;
 
@@ -282,6 +284,7 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
     }
   } catch (e) {
     hub.close();
+    relay.close();
     await closeServer(tcp);
     await closeServer(unix);
     throw e;
@@ -296,6 +299,7 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
     close() {
       closing ??= (async () => {
         hub.close();
+        relay.close();
         await Promise.all([closeServer(tcp), closeServer(unix)]);
         try {
           unlinkSync(o.socketPath);

@@ -1,4 +1,4 @@
-// API の一覧（docs/design/m1-core.md §4.2 の A1〜A34）。段・要求・応答は表のとおり。誤りは {error:{code,message}}。
+// API の一覧（docs/design/m1-core.md §4.2 の A1〜A38）。段・要求・応答は表のとおり。誤りは {error:{code,message}}。
 // 状態を書くのは core（sessions）と approvals。ここは本文の検査と、台帳を応答の形に直すだけ
 // （プロジェクトの名前・許可の組の変更（A8）は core に口が無いので、ここで 1 つのトランザクションで書く）。
 // 入口ごとの可否（docs/design/discord.md §2・§3.4・§6。D2a）は server.ts が Route の hand・door・marked で決める。
@@ -11,7 +11,7 @@ import type { Config } from "../config.ts";
 import { audit, type Actor } from "../core/audit.ts";
 import { discordEnabled, setDiscordEnabled } from "../core/discord-flag.ts";
 import { checkPin, clearPin, PIN_MAX, pinState, pinStatus, setPin, unlockPin } from "../core/pin.ts";
-import { checkGrant, consumeGrant, endGrant, GRANT_TEXT_MAX, issueGrant, withOriginal } from "../core/grants.ts";
+import { checkGrant, cleanText, consumeGrant, endGrant, GRANT_TEXT_MAX, issueGrant, relayGrant, withOriginal } from "../core/grants.ts";
 import { parseDigest, type Digest } from "../core/digest.ts";
 import { ackNotice, type NoticeRow } from "../core/notices.ts";
 import { addProject, type Display, type Places, type Sessions } from "../core/sessions.ts";
@@ -22,6 +22,8 @@ import type { PeerOrigin } from "../os/peer.ts";
 import type { Bus, Policy } from "../ports.ts";
 import type { Effort } from "../runtime/types.ts";
 import { deviceCookie, type Device, type Devices, type Pairing } from "./auth.ts";
+import { HAND_WAIT_MAX_MS, UNAVAILABLE, type HandRelay, type Unavailable } from "./hand-relay.ts";
+import { handApproval, handLines, handNotice, handSession, handTitle, handTurn } from "./hand-view.ts";
 import type { EventHub, HubViews } from "./sse.ts";
 import { CSP, readStatic } from "./static.ts";
 
@@ -47,7 +49,7 @@ export type Req = {
 export type Reply = { status: number; body?: unknown; raw?: { data: Buffer; type: string }; headers?: Record<string, string> } | null;
 
 export type Route = {
-  id: string;                       // A1〜A34
+  id: string;                       // A1〜A38
   method: string;
   path: RegExp;
   level: Level;
@@ -77,7 +79,7 @@ export type AppDeps = {
   doors: Doors;                    // 口の unit を止める（san discord off）
 };
 
-export type RouteDeps = AppDeps & { devices: Devices; pairing: Pairing; hub: EventHub; port: () => number; peerCheck: () => "ok" | "broken" | "skipped" };
+export type RouteDeps = AppDeps & { devices: Devices; pairing: Pairing; hub: EventHub; relay: HandRelay; port: () => number; peerCheck: () => "ok" | "broken" | "skipped" };
 
 const EFFORTS: Effort[] = ["low", "medium", "high", "xhigh", "max"];
 const DISPLAYS: Display[] = ["your_turn", "running", "quota_wait", "failed", "idle", "offline"];
@@ -93,6 +95,8 @@ const CODE_MAX = 64;         // 合言葉（本物は 22 字）
 const CONTROL = /[\u0000-\u001f\u007f]/;   // NUL・改行を含む制御文字
 const DISCORD_ID = /^[0-9]{1,20}$/;          // Discord の id（snowflake）
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+const GRANT_HEX = /^[0-9a-f]{32}$/;
+export const HAND_TITLE_HEAD = "右腕: ";   // 右腕が起こしたセッションの題の頭（D9a。題に Server の印らしい文を作らせない）
 
 // ---- 本文の検査 ----
 
@@ -247,6 +251,19 @@ export function buildRoutes(d: RouteDeps): Route[] {
     if (!a) throw new CoreError(404, "not_found", "承認が無い");
     return a;
   };
+  const handNoticeView = (n: NoticeRow): Record<string, unknown> => {
+    const s = n.session_id ? getSession(db, n.session_id) : undefined;
+    const p = s ? getProject(db, s.project_id) : undefined;
+    return handNotice(ctx, n, s && p ? { id: s.id, title: s.title, project: { id: p.id, name: p.name } } : null, n.approval_id ? getApproval(ctx, n.approval_id) : undefined);
+  };
+  // 長く待つ GET の待ち（?wait=ms。既定と上限は HAND_WAIT_MAX_MS）と、繋がりが切れた合図
+  const waitOf = (req: Req): number => Math.min(intParam(req.query, "wait") ?? HAND_WAIT_MAX_MS, HAND_WAIT_MAX_MS);
+  const closedOf = (req: Req): Promise<void> => new Promise((resolve) => {
+    if (req.raw.socket.destroyed) return resolve();
+    req.res.once("close", () => resolve());
+  });
+  // 発言の頭の場所の 1 行（discord.md §2「頭に [場所=project:<名前> session:<id>] を Server が付ける」）。名前の [ ] と改行は替える
+  const placeName = (name: string): string => cleanText(name).replace(/[\r\n]+/g, " ").replace(/\[/g, "［").replace(/\]/g, "］").slice(0, NAME_MAX);
 
   return [
     { id: "A1", method: "GET", path: /^\/api\/health$/, level: 0, unknownOk: true, handle: () => ok({ ok: true }) },
@@ -282,7 +299,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
 
     {
       id: "A4", method: "GET", path: /^\/api\/inbox$/, level: 1, hand: "free",
-      handle: () => {
+      handle: (req) => {
         // 各組は due_at の在る物を近い順 → 無い物を古い順
         const rows = db.prepare(
           `SELECT * FROM notices WHERE server_id = ? AND handled_at IS NULL
@@ -290,7 +307,9 @@ export function buildRoutes(d: RouteDeps): Route[] {
         ).all(ctx.serverId) as NoticeRow[];
         const waiting: unknown[] = [];
         const info: unknown[] = [];
-        for (const n of rows) (WAITING.includes(n.kind) ? waiting : info).push(noticeView(ctx, n));
+        // 右腕には出口を通した形だけ（承認の入力・要約を渡さない。hand-view.ts）
+        const view = req.via === "hand" ? (n: NoticeRow) => handNoticeView(n) : (n: NoticeRow) => noticeView(ctx, n);
+        for (const n of rows) (WAITING.includes(n.kind) ? waiting : info).push(view(n));
         return ok({ waiting, info });
       },
     },
@@ -306,7 +325,11 @@ export function buildRoutes(d: RouteDeps): Route[] {
 
     {
       id: "A6", method: "GET", path: /^\/api\/projects$/, level: 1, hand: "free",
-      handle: () => ok((db.prepare("SELECT * FROM projects WHERE server_id = ? ORDER BY created_at, rowid").all(ctx.serverId) as ProjectRow[]).map(projectView)),
+      handle: (req) => {
+        const rows = db.prepare("SELECT * FROM projects WHERE server_id = ? ORDER BY created_at, rowid").all(ctx.serverId) as ProjectRow[];
+        // 右腕には id・名前・基盤だけ（パスはホームの名前を含み、出口で伏せられない。許可の組も渡さない。D9a）
+        return ok(req.via === "hand" ? rows.map((p) => ({ id: p.id, name: handTitle(p.name), runtime: p.runtime })) : rows.map(projectView));
+      },
     },
 
     {
@@ -349,7 +372,8 @@ export function buildRoutes(d: RouteDeps): Route[] {
         const projectId = req.query.get("project") || undefined;
         const display = req.query.get("display") || undefined;
         if (display !== undefined && !DISPLAYS.includes(display as Display)) throw new CoreError(422, "invalid_query", "display が違う");
-        return ok(core.list({ ...(projectId ? { project: projectId } : {}), ...(display ? { display: display as Display } : {}) }));
+        const list = core.list({ ...(projectId ? { project: projectId } : {}), ...(display ? { display: display as Display } : {}) });
+        return ok(req.via === "hand" ? list.map((v) => handSession(ctx, v)) : list);
       },
     },
 
@@ -371,6 +395,8 @@ export function buildRoutes(d: RouteDeps): Route[] {
           title ??= text.split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 40) || undefined;   // 題は右腕の文から（添えた原文の見出しにしない）
           text = withOriginal(g.text, text);
         }
+        // 右腕が起こしたセッションの題は頭に「右腕: 」（D9a。[ で始まる題・Server の印らしい題を作らせない）
+        if (g) title = (HAND_TITLE_HEAD + cleanText(title ?? "").replace(/\s+/g, " ").trim()).trim().slice(0, NAME_MAX);
         // 省いたモデル・effort は設定の既定（claude の基盤だけ。§8 の claude.model・claude.effort）
         if (project(projectId).runtime === "claude") {
           if (model === undefined) model = d.config.claude.model;
@@ -387,11 +413,13 @@ export function buildRoutes(d: RouteDeps): Route[] {
 
     {
       id: "A11", method: "GET", path: /^\/api\/sessions\/([a-z0-9]+)$/, level: 1, hand: "free",
-      handle: (_req, [id]) => {
+      handle: (req, [id]) => {
         session(id!);
-        const approvals = (db.prepare("SELECT * FROM approvals WHERE session_id = ? AND status = 'pending' ORDER BY created_at, rowid").all(id!) as ApprovalRow[]).map(approvalView);
+        const rows = db.prepare("SELECT * FROM approvals WHERE session_id = ? AND status = 'pending' ORDER BY created_at, rowid").all(id!) as ApprovalRow[];
         const t = lastTurn(db, id!);
-        return ok({ session: core.view(id!), approvals, ...(t ? { turn: turnView(t) } : {}) });
+        // 右腕には出口を通した形だけ（承認の入力・要約・生の行を渡さない。hand-view.ts）
+        if (req.via === "hand") return ok({ session: handSession(ctx, core.view(id!)), approvals: rows.map(handApproval), ...(t ? { turn: handTurn(ctx, t) } : {}) });
+        return ok({ session: core.view(id!), approvals: rows.map(approvalView), ...(t ? { turn: turnView(t) } : {}) });
       },
     },
 
@@ -416,6 +444,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
         const more = rows.length > limit;
         rows = rows.slice(0, limit);
         if (after === undefined) rows.reverse();
+        if (req.via === "hand") return ok({ lines: handLines(ctx, rows), more });   // 右腕には絞った行だけ（hand-view.ts）
         return ok({ lines: rows.map(lineView), more });
       },
     },
@@ -590,6 +619,69 @@ export function buildRoutes(d: RouteDeps): Route[] {
         keys(req.body, ["grant"]);
         endGrant(ctx, reqStr(req.body, "grant"), actorOf(req));
         return noContent;
+      },
+    },
+
+    // 口と右腕の受け渡し（D9a。discord.md §1・§2。hand-relay.ts）。口が積み（A35）、右腕が受け取り（A36）、右腕が返し（A37）、口が受け取る（A38）
+    {
+      id: "A35", method: "POST", path: /^\/api\/hand\/messages$/, level: 2, only: "socket", door: true,
+      handle: (req) => {
+        keys(req.body, ["message_id", "channel_id", "text", "grant", "project_id", "session_id"]);
+        const messageId = reqStr(req.body, "message_id");
+        const channelId = reqStr(req.body, "channel_id");
+        const text = reqStr(req.body, "text");
+        const grant = reqStr(req.body, "grant");
+        if (!DISCORD_ID.test(messageId)) bad("message_id は数字だけ（20 桁まで）");
+        if (!DISCORD_ID.test(channelId)) bad("channel_id は数字だけ（20 桁まで）");
+        if (!GRANT_HEX.test(grant)) bad("grant は 16 進の小文字 32 字");
+        if (text.length > GRANT_TEXT_MAX + 100) bad(`text は ${GRANT_TEXT_MAX} 字まで`);
+        const projectId = optNullStr(req.body, "project_id") ?? null;
+        const sessionId = optNullStr(req.body, "session_id") ?? null;
+        let head = "[場所=右腕]";
+        try {
+          // 札を Server で引き、同じ発言・同じ場所かを照らす。右腕に渡す本文は札の行（Server が持つ原文）から取る
+          const original = relayGrant(ctx, grant, { messageId, text, projectId }, actorOf(req));
+          if (sessionId !== null) {
+            const s = session(sessionId);
+            if (projectId !== null && s.project_id !== projectId) bad("session_id が project_id のセッションでない");
+            head = `[場所=project:${placeName(project(s.project_id).name)} session:${s.id}]`;
+          } else if (projectId !== null) {
+            head = `[場所=project:${placeName(project(projectId).name)}]`;
+          }
+          d.relay.enqueue({ messageId, channelId, text: `${head}\n${cleanText(original)}`, grant });
+        } catch (e) {
+          // 積めない時は札をその場で失効させる（右腕に渡らなかった札を残さない）
+          try { endGrant(ctx, grant, actorOf(req)); } catch { /* 知らない札 */ }
+          throw e;
+        }
+        return ok({ queued: true }, 202);
+      },
+    },
+    {
+      id: "A36", method: "GET", path: /^\/api\/hand\/messages$/, level: 2, only: "socket", hand: "only",
+      handle: async (req) => ok({ messages: await d.relay.takeMessages(waitOf(req), closedOf(req)) }),
+    },
+    {
+      id: "A37", method: "POST", path: /^\/api\/hand\/replies$/, level: 2, only: "socket", hand: "only",
+      handle: (req) => {
+        keys(req.body, ["reply_to", "text", "unavailable"]);
+        const replyTo = reqStr(req.body, "reply_to");
+        const text = optStr(req.body, "text");
+        const unavailable = req.body.unavailable;
+        if (unavailable !== undefined && !UNAVAILABLE.includes(unavailable as Unavailable)) bad(`unavailable は ${UNAVAILABLE.join("・")}`);
+        if ((text === undefined || text.trim() === "") === (unavailable === undefined)) bad("text か unavailable のどちらか 1 つ");
+        d.relay.reply({ replyTo, ...(text === undefined ? {} : { text }), ...(unavailable === undefined ? {} : { unavailable: unavailable as Unavailable }) });
+        return noContent;
+      },
+    },
+    {
+      id: "A38", method: "GET", path: /^\/api\/hand\/replies$/, level: 2, only: "socket", door: true,
+      handle: async (req) => {
+        // 右腕が来なくなった時の、返事の無い発言（口が「右腕は今答えられない」を出す）。札は失効させる
+        for (const g of d.relay.sweep()) {
+          try { endGrant(ctx, g, actorOf(req)); } catch { /* 知らない札 */ }
+        }
+        return ok({ replies: await d.relay.takeReplies(waitOf(req), closedOf(req)), hand_alive: d.relay.alive() });
       },
     },
 

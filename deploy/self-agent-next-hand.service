@@ -1,0 +1,30 @@
+# self-agent-next の右腕（docs/design/discord.md §2・§6・§8 の D9a。architecture.md §3.3）。Server・口とは別の user unit。入れ方は deploy/install.md の 11。
+# ひな形。@NODE@・@NODE_BIN@・@REPO@ は Server の unit と同じ埋め方（unit の中で nvm.sh を読まない）。
+#
+# 中で常駐の Claude 1 つ（Agent SDK。サブスク）を動かす。道具は san の 8 つだけ（src/hand/tools.ts）で、Server のソケットを叩くだけ。
+# Bot のトークンは持たない（Discord に出すのは口）。Server はこの unit 名（完全一致・Transient=no・入れた unit ファイル）で via=hand と見分ける（D2a）。
+# 同じ名前の unit は 2 つ立たない（右腕は 1 つ）。cwd は Server の置き場の下の空の専用フォルダ（右腕が作る。中に何か在れば上がらない）。
+#
+# `san discord off`（D2a）がこの unit も止める。止められた右腕は Claude を閉じて 0 で終わる。
+
+[Unit]
+Description=self-agent-next hand (the owner's right hand on Discord)
+After=self-agent-next.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+WorkingDirectory=@REPO@
+ExecStart=@NODE@ @REPO@/src/hand/main.ts
+Environment=PATH=@NODE_BIN@:/usr/bin:/bin
+# 落ちたら上がり直す。ただし 2（道具が 8 つでない・右腕と見分けられない・置き場の誤り）と 3（Server で無効）は上げ直しても同じなので上げ直さない
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=2 3
+MemoryMax=1G
+# 子（claude）も unit の cgroup の中。SIGTERM で Claude を閉じて終わる
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

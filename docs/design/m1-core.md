@@ -196,9 +196,10 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 6. `via=discord`: 印で断る API（A7・A8・A21〜A24・A28・A31〜A34）は 403 `discord_forbidden`。A18 は 3 項目の照合（§5.5 の 5）と、危険の印の allow は PIN（§4.5）
 7. 要求元が分からない（unknown）: suspect の次に見る。A1・A3・A28 の止める側（`enabled:false`）のほかは全部 403 `origin_unknown`（A18 は gate が断り audit に残す）。A3 は秘密でない最小の物（`{peer_check, discord:{enabled}}`）だけ返す。A28 の開ける側（`enabled:true`）は受けない
 8. 起動時の自己診断（`peer_check`）が `broken` の間は、旗が on でも `via=discord`・`via=hand` を 403 `peer_broken`。要求元が分からない `discord off` は、既に off なら何もしない（audit も unit の停止も無し）。書く時は audit の detail に `origin:"unknown"`。退き先: 見分けが壊れて CLI も使えない時は `san discord off`（unknown からも通る）か、`systemctl --user stop self-agent-next-discord.service`（口を止める）か、Server を止める
-### 4.2 一覧（34 本）
+### 4.2 一覧（38 本）
 > A2・A21〜A25（端末と仮の Web）は、D12（試験 2 でオーナーが Discord で 1 周を確かめた後）に消す。`docs/design/discord.md` §10
 段の欄の「右腕 ○」= `via=hand` に通す、「右腕 △」= 札が要る（§4.4）、「右腕だけ」= `via=hand` だけ、どれも無い = `via=hand` に 403。「口 discord」= `via=discord` だけ。
+**`via=hand` の読み（D9a。`src/http/hand-view.ts`）**: A4・A6・A9・A11・A12 は右腕には別の形を返す。渡す欄は列挙する（cli の view に欄が足されても右腕には渡らない）。出口（`src/outlet`）を通した物だけで、承認の `input`・要約（命令の全文）・知らせの要約・生の行の `body`・プロジェクトのパスと許可の組・`usage`・Server の名前と id・`caps`・`runtime`・`detail` は載らない。セッションは `{id,title,project:{id,name},status,display,status_at,pending_approvals,retry_due_at?,last_line}`。行は `{seq,turn_id,kind,text,created_at}`（道具は名前と絞った 1 行・system は 1 行目・発言と返事は伏せた本文で 1500 字まで）。秘密を読んだかもしれないターン（許した承認の型に `secret`。kinds の無い古い行は代表の型が `secret`・`self`・`remote_destroy`。digest に secret の読み出しが在る）の発言と返事の本文・要約（digest）の文・最後の行は渡さず決まった文に替え（digest は数だけ。secret の先は数）、道具と system の行は厳しい設定で伏せる。知らせは、そのターンか、そのセッションの直近のターンが秘密のターンなら、本文と題の写しを決まった文に替える。承認は `{id,kind,session_id,turn_id,tool,danger,status,expires_at}`、承認・質問の知らせの本文は「承認待ち（道具）…」の決まった文。要約（digest）は伏せた本文と機械の控え。題・名前は 1 行の出口。A6 は `{id,name,runtime}`
 | 番号 | メソッド・パス | 段 | 要求 → 応答 |
 |---|---|---|---|
 | A1 | GET `/api/health` | 0 | → `{ok}` |
@@ -210,7 +211,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | A7 | POST `/api/projects` | 2 | `{name,path,policy?}` → Project。422: 絶対パスでない・無い・`~/.claude` の下・Server の置き場の下・`/`・`$HOME` そのもの・`policy` が §5.4 に反する |
 | A8 | PATCH `/api/projects/:id` | 2 | `{name?,policy?}` → Project。422: `policy` が §5.4 に反する |
 | A9 | GET `/api/sessions?project=&display=` | 1 右腕 ○ | → `[Session]` = `{id,title,project,runtime,server,status,display,detail,status_at,last_line,pending_approvals,retry_due_at?,caps}`。あなたの番が先頭 |
-| A10 | POST `/api/sessions` | 1 右腕 △ | `{project_id,title?,model?,effort?,text?}`（`via=hand` は `grant` が必須）→ `{session,turn?}`。モデルと effort は後から変えられない |
+| A10 | POST `/api/sessions` | 1 右腕 △ | `{project_id,title?,model?,effort?,text?}`（`via=hand` は `grant` が必須。題の頭に「右腕: 」を付ける = `[` で始まる題を作れない。D9a）→ `{session,turn?}`。モデルと effort は後から変えられない |
 | A11 | GET `/api/sessions/:id` | 1 右腕 ○ | → `{session, approvals:[pending], turn?:{id,status,attempt,retry_due_at,error_kind,usage,digest,origin,via}}`（`digest` は D4。`origin`・`via` は頼んだ人で、Discord の口が開始の行に使う。D6） |
 | A12 | GET `/api/sessions/:id/lines?after=&before=&limit=` | 1 右腕 ○ | → `{lines:[{seq,turn_id,kind,body,created_at}], more}`（既定 100・上限 500） |
 | A13 | POST `/api/sessions/:id/messages` | 1 右腕 △ | `{text}`（`via=hand` は `grant` が必須）→ `{turn}`。409 `turn_active`。quota_wait のときは受けて、待ちを取り消す |
@@ -232,6 +233,10 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 
 | A29 | POST `/api/grants` | ソケットだけ・口 discord | `{actor_user_id, message_id, text, project_id?}` → `{grant, expires_at, uses_left, follow_left}`（札を出す。口が、オーナーの発言を右腕に渡す時に。§4.4）。`actor_user_id` が設定の `discord.owner_user_id` と違う → 403 `discord_mismatch`、未設定 → 403 `discord_owner_unset`。同じ `message_id` の 2 枚目 → 409 `grant_exists`。`text` は 4000 字まで。`project_id` はプロジェクトの channel の発言の時だけ（無ければ `#右腕` = 登録済みの全部）。audit `grant.issue` / `grant.refuse_issue` |
 | A30 | POST `/api/grants/end` | ソケットだけ・右腕だけ | `{grant}` → 204（右腕の unit の送り手が、そのターンの `result` を受けた時に札を失効させる。知らない札 → 404。既に失効なら何もしない）。audit `grant.end` |
+| A35 | POST `/api/hand/messages` | ソケットだけ・口 discord | `{message_id, channel_id, text, grant, project_id?, session_id?}` → 202 `{queued}`（D9a。口がオーナーの発言を札と一緒に右腕へ積む。Server が頭に `[場所=右腕]` / `[場所=project:<名前>]` / `[場所=project:<名前> session:<id>]` を付ける）。右腕が受け取りに来ていない（最後に来てから 60 秒）→ 503 `hand_down`、列が 10 → 429 `hand_busy`、同じ発言 → 409 `message_exists`。札は Server が引き、オーナーの札で生きていて、`message_id`・`text`・場所（`project_id`）が札を出した時と同じ時だけ積む（違えば 403 `grant_mismatch`・知らない札は 403 `grant_unknown`）。右腕に渡す本文は札の原文。断った時は札をその場で失効させる。列は Server のメモリだけ |
+| A36 | GET `/api/hand/messages?wait=` | ソケットだけ・右腕だけ | → `{messages:[{id,message_id,text,grant,at}]}`（右腕が受け取る。在れば全部すぐ・無ければ `wait` ms（上限と既定 25 秒）待つ。来ている間と来てから 60 秒は「生きている」） |
+| A37 | POST `/api/hand/replies` | ソケットだけ・右腕だけ | `{reply_to, text}` か `{reply_to, unavailable:"down"\|"quota"\|"limit"\|"busy"}` → 204（右腕の返事。1 つの発言に 1 つ。知らない・返した発言 → 404 `unknown_message`。6000 字を超えた分は切る） |
+| A38 | GET `/api/hand/replies?wait=` | ソケットだけ・口 discord | → `{replies:[{reply_to, channel_id, text?, unavailable?}], hand_alive}`（口が受け取り、出口を通して発言の在った channel に出す。口が落ちている間は 50 件まで溜める。右腕が来なくなって 60 秒を過ぎたら、返事の無い発言に `unavailable:"down"` を返して札を失効させる） |
 | A31 | GET `/api/pin` | ソケットだけ | → `{state:"unset"\|"set"\|"locked", fails, fails_max:5, card_fails_max:3, set_at, locked_at}`（`san pin status`。値は出さない。印で断る API） |
 | A32 | POST `/api/pin` | ソケットだけ | `{pin}` → A31 の形（`san pin set`。決め直すと違えた数は 0・閉じていれば開ける。形が違えば 422 `invalid_pin`（値は文に入れない）。印で断る API）。audit `pin.set`（値は残さない） |
 | A33 | DELETE `/api/pin` | ソケットだけ | → A31 の形（`san pin clear`。未設定に戻す = Discord から危険の印は許せない。印で断る API）。audit `pin.clear` |

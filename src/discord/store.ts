@@ -112,6 +112,12 @@ export class PortStore {
     return r ? { sessionId: r.session_id, channelId: r.channel_id, threadId: r.thread_id, turnId: r.turn_id, strict: r.strict === 1, updatedAt: r.updated_at } : null;
   }
 
+  // スレッドの id からセッション（オーナーの発言の場所。D9a）
+  threadBy(threadId: Snowflake): ThreadRow | null {
+    const r = this.db.prepare("SELECT session_id FROM threads WHERE thread_id = ?").get(threadId) as { session_id: string } | undefined;
+    return r ? this.thread(r.session_id) : null;
+  }
+
   threads(): ThreadRow[] {
     return (this.db.prepare("SELECT session_id FROM threads ORDER BY updated_at").all() as { session_id: string }[]).map((r) => this.thread(r.session_id)!);
   }

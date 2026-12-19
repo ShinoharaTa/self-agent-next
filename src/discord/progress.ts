@@ -14,10 +14,10 @@
 // - どこまで出したか: 出し終えた（か捨てた）行の seq を口の DB に覚え、上がり直したら Last-Event-ID で続きから。STALE_MS より古い行は出さない
 // - 旗: 送る前に毎回 A3 を見て、Server で無効（discord_off）なら何も出さずに止まる
 import { randomBytes } from "node:crypto";
-import { homedir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { ApiError, Unreachable, type Frame } from "../cli/client.ts";
 import { digestStats, type Digest } from "../core/digest.ts";
+import { clip, COMMAND_MAX, LINE_MAX, systemLine, tildeHome, toolLine } from "../outlet/lines.ts";
 import { outlet, outletLine } from "../outlet/outlet.ts";
 import { decisionWords } from "./cards.ts";
 import { CategoryFull, CHECK_EVERY_MS, Places, Unsafe, type PlacesRest } from "./places.ts";
@@ -25,10 +25,10 @@ import { DiscordHttpError, type Rest } from "./rest.ts";
 import type { PortStore } from "./store.ts";
 import { ErrorCode, MessageFlag, type Snowflake } from "./types.ts";
 
+export { COMMAND_MAX, LINE_MAX, tildeHome, toolLine };
+
 export const BATCH_MS = 30_000;         // 道具の要約をまとめる間隔（§1.1）
 export const BATCH_LINES = 15;          // 1 通の行の上限（§4）。超えた分は「ほか N 件」
-export const LINE_MAX = 200;            // 1 行の字数の上限（system の行）
-export const COMMAND_MAX = 120;         // Bash の命令の頭の字数
 export const ORIGINAL_MAX = 1500;       // 開始の行の原文の字数の上限（1 通に収める）
 export const OUTBOX_MAX = 200;          // 送れずに溜める投稿の上限。超えたら古い物から捨てる
 export const POST_TRIES = 5;            // 途中の行の 1 通を送る試しの上限。超えたら捨てる
@@ -49,7 +49,6 @@ export function strictApproval(a: { rule?: unknown; kinds?: unknown }): boolean 
 const LIVE = new Set(["queued", "running", "waiting_approval"]);
 // 誤り・中断・止めた・枠待ちの system の行（HOLD_MS まで持つ知らせ）
 const ALERT = /^(失敗（|Server の再起動で中断|止めました|利用枠の上限)/;
-const PATH_TOOLS = new Set(["Read", "Write", "Edit", "MultiEdit", "NotebookEdit"]);
 
 export type ServerApi = {
   call<T = any>(method: string, path: string, body?: Record<string, unknown>): Promise<T>;
@@ -102,10 +101,6 @@ type TurnMemo = { strict: boolean; via?: string; origin?: string };
 
 class Disabled extends Error {}
 
-function clip(s: string, n: number): string {
-  const one = s.replace(/\s+/g, " ").trim();
-  return [...one].length > n ? [...one].slice(0, n - 1).join("") + "…" : one;
-}
 
 // 頼んだ人（§1.3。Server が付けた入口と出どころから機械的に）
 export function requester(turn: { origin?: string; via?: string } | null): string {
@@ -126,61 +121,6 @@ export function originalText(text: string, via: string | undefined): string {
     if (m) return m[2]!.split("\n").map((l) => l.replace(/^> ?/, "")).join("\n");
   }
   return text;
-}
-
-// ホームのパスを ~ に（利用者の名前を出さない）
-export function tildeHome(s: string, home: string = homedir()): string {
-  let out = home && home !== "/" ? s.split(home).join("~") : s;
-  out = out.replace(/\/home\/[^/\s"'`]+/g, "~").replace(/\/Users\/[^/\s"'`]+/g, "~");
-  return out;
-}
-
-// 道具の 1 行（§4「道具の出力・ファイルの中身は流さない」）。道具の名前 + Bash は命令の頭・Read / Write / Edit はパス・WebFetch は
-// URL の origin と道。ほか（MCP・Grep など）は名前だけ。要約は Server が空白を詰めた 1 行なので、here-doc の印より後ろは落とす
-export function toolLine(b: { name?: unknown; summary?: unknown; ok?: unknown }, home?: string): string {
-  const name = typeof b.name === "string" && b.name !== "" ? b.name : "道具";
-  const summary = typeof b.summary === "string" ? b.summary.split(/\r?\n/)[0]!.trim() : "";
-  let detail = "";
-  if (name === "Bash") {
-    // here-string（<<< の後ろ）・here-doc（印より後ろ）・echo / printf の引数を > >> | tee で書く形の中身は落とす
-    let cmd = summary;
-    const herestr = cmd.indexOf("<<<");
-    if (herestr >= 0) cmd = cmd.slice(0, herestr + 3) + " …";
-    else {
-      const here = /<<-?\s*(['"]?)[A-Za-z_]\w*\1/.exec(cmd);
-      if (here) cmd = cmd.slice(0, here.index + here[0].length) + " …";
-    }
-    cmd = cmd.replace(/\b(echo|printf)\s+(?:(?!\s(?:>>?|\|)).)+?(\s*(?:>>?|\|\s*tee(?:\s+-a)?)\s+\S+)/g, "$1 …$2");
-    detail = clip(cmd, COMMAND_MAX);
-  } else if (PATH_TOOLS.has(name)) {
-    detail = clip(summary, LINE_MAX);
-  } else if (name === "WebFetch") {
-    try {
-      const u = new URL(summary);
-      detail = `${u.origin}${u.pathname}`;
-    } catch {
-      detail = "";
-    }
-  }
-  return clip(tildeHome(`${name}${detail ? ` ${detail}` : ""}${b.ok === false ? "（失敗）" : ""}`, home), LINE_MAX + 40);
-}
-
-// system の行（誤りの文など）: 1 行目だけ・ホームは ~
-// 分類器の断りの行（Server の形「分類器が止めた: <道具>: <入力の要約>（理由: …）」）は、入力の要約を道具の行と同じに絞る。
-// 形から道具の名前と入力を取り出せなければ、道具の名前だけ（それも無理なら頭だけ）
-const DENIED = "分類器が止めた";
-function systemLine(text: string, home?: string): string {
-  const first = text.split(/\r?\n/)[0]!;
-  if (first.startsWith(DENIED)) {
-    const m = /^分類器が止めた: ([\w.-]+)(?:: (.*?))?(?:（理由: (.*)）)?$/.exec(first);
-    if (!m) {
-      const name = /^分類器が止めた: ([\w.-]+)/.exec(first)?.[1];
-      return name ? `${DENIED}: ${name}` : DENIED;
-    }
-    const why = m[3] ? `（理由: ${clip(m[3], 100)}）` : "";
-    return clip(tildeHome(`${DENIED}: ${toolLine({ name: m[1], summary: m[2] ?? "" }, home)}${why}`, home), LINE_MAX);
-  }
-  return clip(tildeHome(first, home), LINE_MAX);
 }
 
 // 終わりの 1 通（§1.1 の「基盤の返事」・§3.2 の (1)）

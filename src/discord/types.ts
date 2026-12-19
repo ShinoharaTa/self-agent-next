@@ -18,14 +18,14 @@ export const Op = {
 } as const;
 export type OpCode = (typeof Op)[keyof typeof Op];
 
-// intents（§0.4・§1.1）: 要る物だけ。D7 まではサーバーの channel だけ（押下の INTERACTION_CREATE は intents が無くても届く）。
-// 発言（GUILD_MESSAGES と特権の MESSAGE_CONTENT）は、オーナーの発言を右腕に渡す D9a で足す。DM は受けない。
+// intents（§0.4・§1.1）: 要る物だけ。サーバーの channel（押下の INTERACTION_CREATE は intents が無くても届く）と、
+// オーナーの発言を右腕に渡すための発言（GUILD_MESSAGES と特権の MESSAGE_CONTENT。D9a。Developer Portal で点ける）。DM は受けない。
 export const Intent = {
   Guilds: 1 << 0,
   GuildMessages: 1 << 9,
   MessageContent: 1 << 15,
 } as const;
-export const INTENTS = Intent.Guilds;
+export const INTENTS = Intent.Guilds | Intent.GuildMessages | Intent.MessageContent;
 
 // Gateway の 1 通
 export type GatewayPayload = { op: number; d: unknown; s?: number | null; t?: string | null };
@@ -104,6 +104,9 @@ export const Permission = {
 
 export type AllowedMentions = { parse?: ("users" | "roles" | "everyone")[]; users?: Snowflake[]; roles?: Snowflake[]; replied_user?: boolean };
 
+// 投稿の type のうち受ける物（オーナーの発言）
+export const MessageType = { Default: 0, Reply: 19 } as const;
+
 // 投稿の flags のうち使う物
 export const MessageFlag = { SuppressEmbeds: 1 << 2, Ephemeral: 1 << 6, SuppressNotifications: 1 << 12 } as const;
 
@@ -112,6 +115,9 @@ export type Message = {
   channel_id: Snowflake;
   author: User;
   content: string;
+  type?: number;                     // 0 = 普通・19 = 返信（ほかは system の投稿）
+  attachments?: { id: Snowflake }[];
+  sticker_items?: unknown[];
   webhook_id?: Snowflake;
   components?: ActionRow[];
   flags?: number;

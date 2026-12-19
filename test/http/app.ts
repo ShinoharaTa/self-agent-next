@@ -2,10 +2,12 @@
 // 基盤は偽（FakeRuntime を claude の名前で包む）、scope と口の unit も偽。本物の claude・systemd は起こさない。
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { request, type IncomingHttpHeaders } from "node:http";
+import type { Socket } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { systemClock } from "../../src/lib/clock.ts";
 import type { DoorStop, Doors } from "../../src/os/doors.ts";
+import type { PeerOrigin } from "../../src/os/peer.ts";
 import { boot, type BootOptions, type Parts, type Running } from "../../src/main.ts";
 import type { Clock } from "../../src/ports.ts";
 import { FakeRuntime, type FakeScript } from "../../src/runtime/fake.ts";
@@ -24,6 +26,15 @@ export function asClaude(fake: FakeRuntime): Runtime {
     probe: () => fake.probe(), fingerprint: (s) => fake.fingerprint(s), run: (s) => fake.run(s),
     answer: (t, a) => fake.answer(t, a), cancel: (t) => fake.cancel(t),
   };
+}
+
+// 要求ごとの相手を、テストのヘッダ X-Test-As（hand / discord）で決める偽（同時に待つ右腕と口を分けるため。D9a）。
+// Server が peer を呼ぶ時、その要求の応答はもう socket に付いている（_httpMessage.req）。ほかは外から
+export async function peerByHeader(sock: Socket): Promise<PeerOrigin> {
+  const as = (sock as unknown as { _httpMessage?: { req?: { headers?: Record<string, unknown> } } })._httpMessage?.req?.headers?.["x-test-as"];
+  if (as === "hand") return { kind: "door", via: "hand", unit: "self-agent-next-hand.service" };
+  if (as === "discord") return { kind: "door", via: "discord", unit: "self-agent-next-discord.service" };
+  return { kind: "outside" };
 }
 
 export type Res = { status: number; headers: IncomingHttpHeaders; text: string; json: any };

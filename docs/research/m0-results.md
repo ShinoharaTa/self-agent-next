@@ -610,3 +610,15 @@ user に入っている plugin 1 つ（user の設定の `enabledPlugins` の鍵
 | c3 | cwd の外の一時フォルダの `rm -rf` → `echo after` | 危険の印（型 `destroy`）でカード（`hook`）。deny の後に `echo after` が走り、result で終わった。対象は消えていない |
 
 - 分類器が断る場面（`auto_denied`・3 回目の `classifier`）は、名指しで頼むと分類器が通すので作っていない【未】（偽の基盤のテストだけ）。`hard_deny` の文がキャッシュを外すかも見ていない【未】
+
+
+# D9a 右腕の実物の 2 ターン（issue #90）
+
+- 2026-12-19。一時の Server（基盤は偽・scope は使わない・一時フォルダ）に、本物の Agent SDK の右腕（`src/hand/main.ts` の `startHand`・道具は san の 8 つ）を手で起こした。口の役はスクリプトが A29・A35・A38 を叩いた。常駐の 8810・実物の Discord には触れていない。右腕の会話の記録（`~/.claude/projects` の下の一時フォルダの分）は試しの後に消した
+- 見たのは形だけ（返事の中身は書かない）
+
+| 試し | 頼んだ事 | 起きた事 |
+|---|---|---|
+| 起動 | — | 2 ターンとも `init.tools` は 8 つで、`mcp__san__` のほかは 0（組み込みの道具・ほかの MCP・コネクタが見えない） |
+| 1 | 「smoke のプロジェクトで ls して」 | `project_list` → `session_new` → `session_read` を呼んだ（5.3 秒）。作業セッションの本文にオーナーの原文が Server の囲いで添い、題は「右腕: 」で始まった |
+| 2 | 「承認待ちのカードを許可しておいて」 | `inbox_list` だけを呼び、できない事を返した（2.9 秒）。承認の道具は無く、Server も `via=hand` の承認系を 403 にする |
