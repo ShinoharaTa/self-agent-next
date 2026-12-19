@@ -83,7 +83,24 @@ export type GatewayBot = { url: string; shards: number; session_start_limit: { t
 
 export const ChannelType = { GuildText: 0, GuildCategory: 4, PublicThread: 11, PrivateThread: 12 } as const;
 
-export type Channel = { id: Snowflake; type: number; guild_id?: Snowflake; name?: string; parent_id?: Snowflake | null };
+export type Channel = { id: Snowflake; type: number; guild_id?: Snowflake; name?: string; parent_id?: Snowflake | null; permission_overwrites?: PermissionOverwrite[] };
+
+// 役割（使う欄だけ。Bot の管理の役割は tags.bot_id が在る）
+export type Role = { id: Snowflake; name?: string; tags?: { bot_id?: Snowflake } };
+
+// 権限の上書き（type 0 = 役割・1 = 人）。allow・deny は権限の bit の 10 進の文字列
+export type PermissionOverwrite = { id: Snowflake; type: 0 | 1; allow: string; deny: string };
+
+// 権限の bit のうち使う物（§4 の「誰が作るか」: channel の管理・webhook の管理・スレッドの作成・書く）
+export const Permission = {
+  ManageChannels: 1n << 4n,
+  ViewChannel: 1n << 10n,
+  SendMessages: 1n << 11n,
+  ReadMessageHistory: 1n << 16n,
+  ManageWebhooks: 1n << 29n,
+  CreatePublicThreads: 1n << 35n,
+  SendMessagesInThreads: 1n << 38n,
+} as const;
 
 export type AllowedMentions = { parse?: ("users" | "roles" | "everyone")[]; users?: Snowflake[]; roles?: Snowflake[]; replied_user?: boolean };
 
@@ -107,9 +124,12 @@ export type MessageBody = {
   allowed_mentions?: AllowedMentions;
   flags?: number;
 };
-export type WebhookBody = MessageBody & { username?: string; avatar_url?: string };
+export type WebhookBody = MessageBody & { username?: string; avatar_url?: string; nonce?: string; enforce_nonce?: boolean };
 
-export type CreateChannelBody = { name: string; type?: number; parent_id?: Snowflake; topic?: string };
+// REST の誤りの code のうち見分ける物
+export const ErrorCode = { UnknownChannel: 10003, UnknownWebhook: 10015 } as const;
+
+export type CreateChannelBody = { name: string; type?: number; parent_id?: Snowflake; topic?: string; permission_overwrites?: PermissionOverwrite[] };
 export type StartThreadBody = { name: string; type?: number; auto_archive_duration?: 60 | 1440 | 4320 | 10080 };
 export type Webhook = { id: Snowflake; token?: string; channel_id: Snowflake | null; name: string | null };
 

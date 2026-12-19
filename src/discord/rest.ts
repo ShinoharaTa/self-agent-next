@@ -4,7 +4,7 @@
 // 5xx は冪等な method だけ、待ちを延ばしながら上限まで送り直す（POST は誤りで返す）。待ちの秒が読めなければ 1 秒、60 秒を超える 429 は待たない。トークン・webhook の URL・interaction の token はログにも誤りの文にも出さない（redact）。
 import { setTimeout as delay } from "node:timers/promises";
 import type {
-  Channel, CreateChannelBody, GatewayBot, InteractionResponse, Message, MessageBody, Snowflake, StartThreadBody, Webhook, WebhookBody,
+  Channel, CreateChannelBody, Role, GatewayBot, InteractionResponse, Message, MessageBody, Snowflake, StartThreadBody, Webhook, WebhookBody,
 } from "./types.ts";
 import { redact } from "./redact.ts";
 
@@ -162,7 +162,7 @@ export class Rest {
       let res: Response;
       try {
         res = await this.#fetch(url, {
-          method, headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          method, headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), redirect: "error",   // 行き先の差し替えの守り（トークンを別の所へ運ばない）
           ...(o.body === undefined ? {} : { body: JSON.stringify(o.body) }),
         });
       } catch (e) {
@@ -224,6 +224,21 @@ export class Rest {
 
   createChannel(guildId: Snowflake, body: CreateChannelBody): Promise<Channel> {
     return this.request("POST", `/guilds/${guildId}/channels`, { body });
+  }
+
+  // サーバーの channel の一覧（category・text channel。スレッドは入らない）
+  guildChannels(guildId: Snowflake): Promise<Channel[]> {
+    return this.request("GET", `/guilds/${guildId}/channels`);
+  }
+
+  // サーバーの役割の一覧（Bot の管理の役割を tags.bot_id で見分ける）
+  guildRoles(guildId: Snowflake): Promise<Role[]> {
+    return this.request("GET", `/guilds/${guildId}/roles`);
+  }
+
+  // channel の webhook の一覧（Bot が作った物は token が付く）
+  channelWebhooks(channelId: Snowflake): Promise<Webhook[]> {
+    return this.request("GET", `/channels/${channelId}/webhooks`);
   }
 
   createWebhook(channelId: Snowflake, body: { name: string }): Promise<Webhook> {

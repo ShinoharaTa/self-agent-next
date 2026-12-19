@@ -114,3 +114,85 @@ test("右腕への報告の囲い: データの囲い + 固定の注意書き。
   assert.equal(r.match(/<\/?san-report/g)!.length, 2);
   assert.ok(r.includes("＜/san-report>") && r.includes("＜san-report session="));
 });
+
+// PR #79 の再確認（D6 で出口を繋ぐ前に直す）: 伏せの例外（見本の <…>・関数の呼び出し・$変数・${X:-既定値}・短い語・=== / ==）で秘密が素通りしない
+test("伏せの例外で秘密を通さない: 値に英数字の 16 字以上の連なりが在れば例外にしない", () => {
+  const low = rep("abcdefghijkl", 3);   // 小文字だけ 36 字
+  const leak = [
+    `TOKEN=<${low}>`,
+    `{"token": "<${low}>"}`,
+    `API_KEY=getenv(${low}`,
+    `API_KEY=\${X:-${low}}`,
+    `if (token === "${low}") {`,
+    `if (password == '${low}')`,
+    `if (secret !== "${low}")`,
+  ];
+  for (const c of leak) {
+    for (const strict of [false, true]) {
+      const r = outlet(c, { strict });
+      assert.ok(!r.text.includes(low), `${strict ? "厳しい" : "ふつう"}: ${c} → ${r.text}`);
+      assert.ok(r.masked >= 1, c);
+    }
+  }
+  const keep = ["PASSWORD=<your-password>", "const apiKey = getApiKey();", "if (token === null)", "API_KEY=$API_KEY", 'if (mode === "production")'];
+  for (const c of keep) for (const strict of [false, true]) assert.equal(outlet(c, { strict }).text, c, c);
+});
+
+test("厳しい設定では短い語の例外も使わない", () => {
+  assert.equal(outlet("password=hunter").text, "password=hunter", "ふつうは 8 字未満の小文字の語を残す");
+  const r = outlet("password=hunter", { strict: true });
+  assert.ok(!r.text.includes("hunter"), r.text);
+  assert.ok(!outlet("if (password == 'hunter')", { strict: true }).text.includes("hunter"));
+});
+
+test("Discord の記法を無害にする: @everyone・@here・<@id>・偽のリンク・閉じ忘れの ```", () => {
+  const r = outlet("@everyone と @here と <@90001> と <@!90001> と <@&90002> と <#90003>");
+  assert.ok(!/@everyone|@here|<@|<#/.test(r.text), r.text);
+  assert.ok(r.text.includes("＠everyone") && r.text.includes("＜@90001>"), r.text);
+  const link = outlet("ここを押す [安全なページ](https://evil.test/x) です").text;
+  assert.ok(!/\]\(/.test(link), link);
+  assert.ok(link.includes("安全なページ（https://evil.test/x）"), "行き先を見せる");
+  const open = outlet("前\n```sh\nnpm test\n").text;
+  assert.equal(open.split("```").length - 1, 2, "閉じる");
+  assert.ok(open.endsWith("```"));
+  assert.equal(outlet("```a``` と ```b```").text, "```a``` と ```b```", "閉じている物は変えない");
+  // 切った時も閉じた形で上限に収まる
+  const long = outlet("```\n" + rep("x", 3000), { max: 100 });
+  assert.ok(long.cut && [...long.text].length <= 100, long.text);
+  assert.equal(long.text.split("```").length - 1, 2);
+});
+
+// PR #84 のレビュー: 厳しい設定は例外より先に・比べる式の向きと関数・記法の残り
+test("厳しい設定は例外より先に見る: ${X:-既定値} の既定値・<15 字>・関数の 15 字の引数", () => {
+  const short = ["Sh0rt", "Secret!"].join("");
+  const low15 = "abcdefghijklmno";
+  for (const c of [`API_KEY=\${X:-${short}}`, `TOKEN=<${low15}>`, `API_KEY=getenv(${low15})`]) {
+    const r = outlet(c, { strict: true });
+    assert.ok(r.masked >= 1 && !r.text.includes(short) && !r.text.includes(low15), `${c} → ${r.text}`);
+  }
+  for (const c of ["PASSWORD=<your-password>", "TOKEN=${GITHUB_TOKEN}", "const apiKey = getApiKey();"]) assert.equal(outlet(c, { strict: true }).text, c, c);
+});
+
+test("比べる式の向きと関数: \"値\" === token・strcmp(token, \"値\")・token.equals(\"値\")", () => {
+  const low = rep("abcdefghijkl", 3);
+  for (const c of [`"${low}" === token`, `strcmp(token, "${low}")`, `token.equals("${low}")`, `if (password.equals('${low}'))`]) {
+    const r = outlet(c);
+    assert.ok(!r.text.includes(low), `${c} → ${r.text}`);
+  }
+  assert.equal(outlet('"production" === mode').text, '"production" === mode');
+});
+
+test("記法の残り: 向きを変える字・幅の無い字・制御文字・入れ子と改行のリンク・招待・行頭の記法・隠し・閉じ忘れの `", () => {
+  assert.equal(outlet("a‮b​c\u0007d\u001b[31m").text, "abcd[31m");
+  assert.equal(outlet("@​everyone").text, "＠everyone");
+  assert.equal(outlet("[公[式]](https://evil.test)").text, "公[式]（https://evil.test）");
+  assert.equal(outlet("[公式]\n(https://evil.test)").text, "公式（https://evil.test）");
+  assert.equal(outlet("<https://e.test> と https://e.test/x").text, "<https://e.test> と https://e.test/x", "URL はそのまま（SuppressEmbeds に任せる）");
+  assert.ok(!outlet("https://discord.gg/abc と discord.com/invite/x").text.includes("discord.gg/"));
+  assert.ok(!/discord\.com\/invite/.test(outlet("discord.com/invite/x").text));
+  assert.equal(outlet(">>> 引用\n# 見出し\n-# 小さい").text, "＞＞＞ 引用\n＃ 見出し\n-＃ 小さい");
+  assert.equal(outlet("||隠し||").text, "｜｜隠し｜｜");
+  assert.ok(!outlet("<t:1700000000:R> <#123>").text.includes("<t:"));
+  assert.equal(outlet("`閉じ忘れ").text, "`閉じ忘れ`");
+  assert.equal(outlet("a\tb\nc").text, "a\tb\nc", "改行とタブは残す");
+});

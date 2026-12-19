@@ -2,7 +2,8 @@
 // 127.0.0.1 の空きポートで HTTP（REST の /api/v10）と WebSocket（Gateway）を受ける。実物の Discord には繋がない。
 // WebSocket の受け側は Node に組み込みが無いので、node:http の upgrade で最小の物をここだけで書く（分けない frame・text・close・ping）。
 // Gateway は筋書き（hello・ack を返さない・op 7・op 9・close の番号・resume の成功 / 失敗）を演じ、受けた物を記録する。
-// REST は要求を記録し、差し込んだ応答（429・5xx・ヘッダ）を返す。
+// REST は要求を記録し、差し込んだ応答（429・5xx・ヘッダ）を返す。channel・スレッド・webhook は作った物を覚え（一覧・消す）、
+// 消した webhook の実行は 404（10015）、消した channel・スレッドへの物は 404（10003）を返す（D6）。
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
@@ -189,15 +190,37 @@ export class FakeGateway {
   }
 }
 
-export type RestRecord = { method: string; path: string; query: URLSearchParams; headers: IncomingMessage["headers"]; body: any; at: number };
+export type RestRecord = { method: string; path: string; query: URLSearchParams; headers: IncomingMessage["headers"]; body: any; at: number; status?: number; dup?: boolean };
 export type RestReply = { status: number; body?: unknown; headers?: Record<string, string> };
 type Rule = { match: (r: RestRecord) => boolean; reply: RestReply | ((r: RestRecord) => RestReply); times: number };
 
 // REST の筋書き
+export type FakeChannel = { id: string; type: number; guild_id?: string; name?: string; parent_id?: string | null; permission_overwrites?: unknown[] };
+export type FakeHook = { id: string; token: string; channel_id: string; name: string };
+
 export class FakeRest {
   readonly requests: RestRecord[] = [];
   readonly #rules: Rule[] = [];
   #id = 1000;
+  readonly channels = new Map<string, FakeChannel>();   // guild の channel とスレッド
+  readonly hooks = new Map<string, FakeHook>();
+  roles: { id: string; name?: string; tags?: { bot_id?: string } }[] = [{ id: "7000", name: "fake-bot", tags: { bot_id: "1" } }];   // 役割（Bot の管理の役割）
+  readonly gone = new Set<string>();                    // 消した channel・スレッド・webhook の id
+  readonly #nonces = new Map<string, unknown>();        // webhook の実行の nonce → 返した投稿（enforce_nonce の時は同じ物を返し、出さない）
+
+  // 作った物を消す（Discord の側で消された）
+  remove(id: string): void {
+    this.channels.delete(id);
+    this.hooks.delete(id);
+    for (const h of [...this.hooks.values()]) if (h.channel_id === id) this.hooks.delete(h.id);
+    this.gone.add(id);
+  }
+
+  // webhook の実行で出た投稿（通った物だけ。thread_id と本文）
+  posts(): { webhook: string; thread: string | null; body: any; at: number }[] {
+    return this.requests.filter((r) => r.method === "POST" && /^\/api\/v10\/webhooks\/\w+\/[\w-]+$/.test(r.path) && (r.status === 200 || r.status === 204) && r.dup !== true)
+      .map((r) => ({ webhook: r.path.split("/")[4]!, thread: r.query.get("thread_id"), body: r.body, at: r.at }));
+  }
   gatewayUrl = "";
   startLimit = { total: 1000, remaining: 999, reset_after: 0, max_concurrency: 1 };
 
@@ -225,18 +248,51 @@ export class FakeRest {
     if ((m = /^\/channels\/(\w+)\/messages(?:\/(\w+))?$/.exec(p)) && (r.method === "POST" || r.method === "PATCH")) {
       return { status: 200, body: { id: m[2] ?? this.#nextId(), channel_id: m[1], content: r.body?.content ?? "", author: { id: "1", username: "fake-bot", bot: true } } };
     }
+    const unknownChannel: RestReply = { status: 404, body: { code: 10003, message: "Unknown Channel" } };
     if ((m = /^\/channels\/(\w+)\/threads$/.exec(p)) && r.method === "POST") {
-      return { status: 201, body: { id: this.#nextId(), type: r.body?.type ?? 11, parent_id: m[1], name: r.body?.name } };
+      if (this.gone.has(m[1]!)) return unknownChannel;
+      const c: FakeChannel = { id: this.#nextId(), type: r.body?.type ?? 11, parent_id: m[1]!, name: r.body?.name };
+      this.channels.set(c.id, c);
+      return { status: 201, body: c };
     }
     if ((m = /^\/guilds\/(\w+)\/channels$/.exec(p)) && r.method === "POST") {
-      return { status: 201, body: { id: this.#nextId(), type: r.body?.type ?? 0, guild_id: m[1], name: r.body?.name, parent_id: r.body?.parent_id ?? null } };
+      const c: FakeChannel = {
+        id: this.#nextId(), type: r.body?.type ?? 0, guild_id: m[1]!, name: r.body?.name, parent_id: r.body?.parent_id ?? null,
+        ...(r.body?.permission_overwrites ? { permission_overwrites: r.body.permission_overwrites } : {}),
+      };
+      this.channels.set(c.id, c);
+      return { status: 201, body: c };
+    }
+    if (/^\/guilds\/\w+\/roles$/.test(p) && r.method === "GET") {
+      return { status: 200, body: this.roles };
+    }
+    if ((m = /^\/guilds\/(\w+)\/channels$/.exec(p)) && r.method === "GET") {
+      return { status: 200, body: [...this.channels.values()].filter((c) => c.guild_id === m![1] && c.type !== 11 && c.type !== 12) };
     }
     if ((m = /^\/channels\/(\w+)\/webhooks$/.exec(p)) && r.method === "POST") {
-      return { status: 200, body: { id: this.#nextId(), token: `fake-webhook-secret-${this.#id}`, channel_id: m[1], name: r.body?.name } };
+      if (this.gone.has(m[1]!)) return unknownChannel;
+      const id = this.#nextId();
+      const h: FakeHook = { id, token: `fake-webhook-secret-${id}`, channel_id: m[1]!, name: r.body?.name };
+      this.hooks.set(id, h);
+      return { status: 200, body: h };
+    }
+    if ((m = /^\/channels\/(\w+)\/webhooks$/.exec(p)) && r.method === "GET") {
+      if (this.gone.has(m[1]!)) return unknownChannel;
+      return { status: 200, body: [...this.hooks.values()].filter((h) => h.channel_id === m![1]) };
     }
     if ((m = /^\/webhooks\/(\w+)\/([\w-]+)$/.exec(p)) && r.method === "POST") {
+      if (this.gone.has(m[1]!) || (this.hooks.has(m[1]!) && this.hooks.get(m[1]!)!.token !== m[2])) return { status: 404, body: { code: 10015, message: "Unknown Webhook" } };
+      const thread = r.query.get("thread_id");
+      if (thread !== null && this.gone.has(thread)) return unknownChannel;
       if (r.query.get("wait") !== "true") return { status: 204 };
-      return { status: 200, body: { id: this.#nextId(), channel_id: r.query.get("thread_id") ?? "20", content: r.body?.content ?? "", webhook_id: m[1], author: { id: m[1], username: r.body?.username ?? "hook" } } };
+      const nonce = typeof r.body?.nonce === "string" && r.body?.enforce_nonce === true ? `${m[1]}:${r.body.nonce}` : null;
+      if (nonce !== null && this.#nonces.has(nonce)) {
+        r.dup = true;
+        return { status: 200, body: this.#nonces.get(nonce) };
+      }
+      const reply = { status: 200, body: { id: this.#nextId(), channel_id: r.query.get("thread_id") ?? "20", content: r.body?.content ?? "", webhook_id: m[1], author: { id: m[1], username: r.body?.username ?? "hook" } } };
+      if (nonce !== null) this.#nonces.set(nonce, reply.body);
+      return reply;
     }
     if (/^\/interactions\/\w+\/[\w-]+\/callback$/.test(p) && r.method === "POST") return { status: 204 };
     return { status: 404, body: { code: 0, message: "404: Not Found" } };
@@ -283,6 +339,7 @@ export class FakeDiscord {
     const rec: RestRecord = { method: req.method ?? "GET", path: url.pathname, query: url.searchParams, headers: req.headers, body, at: Date.now() };
     this.rest.requests.push(rec);
     const reply = this.rest.handle(rec);
+    rec.status = reply.status;
     const out = reply.body === undefined ? "" : JSON.stringify(reply.body);
     res.writeHead(reply.status, { ...(out ? { "Content-Type": "application/json" } : {}), ...(reply.headers ?? {}) });
     res.end(out);

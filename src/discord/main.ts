@@ -1,7 +1,9 @@
-// Discord の口の入口（docs/design/discord.md §1・§6・§8 の D3）。Server とは別の user unit（self-agent-next-discord.service）で動く。
-// この段は骨組みだけ: 口の設定（トークン）を読み → Server のソケットで有効かを見る → Gateway に繋ぎ → READY をログに出す。
-// 会話・カード・進み具合の中身は後の PR（D6・D7・D9a）。
-// 有効かは Server の status の discord_enabled（D2a が足す）。true の時だけ繋ぐ。無い・false なら繋がずに終わる（§6 の止め手）。
+// Discord の口の入口（docs/design/discord.md §1・§6・§8 の D3・D6）。Server とは別の user unit（self-agent-next-discord.service）で動く。
+// 口の設定（トークン）を読み → Server のソケットで有効かを見る → Gateway に繋ぎ → 最初の READY で進み具合（D6。progress.ts）を始める。
+// 会話・カードの中身は後の PR（D7・D9a）。
+// 有効かは Server の status の discord.enabled（D2a）。true の時だけ繋ぐ。無い・false なら繋がずに終わる（§6 の止め手）。
+// 進み具合が要る設定（Server の設定の discord.guild_id と owner_user_id。A27）が空なら、進み具合は出さない（Gateway は繋ぐ）。
+// 口の DB（対応表・webhook）は Server の置き場の下の discord.sqlite（store.ts）。
 // 終わり方（終了コード。unit の RestartPreventExitStatus と組）:
 //   0 = 止められた（SIGTERM・SIGINT。Gateway を 1000 で閉じて静かに終わる）
 //   1 = 思わぬ誤り（unit が上げ直す）。Server が落ちている間は終わらずに待って訊き直す（unit の StartLimit を使い切らない）
@@ -14,8 +16,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ApiError, Client, Unreachable } from "../cli/client.ts";
 import { resolvePaths } from "../paths.ts";
 import { Gateway, type WebSocketLike } from "./gateway.ts";
+import { Progress, type ProgressOptions } from "./progress.ts";
 import { redact } from "./redact.ts";
 import { API_BASE, Rest } from "./rest.ts";
+import { PortStore, portDbPath } from "./store.ts";
 import type { Ready } from "./types.ts";
 
 type Env = Record<string, string | undefined>;
@@ -93,6 +97,7 @@ export type PortOptions = {
   signal?: AbortSignal;          // Server を待っている間に止める
   serverRetryBaseMs?: number;
   serverRetryMaxMs?: number;
+  progress?: Partial<Pick<ProgressOptions, "batchMs" | "retryBaseMs" | "sseRetryBaseMs" | "now" | "sleep">>;   // テストの台
 };
 
 export type Port = {
@@ -109,16 +114,19 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
 
   let settings: PortSettings;
   let socketPath: string;
+  let dataDir: string;
   let api: { base: string; local: boolean };
   try {
     settings = loadPortSettings(portSettingsPath(env));
-    socketPath = resolvePaths(env).socket;
+    ({ socket: socketPath, dataDir } = resolvePaths(env));
     api = apiBaseOf(env);
   } catch (e) {
     log(`Discord の口: 起動できない: ${e instanceof Error ? e.message : String(e)}`);
     return end(EXIT.fatal);
   }
-  const say = (l: string): void => log(redact(l, [settings.token]));
+  let store: PortStore | null = null;
+  // ログはトークンと webhook の token を伏せる
+  const say = (l: string): void => log(redact(l, [settings.token, ...(store?.db.isOpen ? store.hookTokens() : [])]));
 
   // Server が有効と言う時だけ繋ぐ。Server が落ちている・答えない間は待って訊き直す
   const base = o.serverRetryBaseMs ?? SERVER_RETRY_BASE_MS;
@@ -127,9 +135,9 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
   for (let n = 0; ; n++) {
     if (o.signal?.aborted) return end(EXIT.stopped);
     try {
-      const status = await new Client({ socketPath }).call<{ discord_enabled?: unknown }>("GET", "/api/status");
-      if (status.discord_enabled !== true) {
-        say("Discord の口: Server で無効（discord_enabled が true でない）なので繋がない。`san discord on` で有効にする");
+      const status = await new Client({ socketPath }).call<{ discord?: { enabled?: unknown } }>("GET", "/api/status");
+      if (status.discord?.enabled !== true) {
+        say("Discord の口: Server で無効（discord.enabled が true でない）なので繋がない。`san discord on` で有効にする");
         return end(EXIT.disabled);
       }
       if (n > 0) say("Discord の口: Server に訊けた。続ける");
@@ -153,6 +161,45 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
   }
 
   const rest = new Rest({ token: settings.token, base: api.base, log: say });
+  const server = new Client({ socketPath });
+  const disabled = Promise.withResolvers<number>();
+  let progress: Progress | null = null;
+  let stopped = false;
+  // 最初の READY で進み具合を始める（Bot の id は READY から。guild とオーナーの id は Server の設定から）
+  const startProgress = async (botId: string): Promise<void> => {
+    let cfg: { owner_user_id?: unknown; guild_id?: unknown };
+    try {
+      cfg = await server.call("GET", "/api/discord/config");
+    } catch (e) {
+      say(`Discord の口: Server の設定を読めないので進み具合を出さない（${e instanceof Error ? e.message : String(e)}）`);
+      return;
+    }
+    const guildId = typeof cfg.guild_id === "string" ? cfg.guild_id : "";
+    const ownerId = typeof cfg.owner_user_id === "string" ? cfg.owner_user_id : "";
+    if (guildId === "" || ownerId === "") {
+      say("Discord の口: Server の設定の discord.guild_id か owner_user_id が空なので、進み具合を出さない");
+      return;
+    }
+    if (stopped) return;
+    try {
+      store = new PortStore(portDbPath(dataDir));
+    } catch (e) {
+      say(`Discord の口: 口の DB を開けないので進み具合を出さない（${e instanceof Error ? e.message : String(e)}）`);
+      return;
+    }
+    progress = new Progress({
+      server, rest, store, guildId, ownerId, botId, token: settings.token, log: say,
+      onDisabled: () => {
+        disabled.resolve(EXIT.disabled);
+        gateway.stop();
+      },
+      // 置き場が非公開でない: 進み具合は止める（Gateway は繋いだまま。口を上げ直すと起動の時に確かめ直す）
+      onUnsafe: () => undefined,
+      ...o.progress,
+    });
+    progress.run().catch((e: unknown) => say(`Discord の口: 進み具合が止まった: ${e instanceof Error ? e.message : String(e)}`));
+  };
+  let readySeen = false;
   const gateway = new Gateway({
     token: settings.token,
     gatewayBot: () => rest.gatewayBot(),
@@ -160,14 +207,30 @@ export async function startPort(o: PortOptions = {}): Promise<Port> {
     log: say,
     ...(o.WebSocket ? { WebSocket: o.WebSocket } : {}),
     onDispatch: (ev) => {
-      if (ev.t === "READY") say(`Discord の口: READY（guild ${(ev.d as Ready).guilds.length} 個）`);
-      else if (ev.t === "RESUMED") say("Discord の口: RESUMED");
+      if (ev.t === "READY") {
+        const r = ev.d as Ready;
+        say(`Discord の口: READY（guild ${r.guilds.length} 個）`);
+        if (!readySeen) {
+          readySeen = true;
+          void startProgress(r.user.id);
+        }
+      } else if (ev.t === "RESUMED") say("Discord の口: RESUMED");
     },
   });
   gateway.start();
+  const ended = gateway.ended.then((r) => (r.kind === "stopped" ? EXIT.stopped : EXIT.fatal));
   return {
-    done: gateway.ended.then((r) => (r.kind === "stopped" ? EXIT.stopped : EXIT.fatal)),
-    stop: () => gateway.stop(),
+    done: Promise.race([disabled.promise, ended]).then((code) => {
+      stopped = true;
+      progress?.stop();
+      store?.close();
+      return code;
+    }),
+    stop: () => {
+      stopped = true;
+      progress?.stop();
+      gateway.stop();
+    },
   };
 }
 

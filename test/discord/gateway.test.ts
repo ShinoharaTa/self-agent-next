@@ -1,7 +1,7 @@
 // 最小の Gateway（src/discord/gateway.ts）を偽の Discord で: identify・resume・identify し直し・op 7・op 9・ack 切れ・close の番号・待ち。
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
-import { BACKOFF_MAX_MS, Gateway, IDENTIFY_INTERVAL_MS, START_LIMIT_FLOOR, backoffMs, type GatewayEnd, type GatewayOptions } from "../../src/discord/gateway.ts";
+import { BACKOFF_MAX_MS, Gateway, IDENTIFY_INTERVAL_MS, RESUME_BROKEN_MAX, START_LIMIT_FLOOR, backoffMs, type GatewayEnd, type GatewayOptions } from "../../src/discord/gateway.ts";
 import { Rest } from "../../src/discord/rest.ts";
 import { INTENTS, type Dispatch } from "../../src/discord/types.ts";
 import { FakeDiscord, until, type FakeConn } from "./fake.ts";
@@ -254,16 +254,30 @@ test("heartbeat_interval が下限より短いと切って繋ぎ直す", async (
   await until(() => names().includes("READY"), "READY", 5000);
 });
 
-test("resume の URL に繋げなければ /gateway/bot へ戻って identify する", async () => {
+test("resume の URL に 1 回繋げないだけなら、session を捨てずに resume し直す", async () => {
   startGateway();
   const c0 = await fake.gw.conn(0);
   await until(() => names().includes("READY"), "READY");
   fake.gw.refuse = 1;
   c0.send({ op: 7, d: null });
   const c1 = await fake.gw.conn(1, 5000);
+  assert.equal(c1.path, "/resume");
+  await fake.gw.received(c1, 6);
+  await until(() => names().includes("RESUMED"), "RESUMED");
+  assert.ok(!c1.received.some((p) => p.op === 2), "identify しない");
+});
+
+test(`resume の URL に ${RESUME_BROKEN_MAX} 回続けて繋げなければ /gateway/bot へ戻って identify する`, async () => {
+  startGateway();
+  const c0 = await fake.gw.conn(0);
+  await until(() => names().includes("READY"), "READY");
+  fake.gw.refuse = RESUME_BROKEN_MAX;
+  c0.send({ op: 7, d: null });
+  const c1 = await fake.gw.conn(1, 5000);
   assert.equal(c1.path, "/gateway");
   await fake.gw.received(c1, 2);
-  assert.ok(logs.some((l) => l.includes("resume の URL に繋げない")));
+  assert.equal(fake.gw.refusedAt.length, RESUME_BROKEN_MAX);
+  assert.ok(logs.some((l) => l.includes(`${RESUME_BROKEN_MAX} 回続けて繋げない`)));
 });
 
 test("許していない Gateway の URL なら繋がずに止まる", async () => {

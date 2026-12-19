@@ -163,7 +163,7 @@ rm ~/.local/bin/san                                # 2 をした時だけ
 
 ## 10. Discord の口（まだ起こさない）
 
-> **今は入れても起こさない**（`enable` も `start` もしない）。Server の側の有効・無効（`discord_enabled`・`san discord on|off`）は D2a、中身（進み具合・カード）は D6・D7。起こすのは試験 1（`docs/design/discord.md` §7・§8）
+> **今は入れても起こさない**（`enable` も `start` もしない）。Server の側の有効・無効（`san status --json` の `discord.enabled`・`san discord on|off`）は D2a、進み具合は D6、カードは D7。起こすのは試験 1（`docs/design/discord.md` §7・§8）
 
 Server とは別の user unit `self-agent-next-discord.service`。Gateway は 1 本。**同じ Bot のトークンを 2 つのプロセスで繋がない。**
 
@@ -198,7 +198,8 @@ journalctl --user -u self-agent-next-discord -f    # READY が出れば Gateway 
 systemctl --user stop self-agent-next-discord      # 止める（Gateway を閉じて静かに終わる）
 ```
 
-- 口は Server が有効と言う時（`san status` の `discord_enabled` が true）だけ繋ぐ。無効なら繋がずに終わり、上げ直さない（終了コード 3）
+- 口は Server が有効と言う時（`san status --json` の `discord.enabled` が true）だけ繋ぐ。無効なら繋がずに終わり、上げ直さない（終了コード 3）。動いている間に無効にされた時も、次に出す前に気付いて何も出さずに 3 で終わる
+- 進み具合（D6）は Server の設定の `discord.guild_id` と `discord.owner_user_id` が両方在る時だけ出す。category `san`・`#右腕`・プロジェクトの channel・webhook・スレッドは口が作る（在れば使う）。対応表と webhook の token は口の DB `~/.local/share/self-agent-next/discord.sqlite`（0600。Server の置き場の下）に置き、ログに出さない。category・channel が @everyone に見える（VIEW_CHANNEL の deny が無い）と分かったら、進み具合を出さずに止まる（ログに 1 行。権限を直して口を上げ直す）
 - トークン・intents の誤り（close 4004・4013・4014 など）と設定の誤りは終了コード 2 で、上げ直さない。`journalctl` を見て直し、`systemctl --user reset-failed self-agent-next-discord` の後に起こす
 - 口を止めても殺しても Server は動いたまま
 - 戻し方: `systemctl --user disable --now self-agent-next-discord` → `rm ~/.config/systemd/user/self-agent-next-discord.service` → `systemctl --user daemon-reload`
