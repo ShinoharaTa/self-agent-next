@@ -346,3 +346,30 @@ test("006-reports: 版 5 の台帳を上げると、grant_uses に turn_id・han
   assert.throws(() => db.prepare("INSERT INTO hand_uses (server_id, kind, at) VALUES (?, 'approve', 1)").run(sv), /CHECK constraint failed/);
   db.close();
 });
+
+test("移行の番号に抜け・重なりが在れば、開く前に例外", () => {
+  const d = tmp();
+  const gap = migrationsWith(d, { [`${String(LATEST + 2).padStart(3, "0")}-gap.sql`]: "SELECT 1;" });
+  assert.throws(() => listMigrations(gap), (e: Error) => e.message.startsWith(`移行の番号が抜けている: ${NEXT} が無い`));
+  assert.throws(() => openLedger(d.ledger, { dir: gap }), /移行の番号が抜けている/);
+  const e = tmp();
+  const dup = migrationsWith(e, { [`${NEXT}-a.sql`]: "SELECT 1;", [`${NEXT}-b.sql`]: "SELECT 1;" });
+  assert.throws(() => listMigrations(dup), /移行の番号が重なっている/);
+});
+
+test("台帳の版より小さい番号で当てた記録の無い移行が在れば、何もせずに例外（黙って飛ばさない）", () => {
+  const d = tmp();
+  openLedger(d.ledger).close();
+  const db = new DatabaseSync(d.ledger);
+  db.prepare("DELETE FROM schema_migrations WHERE version = 2").run();
+  db.close();
+  assert.throws(() => openLedger(d.ledger), (e: Error) => e.message === `台帳の版 ${LATEST} より小さい移行に、当てた記録が無い: 002-discord.sql`);
+  assert.deepEqual(backups(d), []);
+  // 足した移行も当てていない（版は元のまま）
+  const dir = migrationsWith(d, { [EXTRA]: "CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;" });
+  assert.throws(() => openLedger(d.ledger, { dir }), /当てた記録が無い/);
+  const check = new DatabaseSync(d.ledger, { readOnly: true });
+  assert.equal(currentVersion(check), LATEST);
+  assert.ok(!tables(check).includes("extra"));
+  check.close();
+});

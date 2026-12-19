@@ -1,7 +1,8 @@
 // 追記式の移行（docs/design/m1-core.md §1）。migrations/NNN-名前.sql を番号順に、1 版 = 1 トランザクションで当てる。
+// 番号は 001 から抜けと重なり無しの連番。台帳の版より小さい番号で当てた記録の無い物が在れば、何もせずに投げる（黙って飛ばさない）。
 // 版を上げる前に、書き込みのロックを取ってから VACUUM INTO で控え（0600）を取る（版 0 = 新規は取らない）。失敗したらロールバックして投げる（DB は元の版・控えは残る）。
 import { chmodSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
@@ -20,7 +21,18 @@ export function listMigrations(dir: string = MIGRATIONS_DIR): Migration[] {
     if (out.some((x) => x.version === version)) throw new Error(`移行の番号が重なっている: ${file}`);
     out.push({ version, name: m[2]!, file: join(dir, file) });
   }
-  return out.sort((a, b) => a.version - b.version);
+  out.sort((a, b) => a.version - b.version);
+  out.forEach((m, i) => {
+    if (m.version !== i + 1) throw new Error(`移行の番号が抜けている: ${String(i + 1).padStart(3, "0")} が無い（次は ${basename(m.file)}）`);
+  });
+  return out;
+}
+
+// 当てた記録の在る版（schema_migrations の行）。表が無ければ空。
+function recordedVersions(db: DatabaseSync): Set<number> {
+  const t = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get();
+  if (!t) return new Set();
+  return new Set(db.prepare("SELECT version FROM schema_migrations").all().map((r) => Number(r.version)));
 }
 
 export function currentVersion(db: DatabaseSync): number {
@@ -66,6 +78,9 @@ export function migrate(db: DatabaseSync, dbPath: string, opts: MigrateOptions =
   const latest = migrations.at(-1)?.version ?? 0;
   const start = currentVersion(db);
   if (start > latest) throw new Error(`台帳の版 ${start} がコードの版 ${latest} より新しい`);
+  const recorded = recordedVersions(db);
+  const missing = migrations.filter((m) => m.version <= start && !recorded.has(m.version));
+  if (missing.length) throw new Error(`台帳の版 ${start} より小さい移行に、当てた記録が無い: ${missing.map((m) => basename(m.file)).join("・")}`);
   const applied: number[] = [];
   for (const m of migrations) {
     if (m.version <= start) continue;
