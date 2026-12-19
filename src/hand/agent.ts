@@ -4,12 +4,12 @@
 //   local の settings・CLAUDE.md・hooks・skill・plugin）は settingSources: [] で読まない。MCP は strictMcpConfig で san の物だけ。
 //   claude.ai のコネクタも止める。permissionMode は dontAsk（許していない物は訊かずに断る = 右腕自身のカードは 1 枚も出ない）
 // - init（発言ごとに来る）の tools が 8 つの道具と 1 つでも違えば、その query を閉じて断る（refused。main.ts が起動をやめる）。
-//   道具の層は init で確かめた後だけ開く（それまでの呼び出しは道具が断る）
+//   道具の層は init で確かめた後だけ開く（それまでの呼び出しは道具が断る）。道具の組は query ごとに新しく作り、札はターンの間だけ渡す
 // - 会話の続き（resume）・compaction は D9b。ここは「1 つの長いセッションを保ち、落ちたら新しく始める」最小の形
 // - モデルは設計に無いので指定しない（サブスクの既定）。固定の追記（HAND_APPEND）は変えるとキャッシュが外れる
 import { BUILTIN_TOOL_NAMES, query as sdkQuery, USAGE_LIMIT_ERROR_PREFIXES, type McpSdkServerConfigWithInstance, type Options, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { scrubKeys } from "../runtime/claude/env.ts";
-import { HAND_SERVER, HAND_TOOLS_FULL } from "./tools.ts";
+import { HAND_SERVER, HAND_TOOLS_FULL, type HandTools } from "./tools.ts";
 
 // 右腕の固定の追記（右腕の役目。設計 §2・§6 の 2。旧の人格の文は読んでいないので入れていない）
 export const HAND_APPEND = [
@@ -37,7 +37,7 @@ export function handOptions(o: { cwd: string; mcp: McpSdkServerConfigWithInstanc
     strictMcpConfig: true,
     mcpServers: { [HAND_SERVER]: o.mcp },
     permissionMode: "dontAsk",
-    settings: { disableClaudeAiConnectors: true },
+    settings: { disableClaudeAiConnectors: true, autoMemoryEnabled: false },   // コネクタと auto memory を止める
     systemPrompt: { type: "preset", preset: "claude_code", append: HAND_APPEND },
     env: scrubKeys(o.env ?? process.env),   // API キーなどを落とす（サブスクで動かす。runtime/claude/env.ts と同じ）
   };
@@ -88,11 +88,12 @@ class Pushable implements AsyncIterable<SDKUserMessage> {
   }
 }
 
-type Live = { input: Pushable; q: HandQuery; pending: PromiseWithResolvers<Answer> | null; dead: boolean; lastText: string };
+type Live = { input: Pushable; q: HandQuery; tools: HandTools | null; pending: PromiseWithResolvers<Answer> | null; dead: boolean; lastText: string };
 
 export type HandAgentOptions = {
   query?: QueryFn;
-  options: () => Options;                 // query ごとに作り直す（MCP のサーバーも新しく）
+  tools?: () => HandTools;                // query ごとに新しい道具の組（無ければ道具なし。テスト）
+  options: (tools: HandTools | null) => Options;   // query ごとに作り直す（MCP のサーバーもその組で新しく）
   onInit?: (problem: string | null) => void;
   log?: (line: string) => void;
   turnTimeoutMs?: number;
@@ -116,11 +117,17 @@ export class HandAgent {
     return this.#refused;
   }
 
+  // 今の query の道具の組（テスト・入口）
+  get tools(): HandTools | null {
+    return this.#live?.tools ?? null;
+  }
+
   #start(): Live {
     this.starts++;
     const input = new Pushable();
-    const q = this.#query({ prompt: input, options: this.#o.options() });
-    const live: Live = { input, q, pending: null, dead: false, lastText: "" };
+    const tools = this.#o.tools?.() ?? null;
+    const q = this.#query({ prompt: input, options: this.#o.options(tools) });
+    const live: Live = { input, q, tools, pending: null, dead: false, lastText: "" };
     void this.#read(live);
     return live;
   }
@@ -133,6 +140,8 @@ export class HandAgent {
 
   #kill(live: Live, a: Answer): void {
     live.dead = true;
+    live.tools?.setArmed(false);
+    live.tools?.endTurn();
     live.input.close();
     try { live.q.close?.(); } catch { /* 閉じ済み */ }
     this.#end(live, a);
@@ -143,6 +152,7 @@ export class HandAgent {
       for await (const m of live.q) {
         if (m.type === "system" && m.subtype === "init") {
           const problem = initProblem(m);
+          if (!live.dead) live.tools?.setArmed(problem === null);
           this.#o.onInit?.(problem);
           if (problem) {
             this.#refused = problem;
@@ -170,14 +180,15 @@ export class HandAgent {
     if (!live.dead) this.#kill(live, { ok: false, reason: "down" });
   }
 
-  // 発言を 1 つ流して result を待つ。直列（呼び手が前の答えを待ってから次を呼ぶ）
-  async ask(text: string): Promise<Answer> {
+  // 発言を 1 つ流して result を待つ。直列（呼び手が前の答えを待ってから次を呼ぶ）。grant はそのターンだけ道具の組に渡す
+  async ask(text: string, grant: string | null = null): Promise<Answer> {
     if (this.#refused) return { ok: false, reason: "refused", detail: this.#refused };
     if (!this.#live || this.#live.dead) this.#live = this.#start();
     const live = this.#live;
     if (live.pending) throw new Error("右腕は 1 つずつしか答えない");
     const p = Promise.withResolvers<Answer>();
     live.pending = p;
+    live.tools?.beginTurn(grant);
     live.input.push({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null } as SDKUserMessage);
     const ms = this.#o.turnTimeoutMs ?? TURN_TIMEOUT_MS;
     const timer = setTimeout(() => {
@@ -188,6 +199,7 @@ export class HandAgent {
       return await p.promise;
     } finally {
       clearTimeout(timer);
+      live.tools?.endTurn();
     }
   }
 

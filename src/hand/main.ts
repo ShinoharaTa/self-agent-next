@@ -15,7 +15,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ApiError, Client, Unreachable } from "../cli/client.ts";
 import { resolvePaths } from "../paths.ts";
 import { HandAgent, handOptions, type Answer, type QueryFn } from "./agent.ts";
-import { HandTools, type ServerApi } from "./tools.ts";
+import { HandTools, HandTurns, type ServerApi } from "./tools.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -26,6 +26,7 @@ export const RETRY_MAX_MS = 60_000;
 export const TURNS_PER_HOUR = 20;              // 1 時間に右腕が答えるターンの上限（設計に数が無いので低めに置いた。D9a）
 export const DOWN_MAX = 5;                     // DOWN_WINDOW_MS の内にこれだけ落ちたら終わる（unit が上げ直す。続けば unit の StartLimit で止まる）
 export const DOWN_WINDOW_MS = 10 * 60_000;
+export const REPLY_TEXT_MAX = 6000;            // 返事の上限（Server の HAND_REPLY_MAX と同じ。超えた分は右腕の側で切る）
 export const HAND_DIR = "hand";                // 右腕の cwd（Server の置き場の下の空の専用フォルダ）
 const HOUR_MS = 60 * 60_000;
 
@@ -52,7 +53,7 @@ export type HandOptions = {
   turnsPerHour?: number;
 };
 
-export type Hand = { done: Promise<number>; stop(): void; tools: HandTools; agent: HandAgent; idle(): Promise<void> };
+export type Hand = { done: Promise<number>; stop(): void; readonly tools: HandTools; agent: HandAgent; idle(): Promise<void> };
 
 export async function startHand(o: HandOptions = {}): Promise<Hand> {
   const env = o.env ?? process.env;
@@ -74,11 +75,13 @@ export async function startHand(o: HandOptions = {}): Promise<Hand> {
   const server: ServerApi = o.server ?? new Client({ socketPath });
   // 受け取りの長く待つ GET は止めた時に切る（返事・札の失効は止めた後も送る）
   const pollServer: ServerApi = o.server ?? new Client({ socketPath, timeoutMs: pollWait + 15_000, signal: ac.signal });
-  const tools = new HandTools({ server, now });
+  // 道具の組は query ごとに作り直す（ターンの番号と 1 日の数は HandTurns で通す）
+  const turnsState = new HandTurns();
+  const idleTools = new HandTools({ server, now, turns: turnsState });
   const agent = new HandAgent({
     ...(o.query ? { query: o.query } : {}),
-    options: () => handOptions({ cwd, mcp: tools.mcpServer(), env }),
-    onInit: (problem) => tools.setArmed(problem === null),
+    tools: () => new HandTools({ server, now, turns: turnsState }),
+    options: (t) => handOptions({ cwd, mcp: (t ?? idleTools).mcpServer(), env }),
     log,
     ...(o.turnTimeoutMs ? { turnTimeoutMs: o.turnTimeoutMs } : {}),
   });
@@ -107,7 +110,9 @@ export async function startHand(o: HandOptions = {}): Promise<Hand> {
     }
   };
   const reply = async (m: Message, a: Answer | { ok: false; reason: "limit" }): Promise<void> => {
-    const body = a.ok ? { reply_to: m.message_id, text: a.text.trim() === "" ? "（返事の文が無い）" : a.text } : { reply_to: m.message_id, unavailable: a.reason === "refused" ? "down" : a.reason };
+    const said = a.ok ? (a.text.trim() === "" ? "（返事の文が無い）" : a.text) : "";
+    const cut = [...said].length > REPLY_TEXT_MAX ? [...said].slice(0, REPLY_TEXT_MAX - 6).join("") + "…［切った］" : said;
+    const body = a.ok ? { reply_to: m.message_id, text: cut } : { reply_to: m.message_id, unavailable: a.reason === "refused" ? "down" : a.reason };
     try {
       await server.call("POST", "/api/hand/replies", body);
     } catch (e) {
@@ -126,14 +131,13 @@ export async function startHand(o: HandOptions = {}): Promise<Hand> {
         continue;
       }
       turns.push(t);
-      tools.beginTurn(m.grant);
       let a: Answer;
       try {
-        a = await agent.ask(m.text);
+        a = await agent.ask(m.text, m.grant);
       } catch (e) {
         a = { ok: false, reason: "down", detail: e instanceof Error ? e.message : String(e) };
       }
-      await endGrant(tools.endTurn());
+      await endGrant(m.grant);
       await reply(m, a);
       if (!a.ok && a.reason === "refused") return finish(EXIT.fatal);
       if (!a.ok && a.reason === "down") {
@@ -199,7 +203,9 @@ export async function startHand(o: HandOptions = {}): Promise<Hand> {
       return code;
     }),
     stop: () => finish(EXIT.stopped),
-    tools,
+    get tools() {
+      return agent.tools ?? idleTools;
+    },
     agent,
     idle: async () => {
       while (working) await working;

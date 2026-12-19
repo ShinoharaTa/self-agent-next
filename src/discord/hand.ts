@@ -20,6 +20,8 @@ export const POST_MAX = 2000;                 // 1 通の上限（UTF-16 で数�
 export const REPLY_TEXT_MAX = 6000;           // 出口に通す返事の上限（字）。Server の HAND_REPLY_MAX と同じ
 export const REPLY_POSTS_MAX = 4;             // 1 つの返事を分ける通の上限
 export const ATTACHMENT_NOTE = "（添付あり（未対応））";
+export const MESSAGE_TEXT_MAX = 4000;         // 右腕に渡せる発言の上限（UTF-16。Server の GRANT_TEXT_MAX と同じ。添付の 1 行を含む）
+export const TOO_LONG_TEXT = `右腕は受けられない（発言が長すぎる。${MESSAGE_TEXT_MAX} 字まで）。分けて書いてください`;
 export const POLL_WAIT_MS = 20_000;
 export const RETRY_BASE_MS = 1_000;
 export const RETRY_MAX_MS = 30_000;
@@ -139,6 +141,7 @@ export class HandLink {
     if (!place) return;
     const text = messageText(m);
     if (text === null) return;
+    if (text.length > MESSAGE_TEXT_MAX) return this.#post(m.channel_id, place, TOO_LONG_TEXT);   // 札を取らない
     const projectId = place.kind === "hand" ? null : place.projectId;
     let grant: string;
     try {

@@ -227,7 +227,7 @@ san pin clear     # 消す（Discord から危険の印は許せなくなる）
 Server・口とは別の user unit `self-agent-next-hand.service`。中で上げたままの Claude 1 つ（Agent SDK・サブスク）が動き、道具は san の 8 つだけ（`session_list` `session_read` `session_new` `session_send` `session_stop` `session_continue` `project_list` `inbox_list`）。Bot のトークンは持たない（Discord に出すのは口）。
 
 1. **Developer Portal（オーナーの手作業）**: 今の Bot のアプリの「Bot」の頁で **Privileged Gateway Intents の MESSAGE CONTENT INTENT** を点けて保存する（ほかの特権の intent は点けない）。点けた後に口を上げ直す。Bot がサーバーに 100 を超えて入っていなければ審査は要らない
-2. unit を書き出す（埋め方は 3 と同じ。名前は完全一致で。Server はこの名前・`Transient=no`・入れた unit ファイルで右腕と見分ける）
+2. unit を書き出す（埋め方は 3 と同じ。名前は完全一致で。Server はこの名前・`Transient=no`・入れた unit ファイルで右腕と見分ける）。**drop-in（`self-agent-next-hand.service.d/`）を置かない・unit ファイルを symlink にしない**（環境・ExecStart を足すと右腕の決まりの外で動く）
 
 ```sh
 cd <リポジトリ>
@@ -250,7 +250,7 @@ systemctl --user stop self-agent-next-hand      # 止める（Claude を閉じ�
 ```
 
 - 右腕の cwd は `~/.local/share/self-agent-next/hand`（空の専用フォルダ。右腕が作る）。中に何か在ると上がらない（終了コード 2）
-- 起きた Claude の道具の一覧（init の `tools`）が 8 つと 1 つでも違えば、右腕は起動をやめる（終了コード 2。上げ直さない）。組み込みの道具（Bash・Read・Edit など）・user と project の設定・CLAUDE.md・hooks・skill・plugin・ほかの MCP・claude.ai のコネクタは渡さない
+- auto memory も止める（`autoMemoryEnabled:false`）。起きた Claude の道具の一覧（init の `tools`）が 8 つと 1 つでも違えば、右腕は起動をやめる（終了コード 2。上げ直さない）。組み込みの道具（Bash・Read・Edit など）・user と project の設定・CLAUDE.md・hooks・skill・plugin・ほかの MCP・claude.ai のコネクタは渡さない
 - 右腕は承認・答え・PIN・設定を持たない（Server も `via=hand` に 403）。起こす・送る・続けるはオーナーの発言のターンだけ（札。Server がオーナーの原文を添える）
 - 右腕が落ちている・枠が切れた・1 時間の上限（20 ターン）の時は、口が「右腕は今答えられない」を出す。カードと進み具合は右腕に頼らずに出る
 - `san discord off` で口と一緒に止まる（Server が `via=hand` を全部 403 にし、unit を止める）。`san discord on` の後に上げる

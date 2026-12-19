@@ -5,6 +5,8 @@
 //   起こす・送る・続ける（A10・A13・A15）の本文に、そのターンの札を付ける。札の無いターン（出来事起点。D9b）では付けない = Server が断る
 // - 読む道具の結果は、Server が via=hand の view で出口を通した物を、データの囲い（<san-report … kind=data> と注意書き）に入れて渡す
 // - 暴走の上限: 1 ターンの道具の回数（TOOL_CALLS_MAX）・起こすのは 1 日 SESSION_NEW_PER_DAY 件（設計 §2）。超えたら道具が断る
+// - 道具の組（HandTools）は query ごとに作り直す。ターンの番号（HandTurns）を道具の層で照らし、閉じた古い query・終わったターンの
+//   遅れた呼び出しは断る（次のターンの札を使わせない）
 import { createSdkMcpServer, tool, type McpSdkServerConfigWithInstance, type SdkMcpToolDefinition } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { ApiError } from "../cli/client.ts";
@@ -31,32 +33,47 @@ export type ToolResult = { content: { type: "text"; text: string }[]; isError?: 
 
 const text = (t: string, isError = false): ToolResult => ({ content: [{ type: "text", text: t }], ...(isError ? { isError: true } : {}) });
 
-export type HandToolsOptions = { server: ServerApi; now?: () => number };
+// 右腕のプロセスに 1 つ。今のターンの番号（ターンの外は null）と、起こした時刻（1 日の上限。query をまたいで数える）
+export class HandTurns {
+  current: number | null = null;
+  readonly news: number[] = [];
+  #n = 0;
+
+  next(): number {
+    this.current = ++this.#n;
+    return this.current;
+  }
+}
+
+export type HandToolsOptions = { server: ServerApi; now?: () => number; turns?: HandTurns };
 
 export class HandTools {
   readonly #server: ServerApi;
   readonly #now: () => number;
+  readonly #turns: HandTurns;
   #grant: string | null = null;
+  #turn: number | null = null;  // この組が受け持つターンの番号（HandTurns の今と違えば断る）
   #calls = 0;
   #armed = false;              // init で道具が 8 つだけと確かめた後だけ動く（agent.ts が開ける）
-  readonly #news: number[] = [];   // 起こした時刻（1 日の上限）
 
   constructor(o: HandToolsOptions) {
     this.#server = o.server;
     this.#now = o.now ?? Date.now;
+    this.#turns = o.turns ?? new HandTurns();
   }
 
   // ターンの始まり。grant はオーナーの発言の札（無い = 出来事起点。送る道具は Server が断る）
   beginTurn(grant: string | null): void {
+    this.#turn = this.#turns.next();
     this.#grant = grant;
     this.#calls = 0;
   }
 
-  // ターンの終わり。持っていた札を返す（呼び手が A30 で失効させる）
-  endTurn(): string | null {
-    const g = this.#grant;
+  // ターンの終わり。札を手放す（呼び手が A30 で失効させる）
+  endTurn(): void {
+    if (this.#turn !== null && this.#turns.current === this.#turn) this.#turns.current = null;
+    this.#turn = null;
     this.#grant = null;
-    return g;
   }
 
   setArmed(v: boolean): void {
@@ -70,6 +87,7 @@ export class HandTools {
   // 道具を 1 つ走らせる（MCP の handler とテストが呼ぶ）
   async run(name: HandToolName, args: Record<string, unknown>): Promise<ToolResult> {
     if (!this.#armed) return text("右腕の道具の一覧を確かめる前なので使えない", true);
+    if (this.#turn === null || this.#turns.current !== this.#turn) return text("このターンの道具でない（終わったターン・閉じた右腕からの呼び出し）", true);
     if (++this.#calls > TOOL_CALLS_MAX) return text(`このターンの道具の上限（${TOOL_CALLS_MAX} 回）を超えた。ここで止めて、オーナーに返事を書く`, true);
     try {
       return await this.#run(name, args);
@@ -109,12 +127,13 @@ export class HandTools {
       }
       case "session_new": {
         const now = this.#now();
-        while (this.#news.length > 0 && this.#news[0]! <= now - DAY_MS) this.#news.shift();
-        if (this.#news.length >= SESSION_NEW_PER_DAY) return text(`起こすのは 1 日 ${SESSION_NEW_PER_DAY} 件まで。今日はもう起こせない`, true);
+        const news = this.#turns.news;
+        while (news.length > 0 && news[0]! <= now - DAY_MS) news.shift();
+        if (news.length >= SESSION_NEW_PER_DAY) return text(`起こすのは 1 日 ${SESSION_NEW_PER_DAY} 件まで。今日はもう起こせない`, true);
         const body: Record<string, unknown> = { project_id: this.#id(a.project_id, "project_id"), text: a.text, ...this.#grantBody() };
         if (typeof a.title === "string" && a.title.trim() !== "") body.title = a.title;
         const r = await s.call<{ session: { id: string; title: string; status: string }; turn?: { id: string; status: string } }>("POST", "/api/sessions", body);
-        this.#news.push(now);
+        news.push(now);
         return text(json({ session: { id: r.session.id, title: r.session.title, status: r.session.status }, ...(r.turn ? { turn: { id: r.turn.id, status: r.turn.status } } : {}) }));
       }
       case "session_send": {

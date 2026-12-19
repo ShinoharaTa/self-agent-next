@@ -26,6 +26,7 @@ export const GRANT_REFUSED = {
   grant_scope: "札の場所の外（プロジェクトの channel の発言は、そのプロジェクトだけ）",
   follow_used_up: "続きの送りを使い切った（オーナーの 1 つの発言から 3 回）",
   follow_scope: "続きの送りは、報告したセッションと同じプロジェクトのセッションにだけ（起こすのはオーナーの次の発言が要る）",
+  grant_mismatch: "札の発言と違う（発言の id・原文・場所が札を出した時と合わない）",
 } as const;
 export type GrantRefused = keyof typeof GRANT_REFUSED;
 
@@ -161,6 +162,22 @@ export function consumeGrant(ctx: Ctx, g: CheckedGrant, sessionId: string, actio
     ctx.db.prepare("INSERT INTO grant_uses (token_sha256, session_id, action, at) VALUES (?, ?, ?, ?)").run(g.row.token_sha256, sessionId, action, now);
     audit(ctx, actor, "grant.use", target(g.row.token_sha256), { kind: g.row.kind, action, session: sessionId });
   });
+}
+
+// 口が右腕に発言を積む時（A35。D9a）に札を照らす。オーナーの札で、生きていて、同じ発言（id と原文）・同じ場所の時だけ通し、
+// 右腕に渡す原文（Server が持つ札の行の物）を返す。違えば 403（偽の札・別の発言の札・場所の違う札を右腕に渡さない）
+export function relayGrant(ctx: Ctx, token: string, input: { messageId: string; text: string; projectId: string | null }, actor: Actor): string {
+  const hash = /^[0-9a-f]{32}$/.test(token) ? sha256(token) : null;
+  const row = hash === null ? undefined : getGrant(ctx, hash);
+  if (!row || hash === null) refuse(ctx, actor, hash, "grant_unknown", { action: "relay" });
+  const now = ctx.clock.now();
+  if (row.ended_at !== null) refuse(ctx, actor, hash, "grant_ended", { action: "relay" });
+  if (now >= row.expires_at) refuse(ctx, actor, hash, "grant_expired", { action: "relay" });
+  if (row.kind !== "owner" || row.message_id === null || row.text === null) refuse(ctx, actor, hash, "grant_mismatch", { action: "relay" });
+  if (!same(row.message_id, input.messageId) || !same(row.text, input.text) || row.project_id !== input.projectId) {
+    refuse(ctx, actor, hash, "grant_mismatch", { action: "relay" });
+  }
+  return row.text;
 }
 
 // 右腕のそのターンの result で失効させる（右腕の unit の送り手が呼ぶ）。知らない札は 404。既に終わっていれば何もしない。

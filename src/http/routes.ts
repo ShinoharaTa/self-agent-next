@@ -11,7 +11,7 @@ import type { Config } from "../config.ts";
 import { audit, type Actor } from "../core/audit.ts";
 import { discordEnabled, setDiscordEnabled } from "../core/discord-flag.ts";
 import { checkPin, clearPin, PIN_MAX, pinState, pinStatus, setPin, unlockPin } from "../core/pin.ts";
-import { checkGrant, cleanText, consumeGrant, endGrant, GRANT_TEXT_MAX, issueGrant, withOriginal } from "../core/grants.ts";
+import { checkGrant, cleanText, consumeGrant, endGrant, GRANT_TEXT_MAX, issueGrant, relayGrant, withOriginal } from "../core/grants.ts";
 import { parseDigest, type Digest } from "../core/digest.ts";
 import { ackNotice, type NoticeRow } from "../core/notices.ts";
 import { addProject, type Display, type Places, type Sessions } from "../core/sessions.ts";
@@ -254,7 +254,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
   const handNoticeView = (n: NoticeRow): Record<string, unknown> => {
     const s = n.session_id ? getSession(db, n.session_id) : undefined;
     const p = s ? getProject(db, s.project_id) : undefined;
-    return handNotice(n, s && p ? { id: s.id, title: s.title, project: { id: p.id, name: p.name } } : null, n.approval_id ? getApproval(ctx, n.approval_id) : undefined);
+    return handNotice(ctx, n, s && p ? { id: s.id, title: s.title, project: { id: p.id, name: p.name } } : null, n.approval_id ? getApproval(ctx, n.approval_id) : undefined);
   };
   // 長く待つ GET の待ち（?wait=ms。既定と上限は HAND_WAIT_MAX_MS）と、繋がりが切れた合図
   const waitOf = (req: Req): number => Math.min(intParam(req.query, "wait") ?? HAND_WAIT_MAX_MS, HAND_WAIT_MAX_MS);
@@ -418,7 +418,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
         const rows = db.prepare("SELECT * FROM approvals WHERE session_id = ? AND status = 'pending' ORDER BY created_at, rowid").all(id!) as ApprovalRow[];
         const t = lastTurn(db, id!);
         // 右腕には出口を通した形だけ（承認の入力・要約・生の行を渡さない。hand-view.ts）
-        if (req.via === "hand") return ok({ session: handSession(ctx, core.view(id!)), approvals: rows.map(handApproval), ...(t ? { turn: handTurn(t) } : {}) });
+        if (req.via === "hand") return ok({ session: handSession(ctx, core.view(id!)), approvals: rows.map(handApproval), ...(t ? { turn: handTurn(ctx, t) } : {}) });
         return ok({ session: core.view(id!), approvals: rows.map(approvalView), ...(t ? { turn: turnView(t) } : {}) });
       },
     },
@@ -639,6 +639,8 @@ export function buildRoutes(d: RouteDeps): Route[] {
         const sessionId = optNullStr(req.body, "session_id") ?? null;
         let head = "[場所=右腕]";
         try {
+          // 札を Server で引き、同じ発言・同じ場所かを照らす。右腕に渡す本文は札の行（Server が持つ原文）から取る
+          const original = relayGrant(ctx, grant, { messageId, text, projectId }, actorOf(req));
           if (sessionId !== null) {
             const s = session(sessionId);
             if (projectId !== null && s.project_id !== projectId) bad("session_id が project_id のセッションでない");
@@ -646,7 +648,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
           } else if (projectId !== null) {
             head = `[場所=project:${placeName(project(projectId).name)}]`;
           }
-          d.relay.enqueue({ messageId, channelId, text: `${head}\n${cleanText(text)}`, grant });
+          d.relay.enqueue({ messageId, channelId, text: `${head}\n${cleanText(original)}`, grant });
         } catch (e) {
           // 積めない時は札をその場で失効させる（右腕に渡らなかった札を残さない）
           try { endGrant(ctx, grant, actorOf(req)); } catch { /* 知らない札 */ }
@@ -674,7 +676,13 @@ export function buildRoutes(d: RouteDeps): Route[] {
     },
     {
       id: "A38", method: "GET", path: /^\/api\/hand\/replies$/, level: 2, only: "socket", door: true,
-      handle: async (req) => ok({ replies: await d.relay.takeReplies(waitOf(req), closedOf(req)), hand_alive: d.relay.alive() }),
+      handle: async (req) => {
+        // 右腕が来なくなった時の、返事の無い発言（口が「右腕は今答えられない」を出す）。札は失効させる
+        for (const g of d.relay.sweep()) {
+          try { endGrant(ctx, g, actorOf(req)); } catch { /* 知らない札 */ }
+        }
+        return ok({ replies: await d.relay.takeReplies(waitOf(req), closedOf(req)), hand_alive: d.relay.alive() });
+      },
     },
 
     {

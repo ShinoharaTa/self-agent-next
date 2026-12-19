@@ -6,7 +6,7 @@ import type { Options, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-a
 import { ApiError } from "../../src/cli/client.ts";
 import { HAND_APPEND, HandAgent, handOptions, initProblem, type QueryFn } from "../../src/hand/agent.ts";
 import { EXIT, startHand, type Hand } from "../../src/hand/main.ts";
-import { HAND_TOOL_NAMES, HAND_TOOLS_FULL, HandTools, TOOL_CALLS_MAX, type ServerApi } from "../../src/hand/tools.ts";
+import { HAND_TOOL_NAMES, HAND_TOOLS_FULL, HandTools, HandTurns, TOOL_CALLS_MAX, type ServerApi } from "../../src/hand/tools.ts";
 import { REPORT_NOTE } from "../../src/outlet/outlet.ts";
 import type { FakeStep } from "../../src/runtime/fake.ts";
 import { USAGE } from "../helpers/harness.ts";
@@ -86,13 +86,14 @@ async function startWith(a: App, q: QueryFn, extra: Partial<Parameters<typeof st
   // 受け取りに来るまで（Server が「生きている」と見る）
   await until(async () => {
     try {
-      await serverAs(a, "discord").call("POST", "/api/hand/messages", { message_id: "1", channel_id: "1", text: "x", grant: "0".repeat(32) });
+      await say(a, "起きた？");
       return true;
     } catch (e) {
-      return !(e instanceof ApiError && e.code === "hand_down");
+      if (e instanceof ApiError && e.code === "hand_down") return false;
+      throw e;
     }
   }, "右腕が受け取りに来る");
-  // 上の試しの発言は右腕が受ける。偽の札なので道具は使えないが、返事を 1 つ返す（読み捨てる）
+  // 上の試しの発言は右腕が受けて、返事を 1 つ返す（読み捨てる）
   await replies(a);
   return hand;
 }
@@ -119,6 +120,7 @@ test("道具は san の 8 つだけ。承認・答え・PIN・設定の道具は
   assert.equal(o.agents, undefined);
   assert.equal(o.plugins, undefined);
   assert.deepEqual((o.settings as { disableClaudeAiConnectors?: boolean }).disableClaudeAiConnectors, true);
+  assert.equal((o.settings as { autoMemoryEnabled?: boolean }).autoMemoryEnabled, false, "auto memory も止める");
   assert.deepEqual(o.systemPrompt, { type: "preset", preset: "claude_code", append: HAND_APPEND });
   assert.equal(o.env?.ANTHROPIC_API_KEY, undefined);
   assert.equal(o.env?.CLAUDE_CODE_OAUTH_TOKEN, undefined);
@@ -265,6 +267,7 @@ test("止め手: san discord off の後は右腕の受け取りも道具も 403 
   hand = undefined;
   const tools = new HandTools({ server: serverAs(a, "hand") });
   tools.setArmed(true);
+  tools.beginTurn(null);
   const r = await tools.run("session_list", {});
   assert.equal(r.isError, true);
   assert.match(r.content[0]!.text, /discord_off/);
@@ -285,3 +288,42 @@ test("右腕の置き場（cwd）は空の専用フォルダ。中に何か在�
   assert.deepEqual(await agent.ask("x"), { ok: true, text: "x" });
   assert.equal(calls[0]!.cwd, "/tmp/empty");
 });
+
+test("道具の組は query ごとに新しく、ターンの番号を照らす。閉じた古い query・終わったターンの遅れた呼び出しは次のターンの札を使えない", async () => {
+  const a = await start();
+  const p = await a.project("demo");
+  const turnsState = new HandTurns();
+  const server = serverAs(a, "hand");
+  const box: { first: HandTools | null; late: Promise<{ isError?: boolean; content: { text: string }[] }> | null } = { first: null, late: null };
+  const grant = async (text: string): Promise<{ grant: string }> =>
+    serverAs(a, "discord").call("POST", "/api/grants", { actor_user_id: OWNER_ID, message_id: String(messageSeq++), text });
+  const agent = new HandAgent({
+    tools: () => new HandTools({ server, turns: turnsState }),
+    options: () => ({}),
+    query: fakeQuery({
+      turn: async (_text, n) => {
+        if (n === 0) {
+          box.first = agent.tools;
+          return { crash: true };   // 1 つ目の query は落ちる（古い組が残る）
+        }
+        // 2 つ目の query のターンの中で、古い組から遅れて呼ぶ
+        box.late = box.first!.run("session_new", { project_id: p.id, text: "古い組から" });
+        return { text: "はい" };
+      },
+    }),
+  });
+  const g1 = await grant("1 つ目");
+  assert.deepEqual(await agent.ask("1 つ目", g1.grant), { ok: false, reason: "down" });
+  const g2 = await grant("2 つ目");
+  assert.deepEqual(await agent.ask("2 つ目", g2.grant), { ok: true, text: "はい" });
+  assert.notEqual(agent.tools, box.first, "落ちた後は新しい組");
+  const r = (await box.late)!;
+  assert.equal(r.isError, true);
+  assert.match(r.content[0]!.text, /このターンの道具でない|確かめる前/, "閉じた組は閉じてもいる");
+  assert.equal(a.fake.specs.length, 0, "古い組からは起こせない");
+  // 同じ組でも、ターンが終わった後の呼び出しは断る
+  const after = await agent.tools!.run("project_list", {});
+  assert.equal(after.isError, true);
+  assert.match(after.content[0]!.text, /このターンの道具でない/);
+});
+

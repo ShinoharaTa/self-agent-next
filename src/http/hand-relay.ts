@@ -3,6 +3,7 @@
 // - 右腕（via=hand）が待ち受けで受け取る（A36。長く待つ GET）。受け取りに来ているかで「右腕が生きている」を見る
 // - 右腕の返事（か「今答えられない」の印）は、発言の在った channel に返す（A37 → 口が A38 で受け取って Bot の投稿にする）
 // 右腕が生きていない・列が一杯の時は積まずに断り（503 hand_down・429 hand_busy）、札をその場で失効させる（口が「右腕は今答えられない」を出す）。
+// 右腕が来なくなって HAND_ALIVE_MS が過ぎたら、返事の無い発言（積んだまま・受け取ったまま）に「今答えられない」の印を返し、札を失効させる（sweep）。
 // Server の上げ直しで列は消える（札も Server の起動で失効する。src/core/grants.ts）。
 import { CoreError } from "../core/store.ts";
 import type { Clock } from "../ports.ts";
@@ -69,7 +70,7 @@ export class HandRelay {
   readonly #clock: Clock;
   readonly #messages = new LongPoll<HandMessage>();
   readonly #replies = new LongPoll<HandReply>();
-  readonly #known = new Map<string, { channelId: string; at: number }>();   // message_id → 返す channel
+  readonly #known = new Map<string, { channelId: string; grant: string; at: number }>();   // message_id → 返す channel・札
   #lastPoll = -Infinity;
   #seq = 0;
 
@@ -95,7 +96,7 @@ export class HandRelay {
     if (this.#messages.items.length >= HAND_QUEUE_MAX) throw new CoreError(429, "hand_busy", `右腕への発言が ${HAND_QUEUE_MAX} 件溜まっている`);
     const at = this.#clock.now();
     const msg: HandMessage = { id: `h${at.toString(36)}${(this.#seq++).toString(36)}`, message_id: m.messageId, text: m.text, grant: m.grant, at };
-    this.#known.set(m.messageId, { channelId: m.channelId, at });
+    this.#known.set(m.messageId, { channelId: m.channelId, grant: m.grant, at });
     this.#messages.push(msg);
     return msg;
   }
@@ -120,6 +121,20 @@ export class HandRelay {
     if (text !== undefined && [...text].length > HAND_REPLY_MAX) text = [...text].slice(0, HAND_REPLY_MAX - 6).join("") + "…［切った］";
     if (this.#replies.items.length >= REPLY_QUEUE_MAX) this.#replies.items.shift();
     this.#replies.push({ reply_to: r.replyTo, channel_id: k.channelId, ...(text === undefined ? {} : { text }), ...(r.unavailable ? { unavailable: r.unavailable } : {}) });
+  }
+
+  // 右腕が来なくなった（生きていない）時、返事の無い発言の全部に「down」を返し、列を空にする。失効させる札を返す（呼び手が A30 と同じく失効）
+  sweep(): string[] {
+    if (this.alive() || this.#known.size === 0) return [];
+    this.#messages.items.splice(0);
+    const grants: string[] = [];
+    for (const [messageId, k] of this.#known) {
+      grants.push(k.grant);
+      if (this.#replies.items.length >= REPLY_QUEUE_MAX) this.#replies.items.shift();
+      this.#replies.push({ reply_to: messageId, channel_id: k.channelId, unavailable: "down" });
+    }
+    this.#known.clear();
+    return grants;
   }
 
   // 口が受け取る（A38）

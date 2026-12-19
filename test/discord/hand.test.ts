@@ -6,7 +6,8 @@ import type { Socket } from "node:net";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { setDiscordEnabled } from "../../src/core/discord-flag.ts";
-import { ATTACHMENT_NOTE, POST_MAX, splitPosts, UNAVAILABLE_TEXT } from "../../src/discord/hand.ts";
+import { ATTACHMENT_NOTE, MESSAGE_TEXT_MAX, POST_MAX, splitPosts, TOO_LONG_TEXT, UNAVAILABLE_TEXT } from "../../src/discord/hand.ts";
+import { GRANT_TEXT_MAX } from "../../src/core/grants.ts";
 import { startPort, type Port } from "../../src/discord/main.ts";
 import { HAND_NAME } from "../../src/discord/places.ts";
 import { ChannelType, MessageFlag } from "../../src/discord/types.ts";
@@ -192,3 +193,14 @@ test("splitPosts: 行の切れ目で分け、``` の中で切れたら閉じて�
   assert.equal(capped.length, 2);
   assert.match(capped[1]!, /…［切った］$/);
 });
+
+test("長すぎる発言（添付の 1 行を足して上限を超える物も）は札を取らず「長すぎるので受けられない」を出す（落ちている、と誤らない）", async () => {
+  const c = await setup();
+  assert.equal(MESSAGE_TEXT_MAX, GRANT_TEXT_MAX);
+  const hand = handChannel(c);
+  message(c, { channel: hand, content: "あ".repeat(3995), attachments: 1 });
+  await until(() => posts(c, hand).some((p) => p.body.content === TOO_LONG_TEXT), "長すぎるの文", 10_000);
+  assert.ok(!posts(c, hand).some((p) => p.body.content === UNAVAILABLE_TEXT.down));
+  assert.equal(grants(c), 0);
+});
+
