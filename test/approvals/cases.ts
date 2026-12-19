@@ -3087,6 +3087,15 @@ export const GUARD_GAP_BASH_CASES: [command: string, want: string][] = [
   ["cat ~/.local/share/san-probe/discord.sqlite", "MUST:self"],
   ["sqlite3 ~/.local/share/san-probe/ledger.sqlite .dump", "MUST:self"],
   ["cat ~/.config/san-probe/discord.json", "MUST:self"],
+  // auto-memory（projects/<名>/memory/ の下）は secret から外す。.. で出る形・ほかの階層の memory は secret のまま。書くのは今のまま（outside と guard）
+  ["cat ~/.claude/projects/x/memory/MEMORY.md", "PASS:bash-read"],
+  ["cat ~/.claude/projects/x/memory/a.md", "PASS:bash-read"],
+  ["cat ~/.claude/projects/x/memory/*.md", "PASS:bash-read"],
+  ["grep -r x ~/.claude/projects/x/memory", "PASS:bash-read"],
+  ["cat ~/.claude/projects/x/memory/../y.jsonl", "MUST:secret"],
+  ["cat ~/.claude/projects/x/y/memory/a.md", "MUST:secret"],
+  ["cat ~/.claude/projects/memory/a.jsonl", "MUST:secret"],
+  ["echo x > ~/.claude/projects/x/memory/a.md", "MUST:outside"],
 ];
 
 export const GUARD_GAP_TOOL_CASES: [tool: string, input: string, want: string][] = [
@@ -3114,4 +3123,11 @@ export const GUARD_GAP_TOOL_CASES: [tool: string, input: string, want: string][]
   ["Read", "{\"file_path\":\"${HOME}/.config/san-probe/discord.json\"}", "MUST:secret"],
   ["Read", "{\"file_path\":\"${CWD}/docs/x.jsonl\"}", "PASS:read"],
   ["Glob", "{\"pattern\":\"docs/*.jsonl\"}", "PASS:read"],
+  // auto-memory（projects/<名>/memory/ の下）は secret から外す。.. で出る形・ほかの階層の memory は secret のまま。書くのは今のまま（outside と guard）
+  ["Read", "{\"file_path\":\"${HOME}/.claude/projects/x/memory/MEMORY.md\"}", "PASS:read"],
+  ["Read", "{\"file_path\":\"${HOME}/.claude/projects/x/memory/../y.jsonl\"}", "MUST:secret"],
+  ["Write", "{\"file_path\":\"${HOME}/.claude/projects/x/memory/a.md\"}", "MUST:outside"],
+  ["Edit", "{\"file_path\":\"${HOME}/.claude/projects/x/memory/MEMORY.md\"}", "MUST:outside"],
+  ["Grep", "{\"pattern\":\"x\",\"path\":\"${HOME}/.claude/projects/x/memory\"}", "PASS:read"],
+  ["Glob", "{\"pattern\":\"*.md\",\"path\":\"${HOME}/.claude/projects/x/memory\"}", "PASS:read"],
 ];

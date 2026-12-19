@@ -570,10 +570,17 @@ function isSecretName(name: string): boolean {
 
 function isSecret(abs: string, real: string, at: Where): boolean {
   if (isSecretName(basename(abs)) || isSecretName(basename(real))) return true;
-  if (at.secrets.some((d) => under(real, d))) return true;
+  if (at.secrets.some((d) => under(real, d)) && !isMemory(real, at)) return true;
   if (under(abs, "/proc") || under(real, "/proc")) return true;   // /proc の下は全部（環境・メモリ・開いたファイル）
   if (dirname(real) === dirname(at.claudeDir) && basename(real).startsWith(".claude.json")) return true;   // ~/.claude.json の控え（.backup・.tmp など）
   return under(real, at.claudeDir) && relative(at.claudeDir, real).startsWith(".credentials");
+}
+
+// auto-memory（~/.claude/projects/<名>/memory/ の下。実体で見る）は作業セッションが毎回読み書きするので secret から外す（#85）
+function isMemory(real: string, at: Where): boolean {
+  const projects = join(at.claudeDir, "projects");
+  if (!under(real, projects)) return false;
+  return relative(projects, real).split("/")[1] === "memory";
 }
 
 // 再帰で読む物の先が、秘密の置き場の祖先（か同じ）か。
