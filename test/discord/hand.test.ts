@@ -6,7 +6,7 @@ import type { Socket } from "node:net";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { setDiscordEnabled } from "../../src/core/discord-flag.ts";
-import { ATTACHMENT_NOTE, MESSAGE_TEXT_MAX, POST_MAX, splitPosts, TOO_LONG_TEXT, UNAVAILABLE_TEXT } from "../../src/discord/hand.ts";
+import { ATTACHMENT_NOTE, MESSAGE_TEXT_MAX, oldText, POST_MAX, splitPosts, TOO_LONG_TEXT, UNAVAILABLE_TEXT } from "../../src/discord/hand.ts";
 import { GRANT_TEXT_MAX } from "../../src/core/grants.ts";
 import { startPort, type Port } from "../../src/discord/main.ts";
 import { HAND_NAME } from "../../src/discord/places.ts";
@@ -91,6 +91,7 @@ function message(c: Ctx, o: { channel: string; author?: string; content?: string
     author: { id: o.author ?? OWNER_ID, username: "someone", ...(o.bot ? { bot: true } : {}) },
     ...(o.webhook ? { webhook_id: "91999" } : {}), type: o.type ?? 0,
     attachments: Array.from({ length: o.attachments ?? 0 }, (_, i) => ({ id: String(92000 + i) })),
+    timestamp: new Date().toISOString(),
   });
   return id;
 }
@@ -230,7 +231,7 @@ test("報告の返事は #右腕 に、どのセッションの件か（頭）�
   assert.ok(!content.includes("@everyone") && !content.includes(SECRET_RUN), "出口を通す");
 });
 
-test("古い発言（投稿から 10 分より前）は札を取らずに捨てる", async () => {
+test("古い発言（投稿から 10 分より前・時刻の無い物）は札を取らずに捨て、数を #右腕 に 1 回", async () => {
   const c = await setup();
   const hand = handChannel(c);
   const waiting = take(c, 1500);
@@ -240,9 +241,12 @@ test("古い発言（投稿から 10 分より前）は札を取らずに捨て�
     id, channel_id: hand, guild_id: GUILD_ID, content: "落ちていた間の発言", type: 0,
     author: { id: OWNER_ID, username: "someone" }, timestamp: new Date(Date.now() - 11 * 60_000).toISOString(),
   });
+  c.conn!.dispatch("MESSAGE_CREATE", { id: String(idSeq++), channel_id: hand, guild_id: GUILD_ID, content: "時刻の無い発言", type: 0, author: { id: OWNER_ID, username: "someone" } });
   assert.equal((await waiting).json.messages.length, 0);
   assert.equal(grants(c), 0);
-  assert.ok(c.logs.some((l) => l.includes("10 分より前の発言は右腕に渡さない")));
+  assert.ok(c.logs.some((l) => l.includes("10 分より前（か時刻の無い）発言は右腕に渡さない")));
+  await until(() => posts(c, hand).some((p) => p.body.content === oldText(2)), "捨てた数を 1 行", 10_000);
+  assert.equal(posts(c, hand).filter((p) => String(p.body.content).startsWith("古い発言")).length, 1);
   // 新しい発言は渡る
   const w2 = take(c);
   await new Promise((r) => setTimeout(r, 100));

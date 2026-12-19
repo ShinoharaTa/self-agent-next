@@ -102,7 +102,8 @@ export const HAND_TITLE_HEAD = "右腕: ";
 export const HAND_NOTES = {
   resume_failed: "右腕: 前の会話を引き継げなかったので、新しい会話で始めた（前の話は覚えていない）",
 } as const;
-export type HandNote = keyof typeof HAND_NOTES;   // 右腕が起こしたセッションの題の頭（D9a。題に Server の印らしい文を作らせない）
+export type HandNote = keyof typeof HAND_NOTES;
+export const HAND_NOTES_PER_HOUR = 3;   // 右腕が起こしたセッションの題の頭（D9a。題に Server の印らしい文を作らせない）
 
 // ---- 本文の検査 ----
 
@@ -269,6 +270,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
     req.res.once("close", () => resolve());
   });
   // 発言の頭の場所の 1 行（discord.md §2「頭に [場所=project:<名前> session:<id>] を Server が付ける」）。名前の [ ] と改行は替える
+  const notesAt: number[] = [];   // A39 を受けた時刻（連打の上限）
   const placeName = (name: string): string => cleanText(name).replace(/[\r\n]+/g, " ").replace(/\[/g, "［").replace(/\]/g, "］").slice(0, NAME_MAX);
 
   return [
@@ -478,7 +480,17 @@ export function buildRoutes(d: RouteDeps): Route[] {
     {
       id: "A14", method: "POST", path: /^\/api\/sessions\/([a-z0-9]+)\/stop$/, level: 1, hand: "free",
       handle: async (req, [id]) => {
-        keys(req.body, []);
+        keys(req.body, req.via === "hand" ? ["turn"] : []);
+        // 右腕は、そのターンの元の発言（道具の層が付ける turn = 発言の id）を Server が照らす（PR #93 のレビュー）。
+        // 報告で起きたターンは、報告したそのセッションだけ止められる。オーナーの発言のターンは今までどおり。知らない・返した後は断る
+        if (req.via === "hand") {
+          const t = typeof req.body.turn === "string" ? d.relay.turnOf(req.body.turn) : null;
+          if (!t) throw new CoreError(403, "hand_turn_unknown", "右腕のターンが分からない（終わったターン・渡していない発言）");
+          if (t.kind === "event" && t.sessionId !== session(id!).id) {
+            audit(ctx, actorOf(req), "hand.stop_refuse", id!, { reason: "not_reported_session" });
+            throw new CoreError(403, "stop_scope", "報告で起きたターンでは、報告したセッションのほかは止められない");
+          }
+        }
         return ok({ session: await core.stopSession(id!, actorOf(req)) });
       },
     },
@@ -699,6 +711,11 @@ export function buildRoutes(d: RouteDeps): Route[] {
         keys(req.body, ["note"]);
         const note = reqStr(req.body, "note");
         if (!Object.hasOwn(HAND_NOTES, note)) bad(`note は ${Object.keys(HAND_NOTES).join("・")}`);
+        // 連打の上限（1 時間に HAND_NOTES_PER_HOUR 回）。超えたら黙って捨てる
+        const now = ctx.clock.now();
+        while (notesAt.length > 0 && notesAt[0]! <= now - 60 * 60_000) notesAt.shift();
+        if (notesAt.length >= HAND_NOTES_PER_HOUR) return noContent;
+        notesAt.push(now);
         audit(ctx, actorOf(req), "hand.note", "hand", { note });
         d.relay.note(HAND_NOTES[note as HandNote]);
         return noContent;

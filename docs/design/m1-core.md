@@ -236,7 +236,7 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | A35 | POST `/api/hand/messages` | ソケットだけ・口 discord | `{message_id, channel_id, text, grant, project_id?, session_id?}` → 202 `{queued}`（D9a。口がオーナーの発言を札と一緒に右腕へ積む。Server が頭に `[場所=右腕]` / `[場所=project:<名前>]` / `[場所=project:<名前> session:<id>]` を付ける）。右腕が受け取りに来ていない（最後に来てから 60 秒）→ 503 `hand_down`、列が 10 → 429 `hand_busy`、同じ発言 → 409 `message_exists`。札は Server が引き、オーナーの札で生きていて、`message_id`・`text`・場所（`project_id`）が札を出した時と同じ時だけ積む（違えば 403 `grant_mismatch`・知らない札は 403 `grant_unknown`）。右腕に渡す本文は札の原文。断った時は札をその場で失効させる。列は Server のメモリだけ |
 | A36 | GET `/api/hand/messages?wait=` | ソケットだけ・右腕だけ | → `{messages:[{id,kind,message_id,text,grant,at}]}`（D9b: `kind` は `owner`（口が積んだ発言）か `event`（Server が積んだ報告。`message_id` は Server の id、`grant` は続きの札か null））（右腕が受け取る。在れば全部すぐ・無ければ `wait` ms（上限と既定 25 秒）待つ。来ている間と来てから 60 秒は「生きている」） |
 | A37 | POST `/api/hand/replies` | ソケットだけ・右腕だけ | `{reply_to, text}` か `{reply_to, unavailable:"down"\|"quota"\|"limit"\|"busy"}` → 204（右腕の返事。1 つの発言に 1 つ。知らない・返した発言 → 404 `unknown_message`。6000 字を超えた分は切る） |
-| A39 | POST `/api/hand/notes` | ソケットだけ・右腕だけ | `{note:"resume_failed"}` → 204（D9b。右腕の 1 行の知らせ。文は Server の決まった物で、A38 に `to:"hand"` で出る。知らない鍵は 422。audit `hand.note`） |
+| A39 | POST `/api/hand/notes` | ソケットだけ・右腕だけ | `{note:"resume_failed"}` → 204（D9b。右腕の 1 行の知らせ。文は Server の決まった物で、A38 に `to:"hand"` で出る。1 時間に 3 回まで（超えたら黙って捨てる）。知らない鍵は 422。audit `hand.note`） |
 | A38 | GET `/api/hand/replies?wait=` | ソケットだけ・口 discord | → `{replies:[{reply_to, channel_id?, text?, unavailable?, to?, session_id?, head?, mention?}], hand_alive}`（D9b: 報告の返事と右腕の知らせは `to:"hand"`（`#右腕` に出す。`head` = 「プロジェクト · 題」、`mention` = Server が決めた鳴らすか）。報告の「今答えられない」は返さず数える）（口が受け取り、出口を通して発言の在った channel に出す。口が落ちている間は 50 件まで溜める。右腕が来なくなって 60 秒を過ぎたら、返事の無い発言に `unavailable:"down"` を返して札を失効させる） |
 | A31 | GET `/api/pin` | ソケットだけ | → `{state:"unset"\|"set"\|"locked", fails, fails_max:5, card_fails_max:3, set_at, locked_at}`（`san pin status`。値は出さない。印で断る API） |
 | A32 | POST `/api/pin` | ソケットだけ | `{pin}` → A31 の形（`san pin set`。決め直すと違えた数は 0・閉じていれば開ける。形が違えば 422 `invalid_pin`（値は文に入れない）。印で断る API）。audit `pin.set`（値は残さない） |
@@ -258,9 +258,10 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 - 403 の理由: `grant_required`（無い）・`grant_unknown`（知らない）・`grant_expired`（期限）・`grant_ended`（A30・Server の起動の後）・`grant_used_up`（6 回目）・`grant_scope`（プロジェクトの札で別のプロジェクトへ）・`follow_used_up`（続きの 4 回目）・`follow_scope`（続きで別のプロジェクトへ・起こす）。どれも audit `grant.refuse`（`{code, action}`）。使った時は `grant.use`、起動の失効は `grant.end_all`
 
 ### 4.4.1 右腕の報告と上限（D9b。`docs/design/discord.md` §2・§2.1 の D9b の実装の行）
-- 報告: `http/hand-reports.ts` が Bus の `turn.ended`（done・failed・interrupted）と `approval`（pending）を聞き、札で右腕が関わったセッション（`grant_uses` に行）の物だけ、A36 の列に `kind:"event"` で積む。右腕が生きていない・列が一杯・上限の時は捨てて数える（A3 の `hand.reports_dropped`・audit `hand.report_drop`）。配ったら audit `hand.report`（`{kind,turn,follow}`）
+- 報告: `http/hand-reports.ts` が Bus の `turn.ended`（done・failed・interrupted）を聞き、札の送りで始まったターン（`followOrigin` が引ける）の物だけ（承認・質問の待ちは配らない）、A36 の列に `kind:"event"` で積む。右腕が生きていない・列が一杯・上限の時は捨てて数える（A3 の `hand.reports_dropped`・audit `hand.report_drop`）。配ったら audit `hand.report`（`{kind,turn,follow}`）
 - A37 の報告の返事は `#右腕` 宛て。鳴らすのは誤り・中断と、続きの札が使われなかった終わりの報告
-- 上限（`core/hand-limits.ts`。台帳 `hand_uses`。`006-reports.sql`）: `via=hand` の A10 は 1 日 20 件・A13 と A15 は合わせて 1 時間 20 回・報告は 1 時間 12 回。超えたら 403 `hand_limit`（A10・A13・A15）と、知らせ（notices の kind `hand`。`dedupe_key` は `hand:<種類>:<窓の番号>` = 窓ごとに 1 回）・audit `hand.limit`
+- A14 の `via=hand` は本文に `turn`（そのターンの元の発言の id。道具の層が付ける）が要る。報告で起きたターンは報告したセッションだけ（違えば 403 `stop_scope`）。知らない・返した後の発言は 403 `hand_turn_unknown`
+- 上限（`core/hand-limits.ts`。台帳 `hand_uses`。`006-reports.sql`）: `via=hand` の A10 は 1 日 20 件・A13 と A15 は合わせて 1 時間 20 回・報告は 1 時間 12 回。超えたら 403 `hand_limit`（A10・A13・A15）と、知らせ（notices の kind `hand`。直近の窓の中に同じ種類の物が在れば出さない = 窓の長さに 1 回）・audit `hand.limit`
 
 ### 4.5 PIN（D8。`docs/design/discord.md` §3.3・§6）
 - 置き場: 台帳の `servers.pin_hash`（scrypt。N=2^15・r=8・p=1・32 バイト。塩 16 バイト。作り方は `pin_params`）。平文は持たない。台帳は 0600 で、判定では `self` と `secret`（データの置き場）に当たる

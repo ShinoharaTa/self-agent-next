@@ -29,7 +29,7 @@ export type HandReply = {
   to?: "hand"; session_id?: string; head?: string; mention?: boolean;
 };
 // 出来事起点の報告の覚え（返事の出し方）。mention: always = 鳴らす・never = 鳴らさない・unless_follow = 続きを送らなかった時だけ鳴らす
-export type HandEvent = { sessionId: string; head: string; mention: "always" | "never" | "unless_follow" };
+export type HandEvent = { sessionId: string; head: string; mention: "always" | "unless_follow" };
 
 type Waiter<T> = { resolve: (items: T[]) => void };
 
@@ -138,6 +138,13 @@ export class HandRelay {
     this.#known.set(id, { channelId: null, grant: m.grant, at, event: m.event });
     this.#messages.push({ id, kind: "event", message_id: id, text: m.text, grant: m.grant, at });
     return true;
+  }
+
+  // 右腕のターンの元の発言（返事の前だけ）。owner = オーナーの発言・event = 報告（どのセッションの報告か）。知らない・返した後は null
+  turnOf(messageId: string): { kind: "owner" } | { kind: "event"; sessionId: string } | null {
+    const k = this.#known.get(messageId);
+    if (!k) return null;
+    return k.event ? { kind: "event", sessionId: k.event.sessionId } : { kind: "owner" };
   }
 
   // 返事の前に、出来事起点の報告かを引く（A37 が鳴らすかを決める）

@@ -8,7 +8,8 @@
 //   「今答えられない」の印は決まった文に替える。鳴らすのは `#右腕` だけ（プロジェクトの channel・スレッドは鳴らさない）。mention は出さない
 // - 出来事起点の返事（D9b）: Server が `to:"hand"` で返す。`#右腕` に、どのセッションの件か（head。出口を通す）とスレッドへのリンクを頭に付けて出す。
 //   鳴らすか（mention）は Server が決めた物（誤り・中断・続きを送らなかった終わりの報告）。右腕の 1 行の知らせ（会話を引き継げなかった）も `#右腕` に
-// - 古い発言（右腕・口が落ちていた間に書かれ、繋ぎ直しで届いた物）は、投稿の時刻から OLD_MESSAGE_MS を過ぎていれば札を取らずに捨てる（ログに 1 行）
+// - 古い発言（右腕・口が落ちていた間に書かれ、繋ぎ直しで届いた物）は、投稿の時刻から OLD_MESSAGE_MS を過ぎていれば（時刻が無ければも）
+//   札を取らずに捨て、捨てた数を #右腕 に 1 行まとめて出す
 // - 転送（forward。参照の型が転送の投稿）・埋め込み・返信の引用の中身は右腕に渡さない（本文だけ）
 // - 短い発言に前の発言を足す件（§2.1）は、設計に「短い」の決めが無いので入れていない
 import { setTimeout as delay } from "node:timers/promises";
@@ -30,6 +31,8 @@ export const POLL_WAIT_MS = 20_000;
 export const RETRY_BASE_MS = 1_000;
 export const RETRY_MAX_MS = 30_000;
 export const OLD_MESSAGE_MS = 10 * 60_000;   // これより古い発言は右腕に渡さない（D9b。設計に数が無いので札の 10 分と同じ）
+export const OLD_NOTE_DELAY_MS = 2_000;      // 捨てた古い発言の数をまとめて #右腕 に 1 行出すまでの待ち
+export const oldText = (n: number): string => `古い発言 ${n} 件は受けなかった（右腕か口が落ちていた間の発言）。要る物は書き直してください`;
 
 export const UNAVAILABLE_TEXT: Record<string, string> = {
   down: "右腕は今答えられない（落ちている・上がり直し中）。カードと進み具合はこのまま出ます。急ぐ時は CLI で",
@@ -111,6 +114,8 @@ export class HandLink {
   readonly #o: HandLinkOptions;
   readonly #ac = new AbortController();
   #stopped = false;
+  #oldDropped = 0;
+  #oldTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(o: HandLinkOptions) {
     this.#o = o;
@@ -123,6 +128,7 @@ export class HandLink {
   stop(): void {
     this.#stopped = true;
     this.#ac.abort();
+    if (this.#oldTimer) clearTimeout(this.#oldTimer);
   }
 
   // 発言の場所。受けない場所は null
@@ -148,9 +154,18 @@ export class HandLink {
     if (m.type !== undefined && m.type !== MessageType.Default && m.type !== MessageType.Reply) return;
     const place = this.#place(m.channel_id);
     if (!place) return;
+    // 時刻の無い・読めない発言も捨てる側に倒す。捨てた数は #右腕 に 1 回まとめて
     const at = m.timestamp === undefined ? NaN : Date.parse(m.timestamp);
-    if (Number.isFinite(at) && (this.#o.now ?? Date.now)() - at > OLD_MESSAGE_MS) {
-      log(`Discord の口: ${OLD_MESSAGE_MS / 60_000} 分より前の発言は右腕に渡さない（落ちていた間の発言）`);
+    if (!Number.isFinite(at) || (this.#o.now ?? Date.now)() - at > OLD_MESSAGE_MS) {
+      log(`Discord の口: ${OLD_MESSAGE_MS / 60_000} 分より前（か時刻の無い）発言は右腕に渡さない（落ちていた間の発言）`);
+      this.#oldDropped++;
+      this.#oldTimer ??= setTimeout(() => {
+        const n = this.#oldDropped;
+        this.#oldDropped = 0;
+        this.#oldTimer = null;
+        const hand = this.#o.places.hand;
+        if (!this.#stopped && hand !== null && n > 0) void this.#post(hand, { kind: "hand" }, oldText(n));
+      }, OLD_NOTE_DELAY_MS);
       return;
     }
     const text = messageText(m);

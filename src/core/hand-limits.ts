@@ -1,5 +1,5 @@
 // 右腕の回数の上限（docs/design/discord.md §2 の「回数の上限」・§6 の 3。D9b）。右腕の unit のメモリでなく Server の台帳（hand_uses）で数えるので、
-// 右腕の上げ直しで戻らない。超えたら 403 hand_limit（理由）と、上限の知らせ（notices の kind 'hand'）を窓ごとに 1 回（#右腕 と san inbox に出る）。
+// 右腕の上げ直しで戻らない。超えたら 403 hand_limit（理由）と、上限の知らせ（notices の kind 'hand'）を窓の長さに 1 回（#右腕 と san inbox に出る）。
 // - new: via=hand の起こす（A10）は 1 日 HAND_NEW_PER_DAY 件（設計 §2）
 // - send: via=hand の送る・続ける（A13・A15）は 1 時間 HAND_SEND_PER_HOUR 回（設計に数が無いので D9a の 1 時間 20 ターンと同じ桁）
 // - event: 出来事起点のターン（報告を右腕に配る数）は 1 時間 HAND_EVENT_PER_HOUR 回（設計 §2「右腕が自分から動くのは 1 時間に 12 回まで」）
@@ -40,13 +40,15 @@ export function handUse(ctx: Ctx, kind: HandUse): void {
   });
 }
 
-// 上限に当たった知らせ。窓ごとに 1 回（dedupe_key は窓の番号）。audit には毎回残す
+// 上限に当たった知らせ。直近の窓（windowMs）の中に同じ種類の知らせが在れば出さない（= 窓の長さに 1 回）。audit には毎回残す
 export function handLimitHit(ctx: Ctx, kind: HandUse, actor: Actor): void {
   const l = HAND_LIMITS[kind];
   const now = ctx.clock.now();
   ctx.tx(() => {
     audit(ctx, actor, "hand.limit", `hand:${kind}`, { max: l.max, window_ms: l.windowMs });
-    createNotice(ctx, { kind: "hand", dedupeKey: `hand:${kind}:${Math.floor(now / l.windowMs)}`, body: l.text });
+    const recent = ctx.db.prepare("SELECT 1 FROM notices WHERE server_id = ? AND kind = 'hand' AND dedupe_key LIKE ? AND created_at > ? LIMIT 1")
+      .get(ctx.serverId, `hand:${kind}:%`, now - l.windowMs);
+    if (!recent) createNotice(ctx, { kind: "hand", dedupeKey: `hand:${kind}:${now}`, body: l.text });
   });
 }
 

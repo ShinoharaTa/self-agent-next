@@ -253,7 +253,7 @@ systemctl --user stop self-agent-next-hand      # 止める（Claude を閉じ�
 - auto memory も止める（`autoMemoryEnabled:false`）。起きた Claude の道具の一覧（init の `tools`）が 8 つと 1 つでも違えば、右腕は起動をやめる（終了コード 2。上げ直さない）。組み込みの道具（Bash・Read・Edit など）・user と project の設定・CLAUDE.md・hooks・skill・plugin・ほかの MCP・claude.ai のコネクタは渡さない
 - 右腕は承認・答え・PIN・設定を持たない（Server も `via=hand` に 403）。起こす・送る・続けるはオーナーの発言のターンだけ（札。Server がオーナーの原文を添える）
 - 右腕が落ちている・枠が切れた・1 時間の上限（20 ターン）の時は、口が「右腕は今答えられない」を出す。カードと進み具合は右腕に頼らずに出る
-- 報告（D9b）: 右腕が起こした・送ったセッションのターンが終わる・誤りで止まる・カードで待つと、Server が右腕に報告を渡し、右腕の返事が `#右腕` に出る。右腕が落ちている間の報告は捨てる（数は `san status --json` の `hand.reports_dropped`）。右腕の起こす・送る・報告の回数は Server が数え、上限に当たると `#右腕` と `san inbox` に 1 行
-- 会話は `~/.local/share/self-agent-next/hand-conversation.json` に持ち、上げ直しても同じ会話で続く。新しい会話から始めたい時は、右腕を止めてこのファイルを消してから上げる
+- 報告（D9b）: 右腕が札で送ったターン（オーナーの札か続きの札）が終わる・誤りで止まると（カードの待ちは渡さない）、Server が右腕に報告を渡し、右腕の返事が `#右腕` に出る。右腕が落ちている間の報告は捨てる（数は `san status --json` の `hand.reports_dropped`）。右腕の起こす・送る・報告の回数は Server が数え、上限に当たると `#右腕` と `san inbox` に 1 行
+- 会話は `~/.local/share/self-agent-next/hand-conversation.json` に持ち、上げ直しても同じ会話で続く。新しい会話から始めたい時は、右腕を止めてこのファイルを消してから上げる。同じ会話を続けて 2 回引き継げなかった時は、古い id が `previous` に残る（戻すなら右腕を止めて `conversation_id` に書き戻す）
 - `san discord off` で口と一緒に止まる（Server が `via=hand` を全部 403 にし、unit を止める）。`san discord on` の後に上げる
 - 戻し方: `systemctl --user disable --now self-agent-next-hand` → `rm ~/.config/systemd/user/self-agent-next-hand.service` → `systemctl --user daemon-reload` → `rm -r ~/.local/share/self-agent-next/hand ~/.local/share/self-agent-next/hand-conversation.json`

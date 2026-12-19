@@ -388,31 +388,82 @@ test("kill で上がり直しても同じ会話（置き場の会話の id で r
   assert.equal(conv.id, first);
 });
 
-test("resume に失敗したら新しい会話で始め、#右腕 に 1 行（Server の決まった文）。置き場の id は新しい物に", async () => {
-  const a = await start();
-  const conv: Conv = { id: "99999999-aaaa-4bbb-8ccc-dddddddddddd" };   // もう無い会話
+test("resume は同じ id で続けて 2 回失敗した時だけ新しい会話にし、古い id を previous に残して #右腕 に 1 行。枠・サインイン・網の誤りは数えない", async () => {
+  const conv = { id: "99999999-aaaa-4bbb-8ccc-dddddddddddd" as string | null, previous: null as string | null };
+  const store = { load: () => conv.id, save: (id: string | null) => { conv.id = id; }, retire: (id: string) => { conv.previous = id; conv.id = null; } };
   const calls: Options[] = [];
-  const logs: string[] = [];
-  hand = await startHand({ env: a.env, server: serverAs(a, "hand"), query: convQuery({ known: new Map(), calls }), pollWaitMs: 200, retryBaseMs: 20, log: (l) => logs.push(l), conversation: memConv(conv) });
-  await until(async () => {
-    try {
-      await say(a, "やあ");
-      return true;
-    } catch (e) {
-      if (e instanceof ApiError && e.code === "hand_down") return false;
-      throw e;
+  const notes: string[] = [];
+  let failText = "";
+  const known = new Map<string, string[]>();
+  const base = convQuery({ known, calls });
+  // 知らない会話の resume は init の前に誤りで終わる。failText が在ればその文を返す
+  const q: QueryFn = (p) => {
+    if (p.options.resume !== undefined && !known.has(p.options.resume) && failText !== "") {
+      calls.push(p.options);
+      return (async function* (): AsyncGenerator<SDKMessage> {
+        for await (const _m of p.prompt) {
+          yield { type: "result", subtype: "error_during_execution", is_error: true, result: failText } as unknown as SDKMessage;
+          return;
+        }
+      })();
     }
-  }, "右腕が受け取りに来る");
-  const got: { to?: string; text?: string; reply_to: string }[] = [];
+    return base(p);
+  };
+  const agent = new HandAgent({ query: q, options: () => ({}), conversation: store, onNote: (n) => notes.push(n) });
+  failText = "You've hit your limit · resets 5pm";
+  assert.equal((await agent.ask("1")).ok, false);
+  assert.equal((await agent.ask("2")).ok, false);
+  assert.equal(conv.id, "99999999-aaaa-4bbb-8ccc-dddddddddddd", "枠切れは resume の失敗に数えない");
+  failText = "";
+  assert.deepEqual(await agent.ask("3"), { ok: false, reason: "down", detail: "resume_failed" });
+  assert.equal(conv.id, "99999999-aaaa-4bbb-8ccc-dddddddddddd", "1 回目では消さない");
+  assert.deepEqual(notes, []);
+  const a4 = await agent.ask("4");
+  assert.equal(a4.ok, true, "2 回目で新しい会話にして答える");
+  assert.deepEqual(notes, ["resume_failed"]);
+  assert.equal(conv.previous, "99999999-aaaa-4bbb-8ccc-dddddddddddd", "古い id は previous に残す");
+  assert.match(conv.id ?? "", /^0000000/);
+  assert.equal(calls.at(-1)!.resume, undefined);
+});
+
+test("resume の失敗の知らせは A39 で Server の決まった文として #右腕 宛てに出る", async () => {
+  const a = await start();
+  const conv: Conv = { id: "99999999-aaaa-4bbb-8ccc-dddddddddddd" };
+  await startWith(a, convQuery({ known: new Map(), calls: [] }), { conversation: memConv(conv) });
+  // 起動の試しが 1 回目の失敗。次の発言が 2 回目で、新しい会話で答える
+  await say(a, "やあ");
+  const got: { to?: string; text?: string }[] = [];
   await until(async () => {
     got.push(...await replies(a));
     return got.length >= 2;
   }, "返事と知らせ");
   assert.ok(got.some((r) => r.to === "hand" && r.text === "右腕: 前の会話を引き継げなかったので、新しい会話で始めた（前の話は覚えていない）"), JSON.stringify(got));
-  assert.ok(got.some((r) => r.to === undefined && r.text?.startsWith("前に聞いた")), "発言には新しい会話で答える");
-  assert.equal(calls[0]!.resume, "99999999-aaaa-4bbb-8ccc-dddddddddddd");
-  assert.equal(calls[1]!.resume, undefined);
-  assert.match(conv.id ?? "", /^0000000/);
+  assert.ok(got.some((r) => r.to === undefined && r.text?.startsWith("前に聞いた")));
+});
+
+test("報告（出来事起点）のターンは右腕の unit の 1 時間のターンの上限に数えない（オーナーの発言のターンだけ数える）", async () => {
+  const a = await start();
+  const p = await a.project("demo");
+  await startWith(a, fakeQuery({
+    turn: async (text) => {
+      if (text.includes("起こして")) {
+        const r = await handRef().tools.run("session_new", { project_id: p.id, text: "やって" });
+        assert.equal(r.isError, undefined, r.content[0]!.text);
+        return { text: "起こした" };
+      }
+      return { text: text.startsWith("[出来事=報告") ? "報告を見た" : "はい" };
+    },
+  }), { turnsPerHour: 2 });   // 起動の試しで 1
+  await say(a, "起こして");   // 2
+  const got: { text?: string; unavailable?: string; to?: string }[] = [];
+  await until(async () => {
+    got.push(...await replies(a));
+    return got.length >= 2;
+  }, "起こした返事と報告の返事");
+  assert.deepEqual(got.map((r) => r.text), ["起こした", "報告を見た"], "報告は上限に当たらない");
+  assert.equal(got[1]!.to, "hand");
+  await say(a, "3 つ目");
+  assert.deepEqual((await replies(a)).map((r) => r.unavailable), ["limit"], "オーナーの発言の 3 つ目は上限");
 });
 
 test("compaction の後は道具を閉じ、MCP が san の 8 つだけと確かめてから開け直す。違えば断る", async () => {
@@ -449,7 +500,7 @@ test("出来事起点のターンで続きを送れない時、道具は「続�
 });
 
 test("会話の id の置き場（ファイル）: 0600 で書き、壊れた・形の違う物は無いとみる。null で消す", async () => {
-  const { mkdtempSync, writeFileSync, statSync, existsSync, rmSync } = await import("node:fs");
+  const { mkdtempSync, writeFileSync, statSync, existsSync, rmSync, readFileSync } = await import("node:fs");
   const { join } = await import("node:path");
   const { tmpdir } = await import("node:os");
   const { conversationFile } = await import("../../src/hand/main.ts");
@@ -465,6 +516,13 @@ test("会話の id の置き場（ファイル）: 0600 で書き、壊れた・
     assert.equal(c.load(), null);
     writeFileSync(f, "{");
     assert.equal(c.load(), null);
+    c.save("22345678-aaaa-4bbb-8ccc-dddddddddddd");
+    c.retire!("22345678-aaaa-4bbb-8ccc-dddddddddddd");
+    assert.equal(c.load(), null);
+    assert.equal(JSON.parse(readFileSync(f, "utf8")).previous, "22345678-aaaa-4bbb-8ccc-dddddddddddd", "古い id は previous に残す");
+    c.save("32345678-aaaa-4bbb-8ccc-dddddddddddd");
+    assert.equal(JSON.parse(readFileSync(f, "utf8")).previous, "22345678-aaaa-4bbb-8ccc-dddddddddddd", "save は previous を残す");
+    rmSync(f);
     c.save(null);
     assert.equal(existsSync(f), false);
   } finally {

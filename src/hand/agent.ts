@@ -6,7 +6,8 @@
 // - init（発言ごとに来る）の tools が 8 つの道具と 1 つでも違えば、その query を閉じて断る（refused。main.ts が起動をやめる）。
 //   道具の層は init で確かめた後だけ開く（それまでの呼び出しは道具が断る）。道具の組は query ごとに新しく作り、札はターンの間だけ渡す
 // - 会話の続き（D9b）: init の session_id を置き場（conversation。main.ts のファイル）に持ち、上げ直し・落ちた後の次の発言で resume する。
-//   resume に失敗した（init の前に誤りの result で終わった・別の session_id で始まった）ら、置き場を消して新しい会話で始め、onNote で 1 行知らせる
+//   同じ id の resume が続けて RESUME_FAILS_MAX 回、init の前に誤りで終わったら（枠切れ・サインイン切れ・網の誤りと分かる文は数えない）、
+//   古い id を置き場の previous に残して新しい会話で始め、onNote で 1 行知らせる。別の session_id で始まった時も同じく previous に残して知らせる
 // - compaction（D9b）: 自動の compaction に任せる（日次の /compact は入れていない）。固定の追記は変えない。compact_boundary が来たら道具を閉じ、
 //   mcpServerStatus で MCP が san だけ・道具が 8 つだけと確かめてから開け直す（違えば断る）。次の発言の init でも今までどおり確かめる
 // - モデルは設計に無いので指定しない（サブスクの既定）。固定の追記（HAND_APPEND）は変えるとキャッシュが外れる
@@ -96,11 +97,19 @@ class Pushable implements AsyncIterable<SDKUserMessage> {
 export type HandQuery2 = HandQuery & { mcpServerStatus?(): Promise<{ name: string; status: string; tools?: { name: string }[] }[]> };
 type Live = {
   input: Pushable; q: HandQuery2; tools: HandTools | null; pending: PromiseWithResolvers<Answer> | null; dead: boolean; lastText: string;
-  resume: string | null; inited: boolean; resumeFailed: boolean;
+  resume: string | null; inited: boolean; resumeFailed: boolean; failText: string;
 };
 
+export const RESUME_FAILS_MAX = 2;   // 同じ id で続けてこの回数 resume に失敗したら新しい会話（PR #93 のレビュー）
+// resume の失敗に数えない誤り（枠切れ・サインイン切れ・網）
+const TRANSIENT = /rate.?limit|usage limit|hit your limit|resets|log ?in|sign ?in|auth|credential|oauth|token|network|ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|socket|overloaded|\b5\d\d\b/i;
+export function transientFailure(text: string): boolean {
+  return text !== "" && (USAGE_LIMIT_ERROR_PREFIXES.some((p) => text.startsWith(p)) || TRANSIENT.test(text));
+}
+
 // 会話の id の置き場（main.ts はファイル。テストはメモリ）
-export type Conversation = { load(): string | null; save(id: string | null): void };
+// save(id) は今の id を書く（previous はそのまま）。retire(id) は id を previous に移して今の id を空にする（手で戻せる）
+export type Conversation = { load(): string | null; save(id: string | null): void; retire?(id: string): void };
 export type HandNote = "resume_failed";
 
 // compaction の後の確かめ: MCP のサーバーが san だけで、道具が 8 つだけ（名前は mcpServerStatus の形 = 頭の mcp__san__ が無い）
@@ -149,6 +158,7 @@ export class HandAgent {
   }
 
   resumes = 0;  // resume で始めた回数（テスト・ログ）
+  #resumeFails: { id: string | null; n: number } = { id: null, n: 0 };
 
   #start(resume: string | null): Live {
     this.starts++;
@@ -157,7 +167,7 @@ export class HandAgent {
     const tools = this.#o.tools?.() ?? null;
     const options = this.#o.options(tools);
     const q = this.#query({ prompt: input, options: resume === null ? options : { ...options, resume } }) as HandQuery2;
-    const live: Live = { input, q, tools, pending: null, dead: false, lastText: "", resume, inited: false, resumeFailed: false };
+    const live: Live = { input, q, tools, pending: null, dead: false, lastText: "", resume, inited: false, resumeFailed: false, failText: "" };
     void this.#read(live);
     return live;
   }
@@ -192,6 +202,7 @@ export class HandAgent {
           const sid = typeof (m as { session_id?: unknown }).session_id === "string" ? (m as { session_id: string }).session_id : null;
           if (!live.inited && live.resume !== null && sid !== null && sid !== live.resume) {
             this.#o.log?.("右腕: 前の会話を引き継げず、新しい会話で始まった");
+            this.#retire(live.resume);
             this.#o.onNote?.("resume_failed");
           }
           live.inited = true;
@@ -209,8 +220,10 @@ export class HandAgent {
           const said = typeof result === "string" && result.trim() !== "" ? result : live.lastText;
           live.lastText = "";
           if (!live.inited && live.resume !== null) {
-            // resume した会話が無い（init の前に誤りで終わる。2026-12-19 に実物で見た形）→ 新しい会話でやり直す（ask が 1 回だけ）
+            // resume した会話が無い（init の前に誤りで終わる。2026-12-19 に実物で見た形）。続けて 2 回なら新しい会話（ask が決める）
             live.resumeFailed = true;
+            const errors = (m as { errors?: unknown }).errors;
+            live.failText = [said, ...(Array.isArray(errors) ? errors.map(String) : [])].join(" ");
             return this.#kill(live, { ok: false, reason: "down", detail: "resume_failed" });
           }
           if (m.is_error || m.subtype !== "success") {
@@ -222,7 +235,8 @@ export class HandAgent {
         }
       }
     } catch (e) {
-      this.#o.log?.(`右腕: Claude が落ちた（${e instanceof Error ? e.message : String(e)}）。次の発言で新しく始める`);
+      live.failText = e instanceof Error ? e.message : String(e);
+      this.#o.log?.(`右腕: Claude が落ちた（${live.failText}）。次の発言で会話を続けて始める`);
     }
     if (!live.dead) {
       if (!live.inited && live.resume !== null) live.resumeFailed = true;
@@ -249,25 +263,45 @@ export class HandAgent {
   // 発言を 1 つ流して result を待つ。直列（呼び手が前の答えを待ってから次を呼ぶ）。grant はそのターンだけ道具の組に渡す。
   // kind は発言の種類（owner = オーナーの発言・event = 出来事起点の報告。道具の層の断りの文を分ける）。
   // 生きた query が無ければ、置き場の会話の id で resume して始める。resume に失敗したら新しい会話で 1 回だけやり直す
-  async ask(text: string, grant: string | null = null, kind: "owner" | "event" = "owner"): Promise<Answer> {
+  async ask(text: string, grant: string | null = null, kind: "owner" | "event" = "owner", message: string | null = null): Promise<Answer> {
     if (this.#refused) return { ok: false, reason: "refused", detail: this.#refused };
     if (!this.#live || this.#live.dead) this.#live = this.#start(this.#o.conversation?.load() ?? null);
-    const a = await this.#once(this.#live, text, grant, kind);
-    if (!a.ok && this.#live.resumeFailed && !this.#refused) {
-      this.#o.log?.("右腕: 前の会話を引き継げなかったので、新しい会話で始める");
-      this.#o.conversation?.save(null);
-      this.#o.onNote?.("resume_failed");
-      this.#live = this.#start(null);
-      return this.#once(this.#live, text, grant, kind);
+    const live = this.#live;
+    const a = await this.#once(live, text, grant, kind, message);
+    if (a.ok || !live.resumeFailed || this.#refused || live.resume === null) {
+      if (live.inited) this.#resumeFails = { id: null, n: 0 };
+      return a;
     }
-    return a;
+    if (transientFailure(live.failText)) {
+      this.#o.log?.("右腕: 会話を続けられなかった（枠・サインイン・網の誤り）。会話はそのまま、次の発言で続ける");
+      return a;
+    }
+    const id = live.resume;
+    this.#resumeFails = { id, n: this.#resumeFails.id === id ? this.#resumeFails.n + 1 : 1 };
+    if (this.#resumeFails.n < RESUME_FAILS_MAX) {
+      this.#o.log?.("右腕: 前の会話を続けられなかった。次の発言でもう一度続ける");
+      return a;
+    }
+    this.#o.log?.("右腕: 前の会話を続けて引き継げなかったので、新しい会話で始める（前の id は置き場の previous に残す）");
+    this.#resumeFails = { id: null, n: 0 };
+    this.#retire(id);
+    this.#o.onNote?.("resume_failed");
+    this.#live = this.#start(null);
+    return this.#once(this.#live, text, grant, kind, message);
   }
 
-  async #once(live: Live, text: string, grant: string | null, kind: "owner" | "event"): Promise<Answer> {
+  #retire(id: string): void {
+    const c = this.#o.conversation;
+    if (!c) return;
+    if (c.retire) c.retire(id);
+    else c.save(null);
+  }
+
+  async #once(live: Live, text: string, grant: string | null, kind: "owner" | "event", message: string | null): Promise<Answer> {
     if (live.pending) throw new Error("右腕は 1 つずつしか答えない");
     const p = Promise.withResolvers<Answer>();
     live.pending = p;
-    live.tools?.beginTurn(grant, kind);
+    live.tools?.beginTurn(grant, kind, message);
     live.input.push({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null } as SDKUserMessage);
     const ms = this.#o.turnTimeoutMs ?? TURN_TIMEOUT_MS;
     const timer = setTimeout(() => {
