@@ -14,7 +14,7 @@ export type TurnSpec = {
   env: Record<string, string>;     // Server が足す印（SAN_TURN）
   unit: string;                    // 入れ物の名前（§8）
   judge: (tool: string, input: Record<string, unknown>) => "ask" | "pass";  // san の判定。ask の物は、基盤の側の設定で通る物でも必ず permission_request にする（§5.5 の 8）
-  card?: (tool: string, input: Record<string, unknown>) => boolean;          // カードに残す 4 種（危険の印・self・remote_destroy・secret）に当たるか。オートモードで使う（discord.md §3.2）。無ければ judge の ask をカードにする
+  card?: (tool: string, input: Record<string, unknown>) => boolean;          // カードに残す 5 種（危険の印・self・remote_destroy・secret・guard）に当たるか。オートモードで使う（discord.md §3.2）。無ければ judge の ask をカードにする
 };
 // オートモードで canUseTool に来た物の理由（discord.md §3.5）。reasonType は基盤の decisionReasonType（hook・classifier など。無ければ ""）。
 // unchecked は分類器が見ていない（autoModeUnchecked）。在る permission_request は、san の判定が通すでも必ずカードにする

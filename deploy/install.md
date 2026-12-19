@@ -39,6 +39,7 @@ chmod 600 ~/.config/self-agent-next/config.json
 - `owner_login` が空だと、ブラウザからは全部 403（ソケットの CLI は通る）
 - `public_origin` は 5 の `tailscale serve` の URL と同じにする（Host と Origin の検査に使う。違うと全部 403 `bad_host`）
 - 承認の形は `claude.permission_mode`（既定 `"auto"`。`docs/design/discord.md` §3.5）。`"auto"` は Claude のオートモードで、カードになるのは危険の印・`self`・`remote_destroy`・`secret` と、分類器が止め続けた物・質問だけ。**退き方**（オートモードが使えない・ターンが「オートモードで起きなかった」で失敗する時）: 設定に `"claude": { "permission_mode": "cards" }` を足し（`claude` が在ればその中に足す）、`systemctl --user restart self-agent-next` で上げ直す。今の判定のまま全部カードに戻る。走っているターンには効かない
+- **上げ直す前に確かめる**: `"auto"` では、user（`~/.claude/settings.json`）・プロジェクトの `settings.json` の `permissions.allow` に当たる呼び出しが、分類器もカードも通らずに走りうる。`permissions.allow` を見て、push・マージ・削除・秘密の置き場などの許しを外しておく（`docs/design/discord.md` §3.5）
 - 知らせを Discord に送るなら `"webhook_url": "<Discord の Webhook の URL>"` を足す（ログには出ない）
 
 ## 2. `san`（CLI）を入れる

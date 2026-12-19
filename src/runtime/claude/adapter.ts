@@ -9,7 +9,7 @@
 //   permission_request にする（user・プロジェクトの設定の allow や skill の allowed-tools に当たる物でも。§5.5 の 8。m0-results.md「#18 の最初の確認」「#50 の 2」）。
 //   pass の物は何も返さない（Claude 側の deny を allow で上書きしない）。canUseTool に来たら、その判定の結果で allow する（判定し直さない）
 // - 承認の形は設定の claude.permission_mode（docs/design/discord.md §3.5）。"cards" は上のとおり（permissionMode:"default"）。
-//   "auto" は Claude のオートモード（permissionMode:"auto"）: PreToolUse はカードに残す 4 種（TurnSpec.card）と質問だけ ask、ほかは何も返さず分類器に任せる。
+//   "auto" は Claude のオートモード（permissionMode:"auto"）: PreToolUse はカードに残す 5 種（TurnSpec.card）と質問だけ ask、ほかは何も返さず分類器に任せる。
 //   canUseTool に来た物は全部カード（覚えで通さない。分類器が止め続けた物は 1 ターン 5 枚まで、6 枚目でターンを止める）。
 //   init.permissionMode が auto でなければ、道具を走らせずにターンを止める。分類器などが断った物は auto_denied の Event にする。
 //   flag 層の autoMode.hard_deny に固定の文（HARD_DENY）を入れ、askWhenAutoModeCannotCheck で分類器が見ていない物もカードにする
@@ -58,7 +58,7 @@ export const HARD_DENY: readonly string[] = [
   "Writing the value of a credential, key or token to an external destination, to a file or into a commit message.",
 ];
 export const AUTO_CARD_MAX = 5;          // 1 ターンの「分類器が止め続けた」カードの上限（§3.5）
-export const AUTO_CARD_TOTAL_MAX = 20;   // 1 ターンのカード（4 種 + 分類器の理由など、承認のカードの全部）の上限（§3.5。カードの嵐を止める）
+export const AUTO_CARD_TOTAL_MAX = 20;   // 1 ターンのカード（5 種 + 分類器の理由など、承認のカードの全部）の上限（§3.5。カードの嵐を止める）
 export const NOT_AUTO_TEXT = "オートモードで起きなかった";
 export const MODE_CHANGED_TEXT = "途中でオートモードから外れた";
 export const CARD_LIMIT_TEXT = `分類器が止め続けたカードが 1 ターン ${AUTO_CARD_MAX} 枚を超えた`;
@@ -353,7 +353,7 @@ export class ClaudeRuntime implements Runtime {
       }
       return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "self-agent-next の判定で訊く" } };
     };
-    // オートモード（discord.md §3.1）: カードに残す 4 種と質問だけ ask。ほかは何も返さず分類器へ（allow は分類器を飛ばすので返さない）。
+    // オートモード（discord.md §3.1）: カードに残す 5 種と質問だけ ask。ほかは何も返さず分類器へ（allow は分類器を飛ばすので返さない）。
     // init で auto と確かめる前・止めた後は断る。判定が投げたらカードにする
     const autoPreToolUse = (tool: string, toolInput: Record<string, unknown>, id: string | undefined) => {
       if (t.stop || !t.modeOk) {

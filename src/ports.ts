@@ -10,7 +10,7 @@ export type Policy = { edit_in_cwd?: boolean; bash_allow?: string[]; tools_allow
 export type Ask = { turnId: string; sessionId: string; cwd: string; policy: Policy; requestId: string; kind: "permission" | "question"; tool: string; input: Record<string, unknown>; title?: string; auto?: AutoAsk };   // auto が在れば判定が通すでも行を作る（discord.md §3.5）
 export interface Gate {                         // 実装は approvals/gate.ts（#20）。core のテストでは「全部 deny」の偽
   judge(cwd: string, policy: Policy, tool: string, input: Record<string, unknown>): "ask" | "pass";   // §5.1 の判定（ask と同じ）。core が TurnSpec.judge に束ねて渡す（§5.5 の 8）
-  card?(cwd: string, policy: Policy, tool: string, input: Record<string, unknown>): boolean;   // カードに残す 4 種に当たるか（discord.md §3.2）。core が TurnSpec.card に束ねる
+  card?(cwd: string, policy: Policy, tool: string, input: Record<string, unknown>): boolean;   // カードに残す 5 種に当たるか（discord.md §3.2）。core が TurnSpec.card に束ねる
   ask(req: Ask): { pending: boolean; answer: Promise<Answer> };                  // pending=false は行を作らずに通した。answer は必ず 1 回だけ解決する
   endTurn(turnId: string): void;                                                 // 残った pending を cancelled にし、answer を deny で解決する
 }

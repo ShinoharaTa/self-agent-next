@@ -18,10 +18,11 @@ import { judge, type MustRule, type RuleEnv, type Verdict } from "./rules.ts";
 export const EXPIRED_TEXT = "時間切れで拒否";
 export const ENDED_TEXT = "ターンが終わった";
 export const DENIED_TEXT = "オーナーが拒否";
-// オートモードでカードに残す型（discord.md §3.2。危険の印は Verdict.danger で見る）。ほかの型は分類器に任せる
-export const CARD_KINDS: readonly MustRule[] = ["self", "remote_destroy", "secret"];
+// オートモードでカードに残す型（discord.md §3.2。危険の印は Verdict.danger で見る）。ほかの型は分類器に任せる。
+// guard（後で自動で実行・適用される置き場への書き込み）はオーナーの決定（2026-12-19「カードにする」）で足した
+export const CARD_KINDS: readonly MustRule[] = ["self", "remote_destroy", "secret", "guard"];
 
-// カードに残す 4 種（危険の印・self・remote_destroy・secret）のどれかに当たるか。
+// カードに残す 5 種（危険の印・self・remote_destroy・secret・guard）のどれかに当たるか。
 export function keepsCard(v: Verdict): boolean {
   return v.danger || v.kinds.some((k) => CARD_KINDS.includes(k));
 }
@@ -154,7 +155,7 @@ export class ApprovalGate implements Gate {
     return this.#verdict(cwd, policy, tool, input).ask ? "ask" : "pass";
   }
 
-  // オートモードの PreToolUse で使う（discord.md §3.1）。カードに残す 4 種だけ true。core が TurnSpec.card に束ねる。
+  // オートモードの PreToolUse で使う（discord.md §3.1）。カードに残す 5 種だけ true。core が TurnSpec.card に束ねる。
   card(cwd: string, policy: Policy, tool: string, input: Record<string, unknown>): boolean {
     return keepsCard(this.#verdict(cwd, policy, tool, input));
   }

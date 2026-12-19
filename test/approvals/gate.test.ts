@@ -420,6 +420,10 @@ test("D5b: TurnSpec.card は Gate.card（カードに残す 4 種だけ true）�
   assert.equal(card("Bash", { command: "gh release delete v1 --yes" }), true);           // remote_destroy
   assert.equal(card("Read", { file_path: join(g.project.path, ".env") }), true);         // secret
   assert.equal(card("mcp__x__delete_item", { id: "1" }), true);                          // remote_destroy（MCP の語）
+  assert.equal(card("Write", { file_path: join(g.project.path, ".git", "hooks", "pre-commit"), content: "x" }), true);   // guard（2026-12-19 の決定）
+  assert.equal(card("Edit", { file_path: join(g.project.path, ".claude", "settings.json"), old_string: "a", new_string: "b" }), true);
+  assert.equal(card("Bash", { command: "echo x > .git/hooks/pre-commit" }), true);
+  assert.equal(card("Bash", { command: "cp x .git/hooks/" }), true);
   assert.equal(card("Bash", { command: "git push" }), false);                            // vcs は分類器
   assert.equal(card("Bash", { command: "gh pr merge 1" }), false);
   assert.equal(card("Write", { file_path: "/tmp/elsewhere/x.txt", content: "x" }), false);   // outside は分類器
