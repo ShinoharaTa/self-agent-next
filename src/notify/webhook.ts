@@ -10,7 +10,7 @@ export const CONTENT_MAX = 200;
 export const SEND_TIMEOUT_MS = 5_000;   // 設計に再試行の定めが無いので、1 回だけ・5 秒で諦める
 
 const LABEL: Record<NoticeKind, string> = {
-  approval: "承認待ち", question: "質問", failed: "失敗", interrupted: "中断", done: "完了", signin_expiry: "サインインの期限", pin: "PIN",
+  approval: "承認待ち", question: "質問", failed: "失敗", interrupted: "中断", done: "完了", signin_expiry: "サインインの期限", pin: "PIN", hand: "右腕の上限",
 };
 
 export type WebhookDeps = {

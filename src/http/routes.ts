@@ -11,7 +11,8 @@ import type { Config } from "../config.ts";
 import { audit, type Actor } from "../core/audit.ts";
 import { discordEnabled, setDiscordEnabled } from "../core/discord-flag.ts";
 import { checkPin, clearPin, PIN_MAX, pinState, pinStatus, setPin, unlockPin } from "../core/pin.ts";
-import { checkGrant, cleanText, consumeGrant, endGrant, GRANT_TEXT_MAX, issueGrant, relayGrant, withOriginal } from "../core/grants.ts";
+import { checkGrant, cleanText, consumeGrant, endGrant, followUsed, GRANT_TEXT_MAX, issueGrant, relayGrant, withOriginal } from "../core/grants.ts";
+import { checkHandLimit, handUse } from "../core/hand-limits.ts";
 import { parseDigest, type Digest } from "../core/digest.ts";
 import { ackNotice, type NoticeRow } from "../core/notices.ts";
 import { addProject, type Display, type Places, type Sessions } from "../core/sessions.ts";
@@ -96,7 +97,12 @@ const CONTROL = /[\u0000-\u001f\u007f]/;   // NUL・改行を含む制御文字
 const DISCORD_ID = /^[0-9]{1,20}$/;          // Discord の id（snowflake）
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const GRANT_HEX = /^[0-9a-f]{32}$/;
-export const HAND_TITLE_HEAD = "右腕: ";   // 右腕が起こしたセッションの題の頭（D9a。題に Server の印らしい文を作らせない）
+export const HAND_TITLE_HEAD = "右腕: ";
+// 右腕の 1 行の知らせ（A39。D9b）。右腕は鍵だけを送り、文は Server が持つ
+export const HAND_NOTES = {
+  resume_failed: "右腕: 前の会話を引き継げなかったので、新しい会話で始めた（前の話は覚えていない）",
+} as const;
+export type HandNote = keyof typeof HAND_NOTES;   // 右腕が起こしたセッションの題の頭（D9a。題に Server の印らしい文を作らせない）
 
 // ---- 本文の検査 ----
 
@@ -287,6 +293,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
           peer_check: d.peerCheck(),   // 要求元の見分けの起動時の自己診断（#50。Linux 以外は skipped）
           discord: { enabled: discordEnabled(ctx), owner_set: d.config.discord.owner_user_id !== "", ...(req.via === "cli" ? { pin: pinState(ctx) } : {}) },   // 値は出さない。pin（unset / set / locked。D8）はソケットの普通のシェル（via=cli）にだけ
           permission_mode: d.config.claude.permission_mode,   // 承認の形（auto / cards。docs/design/discord.md §3.5）
+          hand: { alive: d.relay.alive(), reports_dropped: d.relay.dropped },   // 右腕が受け取りに来ているか・渡さずに捨てた報告の数（D9b。起動から）
           counts: {
             inbox: count("SELECT COUNT(*) AS n FROM notices WHERE server_id = ? AND handled_at IS NULL"),
             running: count("SELECT COUNT(*) AS n FROM sessions WHERE server_id = ? AND status IN ('running', 'waiting_approval')"),
@@ -391,6 +398,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
         let text = optStr(req.body, "text");
         // 右腕は札が要る。本文が在れば、Server が札からオーナーの原文を引いて添える（discord.md §2.1）
         const g = req.via === "hand" ? checkGrant(ctx, req.body.grant, project(projectId).id, "new", actorOf(req)) : undefined;
+        if (g) checkHandLimit(ctx, "new", actorOf(req));   // 起こすのは 1 日 20 件（Server の台帳で数える。D9b）
         if (g && text !== undefined && text.trim() !== "") {
           title ??= text.split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 40) || undefined;   // 題は右腕の文から（添えた原文の見出しにしない）
           text = withOriginal(g.text, text);
@@ -406,7 +414,10 @@ export function buildRoutes(d: RouteDeps): Route[] {
           projectId, ...(title === undefined ? {} : { title }), model: model ?? null, effort: (effort ?? null) as Effort | null,
           ...(text === undefined ? {} : { text }),
         }, actorOf(req));
-        if (g) consumeGrant(ctx, g, r.session.id, "new", actorOf(req));
+        if (g) {
+          consumeGrant(ctx, g, r.session.id, r.turn?.id ?? null, "new", actorOf(req));
+          handUse(ctx, "new");
+        }
         return ok({ session: r.session, ...(r.turn ? { turn: turnView(r.turn) } : {}) });
       },
     },
@@ -456,8 +467,10 @@ export function buildRoutes(d: RouteDeps): Route[] {
         const text = reqStr(req.body, "text");
         if (req.via !== "hand") return ok({ turn: turnView(core.send(id!, text, actorOf(req))) });
         const g = checkGrant(ctx, req.body.grant, session(id!).project_id, "send", actorOf(req));
+        checkHandLimit(ctx, "send", actorOf(req));   // 送るは 1 時間 20 回（Server の台帳で数える。D9b）
         const turn = core.send(id!, withOriginal(g.text, text), actorOf(req));
-        consumeGrant(ctx, g, id!, "send", actorOf(req));
+        consumeGrant(ctx, g, id!, turn.id, "send", actorOf(req));
+        handUse(ctx, "send");
         return ok({ turn: turnView(turn) });
       },
     },
@@ -477,8 +490,10 @@ export function buildRoutes(d: RouteDeps): Route[] {
         if (req.via !== "hand") return ok({ turn: turnView(core.continue(id!, actorOf(req))) });
         // 続けるは本文が無い（resume の決まった文か元の prompt）ので、原文は添えない。札は検べて 1 回使う
         const g = checkGrant(ctx, req.body.grant, session(id!).project_id, "continue", actorOf(req));
+        checkHandLimit(ctx, "send", actorOf(req));   // 続けるも送りに数える（D9b）
         const turn = core.continue(id!, actorOf(req));
-        consumeGrant(ctx, g, id!, "continue", actorOf(req));
+        consumeGrant(ctx, g, id!, turn.id, "continue", actorOf(req));
+        handUse(ctx, "send");
         return ok({ turn: turnView(turn) });
       },
     },
@@ -670,7 +685,22 @@ export function buildRoutes(d: RouteDeps): Route[] {
         const unavailable = req.body.unavailable;
         if (unavailable !== undefined && !UNAVAILABLE.includes(unavailable as Unavailable)) bad(`unavailable は ${UNAVAILABLE.join("・")}`);
         if ((text === undefined || text.trim() === "") === (unavailable === undefined)) bad("text か unavailable のどちらか 1 つ");
-        d.relay.reply({ replyTo, ...(text === undefined ? {} : { text }), ...(unavailable === undefined ? {} : { unavailable: unavailable as Unavailable }) });
+        // 出来事起点の報告の返事は、鳴らすかを Server が決める（D9b。hand-reports.ts の mention）: 続きを送らなかった終わりの報告・誤りは鳴らす
+        const ev = d.relay.eventOf(replyTo);
+        const mention = ev ? ev.mention === "always" || (ev.mention === "unless_follow" && !(ev.grant !== null && followUsed(ctx, ev.grant))) : undefined;
+        d.relay.reply({ replyTo, ...(text === undefined ? {} : { text }), ...(unavailable === undefined ? {} : { unavailable: unavailable as Unavailable }), ...(mention === undefined ? {} : { mention }) });
+        return noContent;
+      },
+    },
+    {
+      // 右腕の 1 行の知らせ（D9b。会話を引き継げなかった時など）。文は Server の決まった物だけ（右腕の文は渡せない）。#右腕 に出る
+      id: "A39", method: "POST", path: /^\/api\/hand\/notes$/, level: 2, only: "socket", hand: "only",
+      handle: (req) => {
+        keys(req.body, ["note"]);
+        const note = reqStr(req.body, "note");
+        if (!Object.hasOwn(HAND_NOTES, note)) bad(`note は ${Object.keys(HAND_NOTES).join("・")}`);
+        audit(ctx, actorOf(req), "hand.note", "hand", { note });
+        d.relay.note(HAND_NOTES[note as HandNote]);
         return noContent;
       },
     },

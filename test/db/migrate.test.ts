@@ -11,7 +11,7 @@ import { newId } from "../../src/lib/id.ts";
 import { makeTmpDir, openTmpDb, type TmpDir } from "../helpers/tmp-db.ts";
 
 const TABLES = [
-  "approvals", "audit", "devices", "grant_uses", "grants", "lines", "notices", "projects",
+  "approvals", "audit", "devices", "grant_uses", "grants", "hand_uses", "lines", "notices", "projects",
   "quotas", "schema_migrations", "servers", "sessions", "turns",
 ];
 
@@ -323,5 +323,26 @@ test("005-pin: 版 4 の台帳を上げると、servers に PIN の列（未設�
     { pin_hash: null, pin_salt: null, pin_params: null, pin_set_at: null, pin_fails: 0, pin_locked_at: null });
   assert.ok(db.prepare("SELECT name FROM pragma_table_info('approvals')").all().some((r) => r.name === "pin_fails"));
   assert.throws(() => db.prepare("UPDATE servers SET pin_fails = -1").run(), /CHECK constraint failed/);
+  db.close();
+});
+
+test("006-reports: 版 5 の台帳を上げると、grant_uses に turn_id・hand_uses の表・notices の kind に hand が足される（前の行は残る）", () => {
+  const d = tmp();
+  const dir = join(d.dir, "upto5");
+  mkdirSync(dir, { recursive: true });
+  for (const m of listMigrations().filter((x) => x.version <= 5)) copyFileSync(m.file, join(dir, basename(m.file)));
+  const v5 = openLedger(d.ledger, { dir });
+  const sv = seedServer(v5);
+  v5.prepare("INSERT INTO notices (id, server_id, kind, dedupe_key, body, created_at) VALUES ('n1', ?, 'pin', 'k1', '前の知らせ', 1)").run(sv);
+  assert.throws(() => v5.prepare("INSERT INTO notices (id, server_id, kind, dedupe_key, body, created_at) VALUES ('n2', ?, 'hand', 'k2', 'x', 1)").run(sv), /CHECK constraint failed/);
+  v5.close();
+  const db = openLedger(d.ledger);
+  assert.ok(currentVersion(db) >= 6);
+  assert.deepEqual(db.prepare("SELECT id, kind FROM notices").all().map((r) => ({ ...r })), [{ id: "n1", kind: "pin" }]);
+  db.prepare("INSERT INTO notices (id, server_id, kind, dedupe_key, body, created_at) VALUES ('n2', ?, 'hand', 'k2', 'x', 1)").run(sv);
+  assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'notices_open'").get());
+  assert.ok(db.prepare("SELECT name FROM pragma_table_info('grant_uses')").all().some((r) => r.name === "turn_id"));
+  db.prepare("INSERT INTO hand_uses (server_id, kind, at) VALUES (?, 'event', 1)").run(sv);
+  assert.throws(() => db.prepare("INSERT INTO hand_uses (server_id, kind, at) VALUES (?, 'approve', 1)").run(sv), /CHECK constraint failed/);
   db.close();
 });

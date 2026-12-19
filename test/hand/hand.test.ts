@@ -166,8 +166,8 @@ test("オーナーの発言 → 札 → 右腕が起こす。原文は Server �
   let seen = "";
   await startWith(a, fakeQuery({
     turn: async (text) => {
+      if (!text.includes("ls して")) return { text: "はい" };   // 起動の試し・後の報告（D9b）
       seen = text;
-      if (!text.includes("ls して")) return { text: "はい" };
       const list = await handRef().tools.run("project_list", {});
       assert.match(list.content[0]!.text, new RegExp(`^<san-report tool=project_list kind=data>\\n${REPORT_NOTE}\\n`));
       assert.ok(!list.content[0]!.text.includes(p.path), "プロジェクトのパスは右腕に渡さない");
@@ -327,3 +327,147 @@ test("道具の組は query ごとに新しく、ターンの番号を照らす�
   assert.match(after.content[0]!.text, /このターンの道具でない/);
 });
 
+
+// ---- D9b: 会話の引き継ぎ（resume）・compaction・出来事起点のターン ----
+
+type Conv = { id: string | null };
+const memConv = (c: Conv) => ({ load: () => c.id, save: (id: string | null) => { c.id = id; } });
+
+// 会話を覚える偽の Claude: query の resume が知っている会話なら続き、知らなければ init の前に誤りの result で終わる（実物で見た形）。
+// 返事は「その会話で前に聞いた発言」。compact が真のターンは compaction の印の後に道具を呼ぶ。status は mcpServerStatus の答え
+function convQuery(o: { known: Map<string, string[]>; calls: Options[]; compact?: (text: string) => boolean; status?: () => unknown; onTool?: () => Promise<unknown> }): QueryFn {
+  let seq = 0;
+  return ({ prompt, options }) => {
+    o.calls.push(options);
+    const gen = (async function* (): AsyncGenerator<SDKMessage> {
+      const resume = options.resume;
+      if (resume !== undefined && !o.known.has(resume)) {
+        for await (const _m of prompt as AsyncIterable<SDKUserMessage>) {
+          yield { type: "result", subtype: "error_during_execution", is_error: true } as unknown as SDKMessage;
+          return;
+        }
+      }
+      const sid = resume ?? `0000000${seq++}-aaaa-4bbb-8ccc-dddddddddddd`;
+      if (!o.known.has(sid)) o.known.set(sid, []);
+      const said = o.known.get(sid)!;
+      for await (const m of prompt as AsyncIterable<SDKUserMessage>) {
+        const text = typeof m.message.content === "string" ? m.message.content : "";
+        yield { type: "system", subtype: "init", session_id: sid, tools: [...HAND_TOOLS_FULL], mcp_servers: [{ name: "san", status: "connected" }], permissionMode: "dontAsk" } as unknown as SDKMessage;
+        let out = `前に聞いた: ${said.join(" / ")}`;
+        if (o.compact?.(text)) {
+          yield { type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "auto", pre_tokens: 1 } } as unknown as SDKMessage;
+          await new Promise((r) => setTimeout(r, 20));
+          out = JSON.stringify(await o.onTool?.());
+        }
+        said.push(text.split("\n").at(-1)!);
+        yield { type: "result", subtype: "success", is_error: false, result: out } as unknown as SDKMessage;
+      }
+    })();
+    return Object.assign(gen, { mcpServerStatus: async () => o.status?.() ?? [{ name: "san", status: "connected", tools: HAND_TOOL_NAMES.map((name) => ({ name })) }] });
+  };
+}
+
+test("kill で上がり直しても同じ会話（置き場の会話の id で resume）。前の話を覚えている", async () => {
+  const a = await start();
+  const conv: Conv = { id: null };
+  const known = new Map<string, string[]>();
+  const calls: Options[] = [];
+  const h = await startWith(a, convQuery({ known, calls }), { conversation: memConv(conv) });
+  assert.match(conv.id ?? "", /^0000000/, "init の session_id を置き場に持つ");
+  await say(a, "好きな色は青");
+  await replies(a);
+  h.stop();
+  assert.equal(await h.done, EXIT.stopped);
+  hand = undefined;
+  const first = conv.id;
+  await startWith(a, convQuery({ known, calls }), { conversation: memConv(conv) });
+  await say(a, "好きな色は？");
+  const [r] = await replies(a);
+  assert.equal(calls.at(-1)!.resume, first, "上げ直しは resume");
+  assert.match(r!.text!, /好きな色は青/, "前の話を覚えている");
+  assert.equal(conv.id, first);
+});
+
+test("resume に失敗したら新しい会話で始め、#右腕 に 1 行（Server の決まった文）。置き場の id は新しい物に", async () => {
+  const a = await start();
+  const conv: Conv = { id: "99999999-aaaa-4bbb-8ccc-dddddddddddd" };   // もう無い会話
+  const calls: Options[] = [];
+  const logs: string[] = [];
+  hand = await startHand({ env: a.env, server: serverAs(a, "hand"), query: convQuery({ known: new Map(), calls }), pollWaitMs: 200, retryBaseMs: 20, log: (l) => logs.push(l), conversation: memConv(conv) });
+  await until(async () => {
+    try {
+      await say(a, "やあ");
+      return true;
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "hand_down") return false;
+      throw e;
+    }
+  }, "右腕が受け取りに来る");
+  const got: { to?: string; text?: string; reply_to: string }[] = [];
+  await until(async () => {
+    got.push(...await replies(a));
+    return got.length >= 2;
+  }, "返事と知らせ");
+  assert.ok(got.some((r) => r.to === "hand" && r.text === "右腕: 前の会話を引き継げなかったので、新しい会話で始めた（前の話は覚えていない）"), JSON.stringify(got));
+  assert.ok(got.some((r) => r.to === undefined && r.text?.startsWith("前に聞いた")), "発言には新しい会話で答える");
+  assert.equal(calls[0]!.resume, "99999999-aaaa-4bbb-8ccc-dddddddddddd");
+  assert.equal(calls[1]!.resume, undefined);
+  assert.match(conv.id ?? "", /^0000000/);
+});
+
+test("compaction の後は道具を閉じ、MCP が san の 8 つだけと確かめてから開け直す。違えば断る", async () => {
+  const a = await start();
+  const calls: Options[] = [];
+  let status: unknown = undefined;
+  const q = convQuery({
+    known: new Map(), calls, compact: (t) => t.includes("要約"), status: () => status,
+    onTool: async () => (await handRef().tools.run("project_list", {})).isError ?? false,
+  });
+  await startWith(a, q, { conversation: memConv({ id: null }) });
+  await say(a, "要約して 1");
+  assert.equal((await replies(a))[0]!.text, "false", "確かめた後は道具が使える");
+  status = [{ name: "san", status: "connected", tools: [...HAND_TOOL_NAMES, "extra"].map((name) => ({ name })) }];
+  await say(a, "要約して 2");
+  assert.deepEqual((await replies(a)).map((r) => r.unavailable), ["down"], "違えば断る（右腕は止まる）");
+  assert.equal(await handRef().done, EXIT.fatal);
+  hand = undefined;
+});
+
+test("出来事起点のターンで続きを送れない時、道具は「続きは送れない。オーナーに報告して」と返す", async () => {
+  const a = await start();
+  const p = await a.project("demo");
+  const s = (await a.call("POST", "/api/sessions", { via: "socket", body: { project_id: p.id, text: "やって" } })).json.session.id as string;
+  await until(async () => (await a.call("GET", `/api/sessions/${s}`, { via: "socket" })).json.session.status === "idle", "idle");
+  const tools = new HandTools({ server: serverAs(a, "hand") });
+  tools.setArmed(true);
+  tools.beginTurn(null, "event");
+  for (const [n, args] of [["session_new", { project_id: p.id, text: "x" }], ["session_send", { session_id: s, text: "x" }], ["session_continue", { session_id: s }]] as const) {
+    const r = await tools.run(n, args);
+    assert.equal(r.isError, true, n);
+    assert.match(r.content[0]!.text, /^続きは送れない。オーナーに報告して（Server: grant_required）$/, n);
+  }
+});
+
+test("会話の id の置き場（ファイル）: 0600 で書き、壊れた・形の違う物は無いとみる。null で消す", async () => {
+  const { mkdtempSync, writeFileSync, statSync, existsSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { conversationFile } = await import("../../src/hand/main.ts");
+  const dir = mkdtempSync(join(tmpdir(), "san-conv-"));
+  try {
+    const f = join(dir, "c.json");
+    const c = conversationFile(f);
+    assert.equal(c.load(), null);
+    c.save("12345678-aaaa-4bbb-8ccc-dddddddddddd");
+    assert.equal(c.load(), "12345678-aaaa-4bbb-8ccc-dddddddddddd");
+    assert.equal(statSync(f).mode & 0o777, 0o600);
+    writeFileSync(f, JSON.stringify({ conversation_id: "../x; rm -rf" }));
+    assert.equal(c.load(), null);
+    writeFileSync(f, "{");
+    assert.equal(c.load(), null);
+    c.save(null);
+    assert.equal(existsSync(f), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

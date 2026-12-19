@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { FOLLOW_MAX_AGE_MS, FOLLOW_TTL_MS, GRANT_TTL_MS, issueFollow, withOriginal } from "../../src/core/grants.ts";
+import { lastTurn, type Ctx } from "../../src/core/store.ts";
 import { boot, type Running } from "../../src/main.ts";
 import type { PeerOrigin } from "../../src/os/peer.ts";
 import { FakeRuntime } from "../../src/runtime/fake.ts";
@@ -296,9 +297,9 @@ test("続きの札（D9b が出す）: 札で送ったセッションの報告�
   assert.equal((await as(s, HAND, "POST", "/api/grants/end", { body: { grant: g } })).status, 204);
   refused(await handSend(s, g, sa), "grant_ended");
   // 札で送っていないセッションの報告からは出ない
-  assert.equal(issueFollow(ctx, sb, { via: "system" }), null);
-  assert.equal(issueFollow(ctx, "snone", { via: "system" }), null);
-  const f = issueFollow(ctx, sa, { via: "system" })!;
+  assert.equal(followOf(ctx, sb), null);
+  assert.equal(followOf(ctx, "snone"), null);
+  const f = followOf(ctx, sa)!;
   assert.match(f.grant, /^[0-9a-f]{32}$/);
   // 別のプロジェクトへ・起こすは断る
   refused(await handSend(s, f.grant, sb), "follow_scope", "別のプロジェクト");
@@ -311,19 +312,27 @@ test("続きの札（D9b が出す）: 札で送ったセッションの報告�
   assert.match(s.app.fake.specs.at(-1)!.prompt.split("\n")[0]!, /出どころ=右腕 入口=hand\]$/);
   await idle(s, sa2);
   // 続きの札から出した続きの札（報告の連鎖）も、起点の 3 回を分け合う
-  const f2 = issueFollow(ctx, sa2, { via: "system" })!;
+  const f2 = followOf(ctx, sa2)!;
   assert.equal((await handSend(s, f2.grant, sa, "2 回目")).status, 200);
   await idle(s, sa);
   assert.equal((await handSend(s, f2.grant, sa, "3 回目")).status, 200);
   await idle(s, sa);
   refused(await handSend(s, f2.grant, sa, "4 回目"), "follow_used_up", "4 回目");
   refused(await handSend(s, f.grant, sa, "4 回目"), "follow_used_up", "別の続きの札でも 4 回目");
-  assert.equal(issueFollow(ctx, sa, { via: "system" }), null, "使い切ったら出さない");
+  assert.equal(followOf(ctx, sa), null, "使い切ったら出さない");
   // audit: 続きの使用が 3 回、断りが残る。札の id は残さない
   const acts = ctx.db.prepare("SELECT action, target, detail FROM audit WHERE action LIKE 'grant.%' ORDER BY seq").all() as { action: string; target: string; detail: string }[];
   assert.equal(acts.filter((x) => x.action === "grant.use" && JSON.parse(x.detail).kind === "follow").length, 3);
   for (const x of acts) for (const t of [g, f.grant, f2.grant]) assert.ok(!`${x.target}${x.detail}`.includes(t));
 });
+
+// セッションの最後のターンの報告から続きの札を出す（D9b で報告したターンと結んだ。出さない時は null）
+function followOf(ctx: Ctx, sessionId: string): { grant: string; expires_at: number } | null {
+  const t = lastTurn(ctx.db, sessionId);
+  if (!t) return null;
+  const f = issueFollow(ctx, t.id, { via: "system" });
+  return "grant" in f ? f : null;
+}
 
 // 報告まで動いたセッション（札で起こして idle まで待つ）
 async function reported(s: S): Promise<{ g: string; sid: string }> {
@@ -340,7 +349,7 @@ test("続きの札の期限は報告から 10 分: 9:59 は通り、10:00 は断
   const ctx = s.app.running.ctx;
   const { sid } = await reported(s);
   fakeClockOf(s.app).advance(30 * 60_000);
-  const f = issueFollow(ctx, sid, { via: "system" })!;
+  const f = followOf(ctx, sid)!;
   assert.equal(f.expires_at, s.app.clock.now() + FOLLOW_TTL_MS);
   fakeClockOf(s.app).advance(FOLLOW_TTL_MS - 1);
   assert.equal((await handSend(s, f.grant, sid, "9:59")).status, 200);
@@ -355,10 +364,10 @@ test("続きの札は起点の発言から 24 時間まで: 直前に出した�
   const { sid } = await reported(s);
   const issuedAt = (ctx.db.prepare("SELECT created_at FROM grants WHERE kind = 'owner'").get() as { created_at: number }).created_at;
   fakeClockOf(s.app).advance(issuedAt + FOLLOW_MAX_AGE_MS - 1 - s.app.clock.now());
-  const f = issueFollow(ctx, sid, { via: "system" })!;
+  const f = followOf(ctx, sid)!;
   assert.ok(f, "24 時間の直前は出す");
   assert.equal(f.expires_at, issuedAt + FOLLOW_MAX_AGE_MS, "期限は 24 時間で頭打ち");
   fakeClockOf(s.app).advance(1);
   refused(await handSend(s, f.grant, sid), "grant_expired");
-  assert.equal(issueFollow(ctx, sid, { via: "system" }), null, "直後は出さない");
+  assert.equal(followOf(ctx, sid), null, "直後は出さない");
 });
