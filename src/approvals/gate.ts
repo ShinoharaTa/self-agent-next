@@ -13,11 +13,19 @@ import type { PeerOrigin } from "../os/peer.ts";
 import type { Ask, Gate, Policy } from "../ports.ts";
 import type { Answer, Question } from "../runtime/types.ts";
 import { effectivePolicy } from "./policy.ts";
-import { judge, type RuleEnv, type Verdict } from "./rules.ts";
+import { judge, type MustRule, type RuleEnv, type Verdict } from "./rules.ts";
 
 export const EXPIRED_TEXT = "時間切れで拒否";
 export const ENDED_TEXT = "ターンが終わった";
 export const DENIED_TEXT = "オーナーが拒否";
+// オートモードでカードに残す型（discord.md §3.2。危険の印は Verdict.danger で見る）。ほかの型は分類器に任せる。
+// guard（後で自動で実行・適用される置き場への書き込み）はオーナーの決定（2026-12-19「カードにする」）で足した
+export const CARD_KINDS: readonly MustRule[] = ["self", "remote_destroy", "secret", "guard"];
+
+// カードに残す 5 種（危険の印・self・remote_destroy・secret・guard）のどれかに当たるか。
+export function keepsCard(v: Verdict): boolean {
+  return v.danger || v.kinds.some((k) => CARD_KINDS.includes(k));
+}
 const SUMMARY_MAX = 80;   // 知らせ（Webhook に出る）に載せる命令の先頭の字数
 
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "cancelled";
@@ -147,15 +155,26 @@ export class ApprovalGate implements Gate {
     return this.#verdict(cwd, policy, tool, input).ask ? "ask" : "pass";
   }
 
+  // オートモードの PreToolUse で使う（discord.md §3.1）。カードに残す 5 種だけ true。core が TurnSpec.card に束ねる。
+  card(cwd: string, policy: Policy, tool: string, input: Record<string, unknown>): boolean {
+    return keepsCard(this.#verdict(cwd, policy, tool, input));
+  }
+
   #verdict(cwd: string, policy: Policy, tool: string, input: Record<string, unknown>): Verdict {
     return judge({ cwd, policy: effectivePolicy(policy, this.#env), tool, input: input ?? {} }, this.#env);
   }
 
   // 通す物は行を作らずに allow。訊く物は approvals + notices の行を作り、答えを待つ。質問は必ず訊く。
+  // オートモードで canUseTool に来た物（req.auto）は、判定が通すでも行を作る（discord.md §3.5。覚えや判定で黙って通さない）。
+  // その時の rule は、判定が訊くなら判定の型、通すなら来た理由（分類器が止め続けた = classifier・分類器が見ていない・理由が見分けられない = auto_unchecked・ほか = auto）
   ask(req: Ask): { pending: boolean; answer: Promise<Answer> } {
-    const verdict = req.kind === "question"
+    let verdict: { ask: boolean; rule: string; danger: boolean; kinds?: MustRule[] } = req.kind === "question"
       ? { ask: true, rule: "question", danger: false }
       : this.#verdict(req.cwd, req.policy, req.tool, req.input);
+    if (req.auto && !verdict.ask) {
+      verdict = { ...verdict, ask: true, rule: req.auto.reasonType === "classifier" && !req.auto.unchecked ? "classifier"
+      : req.auto.unchecked || req.auto.reasonType === "" ? "auto_unchecked" : "auto" };
+    }
     if (!verdict.ask) return { pending: false, answer: Promise.resolve({ requestId: req.requestId, behavior: "allow" }) };
     const ctx = this.#ctx;
     const now = ctx.clock.now();
@@ -167,10 +186,11 @@ export class ApprovalGate implements Gate {
         `INSERT INTO approvals (id, server_id, session_id, turn_id, request_id, kind, tool, input, summary, rule, kinds, danger, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(id, ctx.serverId, req.sessionId, req.turnId, req.requestId, req.kind, req.tool, JSON.stringify(req.input ?? {}), summary,
-        verdict.rule, "kinds" in verdict ? JSON.stringify(verdict.kinds) : null, verdict.danger ? 1 : 0, expiresAt, now);
+        verdict.rule, verdict.kinds ? JSON.stringify(verdict.kinds) : null, verdict.danger ? 1 : 0, expiresAt, now);
       createNotice(ctx, { kind: req.kind === "question" ? "question" : "approval", dedupeKey: `approval:${id}`, body: summary,
         sessionId: req.sessionId, turnId: req.turnId, approvalId: id, dueAt: expiresAt });
-      audit(ctx, { via: "system" }, "approval.ask", id, { session_id: req.sessionId, turn_id: req.turnId, tool: req.tool, rule: verdict.rule, danger: verdict.danger });
+      audit(ctx, { via: "system" }, "approval.ask", id, { session_id: req.sessionId, turn_id: req.turnId, tool: req.tool, rule: verdict.rule, danger: verdict.danger,
+        ...(req.auto ? { auto: req.auto.unchecked ? "unchecked" : req.auto.reasonType || "unknown" } : {}) });
       ctx.emit({ type: "approval", approvalId: id });
     });
     const { promise, resolve } = Promise.withResolvers<Answer>();

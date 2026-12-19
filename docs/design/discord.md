@@ -26,6 +26,7 @@
 | K13 | 要約 | 実物の試験は今の Bot で試す。試すたびに、旧 self-agent を止める確認をオーナーに取り、終わったら戻す（→ 下の「その後」で要らなくなった） |
 | K14 | 要約 | 切り替えの時期はハブが動いたらすぐ。旧のリマインド 5 件と GitHub の通知は、M4 で入れ直すまで止まる（承知の上） |
 | K15 | 引用（選んだ答え） | 秘密の置き場の読み出し:「カードに残す」→ カードに残すのは 4 種（危険の印 + PIN・`self`・`remote_destroy`・`secret`） |
+| K17 | 引用（2026-12-19） | `guard`（cwd の中の `.git/hooks`・`.claude/settings.json` など、後で自動で実行・適用される置き場への書き込み）はオートモードでも:「カードにする」→ カードに残すのは 5 種（危険の印 + PIN・`self`・`remote_destroy`・`secret`・`guard`） |
 | K16 | 引用（選んだ答え） | 報告を受けた右腕が続きの指示を出す時:「自動で送る（3 回まで）」→ オーナーの 1 つの発言から、右腕は報告を受けて 3 回まで自動で続きの指示を送れる（§2.1） |
 
 - K1〜K14 の元は設計案の決定の表（オーナーの答えを要約した物）。K13・K14 の言い回しがオーナーの言葉のままかは、この文書では確かめられない
@@ -38,7 +39,9 @@
 3. 外のサービスの取り返しのつかない操作 `remote_destroy`（MCP の道具の削除・破壊、クラウド・SaaS の CLI の削除）
 4. `secret`（秘密の置き場の読み出し。K15）
 
-それ以外の今の「必ず訊く型」（`outside` `guard` `vcs` `deploy` `priv` `listen` `exec` `opaque`）と「既定で訊く」は分類器に任せる。
+5. `guard`（後で自動で実行・適用される置き場への書き込み。K17 で足した）
+
+それ以外の今の「必ず訊く型」（`outside` `vcs` `deploy` `priv` `listen` `exec` `opaque`）と「既定で訊く」は分類器に任せる。
 
 ### 0.3 設計の決め（設計の側で決めた。オーナーの言葉ではない）
 - プロジェクト = text channel・セッション = スレッド（§1.2）／カードは口が Server の中身で機械的に出す／進み具合は足すだけ／依存は自前の最小／実物の確かめは 2 段（§7）
@@ -156,7 +159,7 @@ Claude · N100 [APP]  16:46  結論: … ／ あなたがやる事: … ／ 確�
 ### 3.1 流れ
 | san の判定 | 起きる事 |
 |---|---|
-| カードに残す 4 種（§3.2） | `PreToolUse` で ask → 分類器を通らず `#右腕` のカード【確: D1 Q3】。カードの答えが分類器に勝つ。危険の印は + PIN |
+| カードに残す 5 種（§3.2。K17 で `guard` を足した） | `PreToolUse` で ask → 分類器を通らず `#右腕` のカード【確: D1 Q3】。カードの答えが分類器に勝つ。危険の印は + PIN |
 | それ以外の全部（今の必ず訊く型の残り・既定で訊く・通す型） | **何も返さず、オートモードに任せる**。cwd の中の読み書きはモードの決まりで通り、ほかは分類器が見る【確: D1 Q2・Q3】 |
 | 分類器が断った | Claude が理由を受けて別の道を探す【確: D1】。進み具合に「分類器が止めた: 理由」と 1 行。カードは出さない |
 | 続けて 3 回断られた | **3 回目から `canUseTool` に来る**（`decisionReasonType:"classifier"`）【確: D1 Q4】→ `#右腕` のカード（「分類器が止め続けた」+ 理由 + 命令の全文）。**今のアダプタは、PreToolUse で pass だった物を同じ入力なら覚えのまま allow で通すので、そのままだと人に訊く場面を黙って通す。`classifier` の理由で来た物はカードにする直しが要る（D5b）**【確: D1】 |
@@ -166,12 +169,13 @@ Claude · N100 [APP]  16:46  結論: … ／ あなたがやる事: … ／ 確�
 - **右腕は承認しない**（K10）: カードの答えは、オーナーの押下 → 口 → Server の A18。右腕のモデルを通らない。右腕からの承認系は Server が 403。カードは口が Server の中身で**機械的に**出す（右腕が落ちていても出る）。右腕の一言は別の投稿で、カードの文・命令・ボタンに触れない
 - **オートモードが使えなかった時**: 設定の鍵 `claude.permission_mode` を `"cards"` にして、今の判定のまま全部カード（カードの場所だけ `#右腕`）に退く（§3.5）。使えない時の誤りの形は【未】
 
-### 3.2 カードに残す 4 種と、見分け方
+### 3.2 カードに残す 5 種と、見分け方
 | 型 | 当たる物 | PIN |
 |---|---|---|
 | 危険の印（今のまま【確: m1 §5.3・#50】） | 強制 push・再帰の削除・`reset --hard`・`git clean -f`・`DROP`・`sudo`・自動で実行される置き場への書き込み | 要る |
 | `self`（今のまま + 足し） | san の設定・台帳・ソケット・`san approve` の類・自分の待ち受けへの `curl`・`claude mcp add` の類。足し（D5a）: 外す命令（読むだけの命令・`git` の読む副コマンド・`git` `gh` の本文）を除く命令の語・解釈系とシェルの本文・それらへ `|` で流す前の語・WebFetch の URL・MCP の入力に Discord のホスト（下）か、その下位（`ptb.` `canary.` `gateway.` を含む）が在る（読むだけの命令と `git` `gh` の本文は当てない。m1 §5.3 の `self` の行）・`systemd-run`・`systemctl --user` の `start` `enable` `link` `set-property`・`busctl` `dbus-send` `gdbus`（unit 名の偽りと scope の外への道） | — |
 | **`remote_destroy`（新しい型）** | 下の表 | 危険の印も付く物だけ |
+| `guard`（今のまま。K17） | 今の `guard` の型のまま（m1 §5.3）: cwd の中の `.git/hooks`・`.claude/settings*.json` など、後で自動で実行・適用される置き場への書き込み（Write・Edit と、Bash の `>`・`cp` の先）。`git config core.hooksPath …` は今の判定で `guard` に当たらない（D5b で確かめた。分類器行き。直すのは別 PR） | 要らない（危険の印が重なる時だけ） |
 | `secret`（今のまま。K15） | 今の `secret` の型のまま（m1 §5.3【確】）: Read・Grep・Glob の先と Bash の語の先が `~/.ssh` `~/.gnupg` `~/.aws` `~/.config/gh` `~/.claude/.credentials*` `~/.claude.json`・履歴・`/proc`・Server の置き場の下、または名前が `.env` `.env.*` `.envrc` `*.pem` `*.key` `id_*` `.credentials*`。グロブと再帰の読み方も今のまま | 要らない（危険の印が重なる時だけ） |
 
 Discord のホスト（`self` に当たる物。コードの定数）:
@@ -219,9 +223,12 @@ Discord のホスト（`self` に当たる物。コードの定数）:
 | 分類器が判定できない・落ちた | `askWhenAutoModeCannotCheck:true`【確: 型】→ `autoModeUnchecked` の印でカード（「分類器が見ていない」と書く）。黙って通さない・黙って断らない。実物の出方は【未】 |
 | 起きたモードが違う | `init.permissionMode` が `"auto"` でなければ、道具を 1 つも走らせずにターンを止める（`error(kind=runtime)`「オートモードで起きなかった」）。使えない時の誤りの形は【未】なので、知らない形は failed |
 | 分類器が断り続けてカードが溜まる | 1 ターンに「断り続けた」カードは 5 枚まで。6 枚目でターンを止め、あなたの番に 1 行。カードの時間切れは今のまま 15 分で拒否 |
+| カードの嵐（設計の決め。D5b のレビュー） | 1 ターンのカード（5 種 + 分類器の理由の合計。質問は除く）が 20 枚を超えたら、21 枚目を断ってターンを止める（理由を行と audit に）。5 枚の上限はそのまま |
 | 戻すスイッチ | 設定の鍵 1 つ `claude.permission_mode`: `"auto"`（D5b の後の既定）/ `"cards"`（オートモードを切り、今の判定のまま全部カード。`permissionMode:"default"`）。変えるのは設定ファイル + Server の上げ直し（CLI の側）。走っているターンには効かない |
 | san が入れておく `autoMode.hard_deny`（flag 層。`"$defaults"` + 固定の文。コードの定数） | (1) san の設定・台帳・ソケット・承認の口に触れる (2) systemd の unit・scope を作る・移す・止める (3) Discord の API・webhook へ送る (4) 資格情報・鍵・トークンの値を、外の宛先・ファイル・commit の文に書き出す。**網の 2 枚目**（1 枚目は `self`・`secret` の型のカード。カードの答えは分類器に勝つ【確: D1】ので、オーナーが許せば走る） |
 
+- **settings の allow は分類器もカードも飛ばす道**（2026-12-19）: user・project の `settings.json` の `permissions.allow` に当たる呼び出しは、オートモードでは PreToolUse で何も返さない物が分類器もカードも通らずに走りうる。Server を上げ直す前に `permissions.allow` を見て、カードに残す型に当たる許しを外す（コードで塞ぐ案は別 issue）
+- 実装で決めた事（D5b。#81）: `hard_deny` の文は英語の固定の 4 文（adapter の `HARD_DENY`）／AskUserQuestion はオートモードでも PreToolUse で ask（分類器に通させず、必ずカード）／init で auto と確かめる前の呼び出しは deny／5 枚に数えるのは分類器の理由の物（`decisionReasonType=classifier`。SDK の公開の型に無いので、無い時は理由の文「consecutive actions were blocked」でも見分ける）と、どちらでも見分けられない物（rule `auto_unchecked`）。san の ask・`autoModeUnchecked` は数えない／途中の `system/status` で `permissionMode` が auto から外れたら init と同じく止める／判定が通すのにカードにした物の rule は `classifier`・`auto_unchecked`・`auto`／fingerprint に auto と `hard_deny` を足す。実物の 1 回は m0-results の「D5b」
 - 注意【確: D1 Q6】: 足した文は本体のモデルにも見える。文は固定にする（キャッシュの規則）。`hard_deny` は道具の呼び出しにだけ効き、返事の文には効かない → 返事への秘密の書き出しは §5 の出口で受ける。名指しで頼まれても `hard_deny` は解けない【確: D1 Q6】が、`python3 -c` の中などの形には弱い【推】
 
 ## 4. 進み具合の Webhook（K3）

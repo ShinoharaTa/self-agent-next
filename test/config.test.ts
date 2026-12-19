@@ -20,7 +20,7 @@ test("server_name だけで、ほかは §8 の既定で埋まる", () => {
     approval_timeout_min: 15,
     accounts: { claude: "main" },
     webhook_url: "",
-    claude: { disable_hooks: true, model: null, effort: null, env_allow: [] },
+    claude: { disable_hooks: true, model: null, effort: null, env_allow: [], permission_mode: "auto" },
     scope: { memory_max: "2G", tasks_max: 256 },
     discord: { owner_user_id: "", guild_id: "" },
   });
@@ -44,7 +44,7 @@ test("書いた値が入り、入れ子の省いた鍵は既定", () => {
   assert.equal(c.port, 9000);
   assert.equal(c.timezone, "Asia/Tokyo");
   assert.deepEqual(c.accounts, { claude: "sub" });
-  assert.deepEqual(c.claude, { disable_hooks: true, model: "opus", effort: null, env_allow: [] });
+  assert.deepEqual(c.claude, { disable_hooks: true, model: "opus", effort: null, env_allow: [], permission_mode: "auto" });
   assert.deepEqual(c.scope, { memory_max: "2G", tasks_max: 64 });
 });
 
@@ -134,4 +134,11 @@ test("webhook_url・public_origin は空か https、memory_max は systemd の�
   for (const bad of ["2", "2GB", "0G", "-1G", "1T", "Infinity", ""]) {
     assert.throws(() => parseConfig({ server_name: "n", scope: { memory_max: bad } }), /scope\.memory_max/, bad);
   }
+});
+
+test("claude.permission_mode: 既定は auto。cards を受け、ほかの値は断る（D5b。docs/design/discord.md §3.5）", () => {
+  assert.equal(parseConfig({ server_name: "n" }).claude.permission_mode, "auto");
+  assert.equal(parseConfig({ server_name: "n", claude: { permission_mode: "cards" } }).claude.permission_mode, "cards");
+  assert.throws(() => parseConfig({ server_name: "n", claude: { permission_mode: "default" } }), /claude\.permission_mode が不正です/);
+  assert.throws(() => parseConfig({ server_name: "n", claude: { permission_mode: true } }), /claude\.permission_mode が不正です/);
 });

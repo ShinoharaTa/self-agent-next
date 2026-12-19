@@ -6,6 +6,7 @@ import { newId } from "../lib/id.ts";
 import { isUnderClaudeDir } from "../paths.ts";
 import type { Ask, Gate, Policy, QuotaPolicy, Scopes, TurnControl } from "../ports.ts";
 import type { Answer, Effort, ErrorKind, Event, McpDegraded, Runtime, RuntimeId, TurnSpec } from "../runtime/types.ts";
+import { outlet } from "../outlet/outlet.ts";
 import { audit, type Actor } from "./audit.ts";
 import { makeDigest } from "./digest.ts";
 import { cacheCheck, type CacheCheck } from "./fingerprint.ts";
@@ -400,6 +401,7 @@ export class Sessions implements TurnControl {
         prompt: `${promptHead(turn.created_at, this.#d.timezone, turn.via === "hand" && turn.origin === "owner" ? "右腕" : turn.origin, turn.via)}\n${turn.prompt}`,
         env: { SAN_TURN: turnId }, unit: turn.unit!,
         judge: (tool, input) => this.#d.gate.judge(project.path, policy, tool, input),
+        ...(this.#d.gate.card ? { card: (tool: string, input: Record<string, unknown>) => this.#d.gate.card!(project.path, policy, tool, input) } : {}),
       };
     } catch (e) {
       this.#failSafe(turnId, e);
@@ -454,7 +456,20 @@ export class Sessions implements TurnControl {
           appendLine(this.ctx, session.id, turnId, "tool", { call_id: ev.callId, name: ev.name, summary: ev.summary, ok: ev.ok });
           break;
         case "permission_request":
-          ask({ requestId: ev.requestId, kind: "permission", tool: ev.tool, input: ev.input, ...(ev.title === undefined ? {} : { title: ev.title }) });
+          // オートモードで分類器が止め続けた・見ていない物は、その理由を会話の行に残してからカードにする（discord.md §3.5）
+          // 理由の文は命令を含みうるので、出口の伏せ（src/outlet）を通す
+          if (ev.auto?.unchecked) appendLine(this.ctx, session.id, turnId, "system", { text: "分類器が見ていないので訊きます" });
+          else if (ev.auto?.reasonType === "classifier") appendLine(this.ctx, session.id, turnId, "system", { text: clip(outlet(`分類器が止め続けたので訊きます（理由: ${ev.auto.reason}）`).text) });
+          else if (ev.auto?.reasonType === "") appendLine(this.ctx, session.id, turnId, "system", { text: "訊かれた理由が分からないので訊きます" });
+          ask({ requestId: ev.requestId, kind: "permission", tool: ev.tool, input: ev.input, ...(ev.title === undefined ? {} : { title: ev.title }), ...(ev.auto ? { auto: ev.auto } : {}) });
+          break;
+        case "auto_denied":
+          // 分類器などが人を通さずに断った（discord.md §3.1）。会話の行と audit に残す。audit には命令・理由の文を入れない
+          this.ctx.tx(() => {
+            // 命令の頭と理由の文は、出口の伏せ（src/outlet。秘密らしい文字列）を通してから行にする
+            appendLine(this.ctx, session.id, turnId, "system", { text: clip(outlet(`分類器が止めた: ${ev.tool}${ev.summary ? `: ${ev.summary}` : ""}${ev.reason ? `（理由: ${ev.reason}）` : ""}`).text) });
+            audit(this.ctx, { via: "system" }, "turn.auto_denied", turnId, { tool: ev.tool, reason_type: ev.reasonType });
+          });
           break;
         case "question":
           ask({ requestId: ev.requestId, kind: "question", tool: "AskUserQuestion", input: { questions: ev.questions } });
@@ -487,6 +502,8 @@ export class Sessions implements TurnControl {
             if (r === "fail") this.#fail(turnId, "quota", ev.message, ev.raw);
             else applyTurn(this.ctx, this.#d.gate, { to: "quota_wait", turnId, set: { retry_due_at: r.retryDueAt, error_kind: "quota", error_raw: JSON.stringify(ev.raw ?? null) }, line: "利用枠の上限。解けたらやり直します" });
           } else {
+            // オートモードで止めた訳（起きたモードが違う・断り続けたカードの上限）は audit にも残す（discord.md §3.5）
+            if (ev.cause) audit(this.ctx, { via: "system" }, "turn.auto_stop", turnId, { cause: ev.cause });
             this.#fail(turnId, ev.kind, ev.message, ev.raw);
           }
           break;
