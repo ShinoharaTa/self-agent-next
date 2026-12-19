@@ -178,6 +178,7 @@ test("owner の id が未設定なら、via=discord の承認は全部 403。san
   const st = await san(app, ["status"]);
   assert.equal(st.code, 0);
   assert.ok(st.out.some((l) => l === "Discord on · オーナーの id 未設定"), st.text);
+  assert.ok(st.out.some((l) => l === "承認 オートモード（auto）"), st.text);   // D5b: 設定の claude.permission_mode（既定 auto）
   await app.close();
 
   const t = await start();
@@ -185,6 +186,7 @@ test("owner の id が未設定なら、via=discord の承認は全部 403。san
   assert.deepEqual((await app.call("GET", "/api/status", { via: "socket" })).json.discord, { enabled: false, owner_set: true });
   const st2 = await san(app, ["--json", "status"]);
   assert.ok(!st2.text.includes(OWNER_ID));
+  assert.equal(st2.json.permission_mode, "auto");
   // 口が起動時に読む口は via=discord だけ（開けた時）
   assert.equal((await as(app, t.peer, DISCORD, "GET", "/api/discord/config")).json.error.code, "discord_off");
   await setEnabled(app, true);
@@ -423,4 +425,12 @@ test("見分けが壊れている（自己診断が broken）間は、旗が on 
     assert.equal(r.status, 403);
     assert.equal(r.json.error.code, "peer_broken");
   }
+});
+
+test("D5b: san status に設定の claude.permission_mode が出る（cards は目立たせる）", async () => {
+  const app = await startApp({ turns: [askTurn] }, { config: { claude: { permission_mode: "cards" } } });
+  assert.equal((await app.call("GET", "/api/status", { via: "socket" })).json.permission_mode, "cards");
+  const st = await san(app, ["status"]);
+  assert.ok(st.out.some((l) => l.includes("全部カード（cards）")), st.text);
+  await app.close();
 });

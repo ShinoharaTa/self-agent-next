@@ -265,6 +265,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
           signin: d.signin(),
           peer_check: d.peerCheck(),   // 要求元の見分けの起動時の自己診断（#50。Linux 以外は skipped）
           discord: { enabled: discordEnabled(ctx), owner_set: d.config.discord.owner_user_id !== "" },   // 値は出さない
+          permission_mode: d.config.claude.permission_mode,   // 承認の形（auto / cards。docs/design/discord.md §3.5）
           counts: {
             inbox: count("SELECT COUNT(*) AS n FROM notices WHERE server_id = ? AND handled_at IS NULL"),
             running: count("SELECT COUNT(*) AS n FROM sessions WHERE server_id = ? AND status IN ('running', 'waiting_approval')"),

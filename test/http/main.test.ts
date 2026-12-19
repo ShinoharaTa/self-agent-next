@@ -179,6 +179,15 @@ test("設定の claude.env_allow が ClaudeRuntime の envAllow に渡る（#38�
   assert.deepEqual(rt.envAllow, ["MY_TOOL_HOME"]);
 });
 
+test("設定の claude.permission_mode が ClaudeRuntime に渡る。既定は auto（D5b）", () => {
+  for (const [claude, want] of [[{}, "auto"], [{ permission_mode: "cards" }, "cards"]] as const) {
+    const config = parseConfig({ server_name: "n", claude });
+    const [rt] = realParts.runtimes({ config, scopes: new FakeScopes(), env: { PATH: "/usr/bin" }, clock: createFakeClock(0) });
+    assert.ok(rt instanceof ClaudeRuntime);
+    assert.equal(rt.permissionMode, want);
+  }
+});
+
 // 死んだ PID（子を起こして終わらせる）。socketPath を渡すと、そこに待ち受けたまま SIGKILL で死ぬ（ソケットのファイルが残る）
 function deadPid(socketPath?: string): number {
   const code = socketPath
