@@ -213,7 +213,7 @@ test("カードの登録: via=discord だけ・先勝ち・1 承認に 1 つ・�
   assert.equal((await as(app, s.peer, DISCORD, "POST", "/api/approvals/a404/card", { body: CARD })).status, 404);
 });
 
-test("右腕（via=hand）: 承認・答え・設定・端末・discord の切り替えは 403。起こす・送る・続けるは札が要るので 403。一覧・読む・止めるは通る", async () => {
+test("右腕（via=hand）: 承認・答え・設定・端末・discord の切り替えは 403。起こす・送る・続けるは札が無ければ 403。一覧・読む・止めるは通る", async () => {
   const s = await start();
   app = s.app;
   await setEnabled(app, true);
@@ -257,8 +257,9 @@ test("右腕（via=hand）: 承認・答え・設定・端末・discord の切�
   // 止めるは札なしで通る（§2.1）
   const stop = await as(app, s.peer, HAND, "POST", `/api/sessions/${sid}/stop`);
   assert.equal(stop.status, 200, stop.text);
-  const audit = app.running.ctx.db.prepare("SELECT COUNT(*) AS n FROM audit WHERE via = 'hand'").get() as { n: number };
-  assert.equal(audit.n, 1, "止めた 1 回だけが hand で残る（承認は経路の段で断った）");
+  const audit = app.running.ctx.db.prepare("SELECT action FROM audit WHERE via = 'hand' ORDER BY seq").all().map((x) => x.action);
+  // 承認は経路の段で断った（残らない）。札なしの 3 回は札の断り（D2b）として残る
+  assert.deepEqual(audit, ["grant.refuse", "grant.refuse", "grant.refuse", "turn.stop"]);
 });
 
 test("Discord の口（via=discord）: 設定系（プロジェクト・端末・discord の切り替え）は 403。読む API は通る", async () => {

@@ -396,7 +396,8 @@ export class Sessions implements TurnControl {
       spec = {
         turnId, sessionId: session.id, cwd: project.path, model: session.model, effort: session.effort as Effort | null,
         conversationId: session.conversation_id,
-        prompt: `${promptHead(turn.created_at, this.#d.timezone, turn.origin, turn.via)}\n${turn.prompt}`,
+        // 右腕（via=hand）の送りの出どころは 右腕（discord.md §2。オーナーの言葉は本文の原文の囲いだけ）
+        prompt: `${promptHead(turn.created_at, this.#d.timezone, turn.via === "hand" && turn.origin === "owner" ? "右腕" : turn.origin, turn.via)}\n${turn.prompt}`,
         env: { SAN_TURN: turnId }, unit: turn.unit!,
         judge: (tool, input) => this.#d.gate.judge(project.path, policy, tool, input),
       };

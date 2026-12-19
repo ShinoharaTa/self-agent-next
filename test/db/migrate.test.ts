@@ -11,7 +11,7 @@ import { newId } from "../../src/lib/id.ts";
 import { makeTmpDir, openTmpDb, type TmpDir } from "../helpers/tmp-db.ts";
 
 const TABLES = [
-  "approvals", "audit", "devices", "lines", "notices", "projects",
+  "approvals", "audit", "devices", "grant_uses", "grants", "lines", "notices", "projects",
   "quotas", "schema_migrations", "servers", "sessions", "turns",
 ];
 
@@ -261,6 +261,29 @@ test("002-discord: 版 1 の台帳を上げると、旗は 0（止めた側）�
   const cols = db.prepare("SELECT name FROM pragma_table_info('approvals')").all().map((r) => r.name);
   assert.ok(cols.includes("card_message_id") && cols.includes("card_content_sha256"));
   assert.throws(() => db.prepare("UPDATE servers SET discord_enabled = 2").run(), /CHECK constraint failed/);
+  db.close();
+});
+
+test("004-grants: 版 2 の台帳を上げると札の表が出来る。オーナーの札は発言・原文・回数が要り、1 つの発言に 1 枚", () => {
+  const d = tmp();
+  const dir = join(d.dir, "only2");
+  mkdirSync(dir, { recursive: true });
+  for (const m of listMigrations().filter((x) => x.version <= 2)) copyFileSync(m.file, join(dir, basename(m.file)));
+  const v2 = openLedger(d.ledger, { dir });
+  const sv = seedServer(v2);
+  v2.close();
+  const db = openLedger(d.ledger);
+  assert.ok(currentVersion(db) >= 4);
+  const add = (hash: string, kind: string, message: string | null, text: string | null) => db.prepare(
+    "INSERT INTO grants (token_sha256, server_id, kind, message_id, text, uses_left, follow_left, created_at, expires_at) VALUES (?, ?, ?, ?, ?, 5, 3, 1, 2)",
+  ).run(hash, sv, kind, message, text);
+  add("h1", "owner", "1", "x");
+  assert.throws(() => add("h2", "owner", "1", "x"), /UNIQUE constraint failed/);
+  assert.throws(() => add("h3", "owner", null, "x"), /CHECK constraint failed/);
+  assert.throws(() => add("h4", "follow", null, null), /CHECK constraint failed/);
+  assert.throws(() => db.prepare("UPDATE grants SET uses_left = -1").run(), /CHECK constraint failed/);
+  // 版 2 から 003 → 004 の順に当たる
+  assert.deepEqual(db.prepare("SELECT version FROM schema_migrations ORDER BY version").all().map((r) => r.version).filter((v) => (v as number) <= 4), [1, 2, 3, 4]);
   db.close();
 });
 

@@ -4,6 +4,7 @@
 // 確かめられない時も断る（src/os/peer.ts。Linux だけ）。全応答に X-Server-Now。
 // 入口（D2a。docs/design/discord.md §3.4・§6）: ソケットは全部の要求で相手を調べ、口の unit なら via=discord / hand。
 // 疑わしい unit・申告（X-San-Via）が合わない → 403。旗 discord_enabled が 0 なら discord・hand は全部 403。右腕は右腕の道具だけ。
+// 右腕の起こす・送る・続けるは札（D2b）をハンドラが検べる。
 // 要求元が分からない（unknown）ソケットの要求は A1・A3（最小の中身）・A28 の止める側のほかを全部 403。自己診断が broken の間は discord・hand を断る。
 // 誤りの本文は {error:{code,message}} で、内部のパス・スタックは出さない（stderr にだけ残す）。
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
@@ -247,7 +248,9 @@ export async function startHttp(deps: AppDeps, o: HttpOptions): Promise<Http> {
     if ((via === "discord" || via === "hand") && peerState === "broken") return fail(403, "peer_broken", "要求元の見分けが働いていないので、Discord と右腕は断る");
     if (via === "hand") {
       if (!route.hand) return fail(403, "hand_forbidden", "右腕からは使えない");
-      if (route.hand === "grant") return fail(403, "grant_required", "右腕の送りには札が要る（まだ出せない）");
+      // "grant" の札はハンドラが本文の grant で検べる（src/core/grants.ts）
+    } else if (route.hand === "only") {
+      return fail(403, "hand_only", "右腕だけが使う");
     }
     if (via === "discord" && route.marked === true) return fail(403, "discord_forbidden", "Discord からは使えない（設定系は CLI で）");
     if (route.marked === true) {

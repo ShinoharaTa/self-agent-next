@@ -1,4 +1,4 @@
-// API の一覧（docs/design/m1-core.md §4.2 の A1〜A25）。段・要求・応答は表のとおり。誤りは {error:{code,message}}。
+// API の一覧（docs/design/m1-core.md §4.2 の A1〜A30）。段・要求・応答は表のとおり。誤りは {error:{code,message}}。
 // 状態を書くのは core（sessions）と approvals。ここは本文の検査と、台帳を応答の形に直すだけ
 // （プロジェクトの名前・許可の組の変更（A8）は core に口が無いので、ここで 1 つのトランザクションで書く）。
 // 入口ごとの可否（docs/design/discord.md §2・§3.4・§6。D2a）は server.ts が Route の hand・door・marked で決める。
@@ -10,6 +10,7 @@ import type { RuleEnv } from "../approvals/rules.ts";
 import type { Config } from "../config.ts";
 import { audit, type Actor } from "../core/audit.ts";
 import { discordEnabled, setDiscordEnabled } from "../core/discord-flag.ts";
+import { checkGrant, consumeGrant, endGrant, GRANT_TEXT_MAX, issueGrant, withOriginal } from "../core/grants.ts";
 import { parseDigest, type Digest } from "../core/digest.ts";
 import { ackNotice, type NoticeRow } from "../core/notices.ts";
 import { addProject, type Display, type Places, type Sessions } from "../core/sessions.ts";
@@ -45,15 +46,15 @@ export type Req = {
 export type Reply = { status: number; body?: unknown; raw?: { data: Buffer; type: string }; headers?: Record<string, string> } | null;
 
 export type Route = {
-  id: string;                       // A1〜A25
+  id: string;                       // A1〜A30
   method: string;
   path: RegExp;
   level: Level;
   only?: "tcp" | "socket";
   marked?: true | "gate";           // 印の在る・基盤の子からの要求を断る（承認系・設定系。§5.5 の 5）。"gate" は調べて gate に渡す（A18）
                                     // true の物は via=discord からも断る（設定系は CLI だけ）
-  hand?: "free" | "grant";          // 右腕（via=hand）に許す物（右腕の道具。discord.md §2）。無い物は 403 hand_forbidden。
-                                    // "grant" は札が要る（D2b。まだ出せないので 403 grant_required）。在る物は要求元が分からない時も 403
+  hand?: "free" | "grant" | "only"; // 右腕（via=hand）に許す物（右腕の道具。discord.md §2）。無い物は 403 hand_forbidden。
+                                    // "grant" は札が要る（D2b。ハンドラが本文の grant を検べる）。"only" は右腕だけ（札の失効）。在る物は要求元が分からない時も 403
   door?: true;                      // Discord の口（via=discord）だけが使う（カードの登録・設定の読み出し）
   unknownOk?: true;                 // 要求元が分からない（unknown）時も受ける（A1・A3・A28。中身はハンドラが絞る）
   handle(req: Req, params: string[]): Reply | Promise<Reply>;
@@ -349,15 +350,21 @@ export function buildRoutes(d: RouteDeps): Route[] {
     {
       id: "A10", method: "POST", path: /^\/api\/sessions$/, level: 1, hand: "grant",
       handle: (req) => {
-        keys(req.body, ["project_id", "title", "model", "effort", "text"]);
+        keys(req.body, ["project_id", "title", "model", "effort", "text", ...(req.via === "hand" ? ["grant"] : [])]);
         const projectId = reqStr(req.body, "project_id");
         const rawTitle = optStr(req.body, "title");
-        const title = rawTitle === undefined || rawTitle.trim() === "" ? undefined : line(rawTitle, "title", NAME_MAX);   // 空なら題を本文から作る
+        let title = rawTitle === undefined || rawTitle.trim() === "" ? undefined : line(rawTitle, "title", NAME_MAX);   // 空なら題を本文から作る
         let model = optNullStr(req.body, "model");
         if (typeof model === "string") model = line(model, "model", MODEL_MAX);
         let effort = optNullStr(req.body, "effort");
         if (effort !== undefined && effort !== null && !EFFORTS.includes(effort as Effort)) bad(`effort は ${EFFORTS.join("・")} か null`);
-        const text = optStr(req.body, "text");
+        let text = optStr(req.body, "text");
+        // 右腕は札が要る。本文が在れば、Server が札からオーナーの原文を引いて添える（discord.md §2.1）
+        const g = req.via === "hand" ? checkGrant(ctx, req.body.grant, project(projectId).id, "new", actorOf(req)) : undefined;
+        if (g && text !== undefined && text.trim() !== "") {
+          title ??= text.split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 40) || undefined;   // 題は右腕の文から（添えた原文の見出しにしない）
+          text = withOriginal(g.text, text);
+        }
         // 省いたモデル・effort は設定の既定（claude の基盤だけ。§8 の claude.model・claude.effort）
         if (project(projectId).runtime === "claude") {
           if (model === undefined) model = d.config.claude.model;
@@ -367,6 +374,7 @@ export function buildRoutes(d: RouteDeps): Route[] {
           projectId, ...(title === undefined ? {} : { title }), model: model ?? null, effort: (effort ?? null) as Effort | null,
           ...(text === undefined ? {} : { text }),
         }, actorOf(req));
+        if (g) consumeGrant(ctx, g, r.session.id, "new", actorOf(req));
         return ok({ session: r.session, ...(r.turn ? { turn: turnView(r.turn) } : {}) });
       },
     },
@@ -409,8 +417,13 @@ export function buildRoutes(d: RouteDeps): Route[] {
     {
       id: "A13", method: "POST", path: /^\/api\/sessions\/([a-z0-9]+)\/messages$/, level: 1, hand: "grant",
       handle: (req, [id]) => {
-        keys(req.body, ["text"]);
-        return ok({ turn: turnView(core.send(id!, reqStr(req.body, "text"), actorOf(req))) });
+        keys(req.body, ["text", ...(req.via === "hand" ? ["grant"] : [])]);
+        const text = reqStr(req.body, "text");
+        if (req.via !== "hand") return ok({ turn: turnView(core.send(id!, text, actorOf(req))) });
+        const g = checkGrant(ctx, req.body.grant, session(id!).project_id, "send", actorOf(req));
+        const turn = core.send(id!, withOriginal(g.text, text), actorOf(req));
+        consumeGrant(ctx, g, id!, "send", actorOf(req));
+        return ok({ turn: turnView(turn) });
       },
     },
 
@@ -425,8 +438,13 @@ export function buildRoutes(d: RouteDeps): Route[] {
     {
       id: "A15", method: "POST", path: /^\/api\/sessions\/([a-z0-9]+)\/continue$/, level: 1, hand: "grant",
       handle: (req, [id]) => {
-        keys(req.body, []);
-        return ok({ turn: turnView(core.continue(id!, actorOf(req))) });
+        keys(req.body, req.via === "hand" ? ["grant"] : []);
+        if (req.via !== "hand") return ok({ turn: turnView(core.continue(id!, actorOf(req))) });
+        // 続けるは本文が無い（resume の決まった文か元の prompt）ので、原文は添えない。札は検べて 1 回使う
+        const g = checkGrant(ctx, req.body.grant, session(id!).project_id, "continue", actorOf(req));
+        const turn = core.continue(id!, actorOf(req));
+        consumeGrant(ctx, g, id!, "continue", actorOf(req));
+        return ok({ turn: turnView(turn) });
       },
     },
 
@@ -499,6 +517,33 @@ export function buildRoutes(d: RouteDeps): Route[] {
         setDiscordEnabled(ctx, enabled, actorOf(req), unknown ? { origin: "unknown" } : {});
         const units = enabled ? { stopped: [], failed: [] } : await d.doors.stop();
         return ok({ enabled, stopped: units.stopped, failed: units.failed });
+      },
+    },
+
+    {
+      // 札を出す（discord.md §2.1。D2b）。口が、オーナーの発言を右腕に渡す時に。Server も発言の主を設定の owner と照合する
+      // project_id: プロジェクトの channel の発言ならそのプロジェクト、#右腕 なら null（登録済みの全部）
+      id: "A29", method: "POST", path: /^\/api\/grants$/, level: 2, only: "socket", door: true,
+      handle: (req) => {
+        keys(req.body, ["actor_user_id", "message_id", "text", "project_id"]);
+        const actorUserId = reqStr(req.body, "actor_user_id");
+        const messageId = reqStr(req.body, "message_id");
+        const text = reqStr(req.body, "text");
+        const projectId = optNullStr(req.body, "project_id") ?? null;
+        if (!DISCORD_ID.test(actorUserId)) bad("actor_user_id は数字だけ（20 桁まで）");
+        if (!DISCORD_ID.test(messageId)) bad("message_id は数字だけ（20 桁まで）");
+        if (text.length > GRANT_TEXT_MAX) bad(`text は ${GRANT_TEXT_MAX} 字まで`);
+        return ok(issueGrant(ctx, d.config.discord.owner_user_id, { actorUserId, messageId, text, projectId }, actorOf(req)));
+      },
+    },
+
+    {
+      // 札の失効（discord.md §2.1）。右腕の unit の送り手が、そのターンの result を受けた時に。右腕だけ
+      id: "A30", method: "POST", path: /^\/api\/grants\/end$/, level: 2, only: "socket", hand: "only",
+      handle: (req) => {
+        keys(req.body, ["grant"]);
+        endGrant(ctx, reqStr(req.body, "grant"), actorOf(req));
+        return noContent;
       },
     },
 

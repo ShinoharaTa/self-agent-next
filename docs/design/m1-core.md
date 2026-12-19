@@ -192,13 +192,13 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 2. 申告のヘッダ `X-San-Via` が在り、決めた `via` と違う → 403 `via_mismatch`
 3. `via` が `discord` か `hand` で、旗 `servers.discord_enabled` が 0 → 全部の API で 403 `discord_off`（入れた時は 0。`san discord on` で開ける）
 4. §4.2 の段の欄が「口 discord」の API（A26・A27）は `via=discord` だけ（ほかは 403 `discord_only`）
-5. `via=hand`: §4.2 の段の欄が「右腕 ○」の API だけ通す。「右腕 △」（札が要る。D2b）は 403 `grant_required`、ほかは 403 `hand_forbidden`
+5. `via=hand`: §4.2 の段の欄が「右腕 ○」「右腕 △」「右腕だけ」の API だけ通す（ほかは 403 `hand_forbidden`）。「右腕 △」は本文の `grant`（札。D2b）をハンドラが検べる（§4.4）。「右腕だけ」の API はほかの入口に 403 `hand_only`
 6. `via=discord`: 印で断る API（A7・A8・A21〜A24・A28）は 403 `discord_forbidden`。A18 は 3 項目の照合（§5.5 の 5）
 7. 要求元が分からない（unknown）: suspect の次に見る。A1・A3・A28 の止める側（`enabled:false`）のほかは全部 403 `origin_unknown`（A18 は gate が断り audit に残す）。A3 は秘密でない最小の物（`{peer_check, discord:{enabled}}`）だけ返す。A28 の開ける側（`enabled:true`）は受けない
 8. 起動時の自己診断（`peer_check`）が `broken` の間は、旗が on でも `via=discord`・`via=hand` を 403 `peer_broken`。要求元が分からない `discord off` は、既に off なら何もしない（audit も unit の停止も無し）。書く時は audit の detail に `origin:"unknown"`。退き先: 見分けが壊れて CLI も使えない時は `san discord off`（unknown からも通る）か、`systemctl --user stop self-agent-next-discord.service`（口を止める）か、Server を止める
-### 4.2 一覧（28 本）
+### 4.2 一覧（30 本）
 > A2・A21〜A25（端末と仮の Web）は、D12（試験 2 でオーナーが Discord で 1 周を確かめた後）に消す。`docs/design/discord.md` §10
-段の欄の「右腕 ○」= `via=hand` に通す、「右腕 △」= 札が要る（D2b まで 403）、どちらも無い = `via=hand` に 403。「口 discord」= `via=discord` だけ。
+段の欄の「右腕 ○」= `via=hand` に通す、「右腕 △」= 札が要る（§4.4）、「右腕だけ」= `via=hand` だけ、どれも無い = `via=hand` に 403。「口 discord」= `via=discord` だけ。
 | 番号 | メソッド・パス | 段 | 要求 → 応答 |
 |---|---|---|---|
 | A1 | GET `/api/health` | 0 | → `{ok}` |
@@ -210,12 +210,12 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | A7 | POST `/api/projects` | 2 | `{name,path,policy?}` → Project。422: 絶対パスでない・無い・`~/.claude` の下・Server の置き場の下・`/`・`$HOME` そのもの・`policy` が §5.4 に反する |
 | A8 | PATCH `/api/projects/:id` | 2 | `{name?,policy?}` → Project。422: `policy` が §5.4 に反する |
 | A9 | GET `/api/sessions?project=&display=` | 1 右腕 ○ | → `[Session]` = `{id,title,project,runtime,server,status,display,detail,status_at,last_line,pending_approvals,retry_due_at?,caps}`。あなたの番が先頭 |
-| A10 | POST `/api/sessions` | 1 右腕 △ | `{project_id,title?,model?,effort?,text?}` → `{session,turn?}`。モデルと effort は後から変えられない |
+| A10 | POST `/api/sessions` | 1 右腕 △ | `{project_id,title?,model?,effort?,text?}`（`via=hand` は `grant` が必須）→ `{session,turn?}`。モデルと effort は後から変えられない |
 | A11 | GET `/api/sessions/:id` | 1 右腕 ○ | → `{session, approvals:[pending], turn?:{id,status,attempt,retry_due_at,error_kind,usage}}` |
 | A12 | GET `/api/sessions/:id/lines?after=&before=&limit=` | 1 右腕 ○ | → `{lines:[{seq,turn_id,kind,body,created_at}], more}`（既定 100・上限 500） |
-| A13 | POST `/api/sessions/:id/messages` | 1 右腕 △ | `{text}` → `{turn}`。409 `turn_active`。quota_wait のときは受けて、待ちを取り消す |
+| A13 | POST `/api/sessions/:id/messages` | 1 右腕 △ | `{text}`（`via=hand` は `grant` が必須）→ `{turn}`。409 `turn_active`。quota_wait のときは受けて、待ちを取り消す |
 | A14 | POST `/api/sessions/:id/stop` | 1 右腕 ○ | → `{session}`。queued・running・waiting_approval・quota_wait に効く。ほかは 409 |
-| A15 | POST `/api/sessions/:id/continue` | 1 右腕 △ | → `{turn}`。interrupted・failed・stopped 以外は 409 `not_resumable` |
+| A15 | POST `/api/sessions/:id/continue` | 1 右腕 △ | `{}`（`via=hand` は `{grant}`）→ `{turn}`。interrupted・failed・stopped 以外は 409 `not_resumable` |
 | A16 | POST `/api/sessions/:id/cancel-retry` | 1 | → `{session}`（［やり直さない］。quota_wait 以外は 409） |
 | A17 | GET `/api/approvals/:id` | 1 | → Approval = `{id,kind,session_id,tool,summary,input,questions?,rule,danger,status,expires_at,decided_at,via,input_sha256}`。`input_sha256` は台帳の `approvals.input`（JSON の文字列のまま。正規化しない）の UTF-8 の SHA-256 の 16 進。口はこれをカードに持たせて A18 に返すだけ（口が自分で作らない） |
 | A18 | POST `/api/approvals/:id/decision` | 2 | `{behavior:"allow"\|"deny", confirm?:true, answers?, message?}` → Approval。409 `already_decided`（時間切れ・取り消しの後を含む）・409 `confirm_required`（`danger` で allow なのに `confirm` が無い）。`via=discord` は `actor_user_id`・`message_id`・`input_sha256` が必須（無ければ 422。ほかの入口は付けられない）で、§5.5 の 5 の照合 |
@@ -230,12 +230,22 @@ export type FakeScript = { probe?: Probe; fingerprint?: string; turns: FakeStep[
 | A27 | GET `/api/discord/config` | ソケットだけ・口 discord | → `{owner_user_id, guild_id}`（口が起動時に読む。設定ファイルが正で、API からは書けない） |
 | A28 | POST `/api/discord` | ソケットだけ | `{enabled}` → `{enabled, stopped, failed}`（止め手。`san discord off\|on`。印で断る API。off で口の unit を止める: 在る時だけ `systemctl --user stop`。無効にする・`--stop-turns` は D3・D9a）。audit `discord.off` / `discord.on` |
 
+| A29 | POST `/api/grants` | ソケットだけ・口 discord | `{actor_user_id, message_id, text, project_id?}` → `{grant, expires_at, uses_left, follow_left}`（札を出す。口が、オーナーの発言を右腕に渡す時に。§4.4）。`actor_user_id` が設定の `discord.owner_user_id` と違う → 403 `discord_mismatch`、未設定 → 403 `discord_owner_unset`。同じ `message_id` の 2 枚目 → 409 `grant_exists`。`text` は 4000 字まで。`project_id` はプロジェクトの channel の発言の時だけ（無ければ `#右腕` = 登録済みの全部）。audit `grant.issue` / `grant.refuse_issue` |
+| A30 | POST `/api/grants/end` | ソケットだけ・右腕だけ | `{grant}` → 204（右腕の unit の送り手が、そのターンの `result` を受けた時に札を失効させる。知らない札 → 404。既に失効なら何もしない）。audit `grant.end` |
 - 誤りは `{error:{code,message}}`。**全応答のヘッダ `X-Server-Now`** と SSE の `hello` に Server の今（ms）を入れる（残り時間を実時間で減らす元。本文には入れない）
 ### 4.3 SSE（`GET /api/events`。全セッション分を 1 本で）
 - イベント: `hello` `{server_id,boot_id,line_seq,server_now}`（繋いだ直後に 1 回）／`line`（lines の 1 行。**`id:` = seq**。ほかのイベントに `id:` は付けない）／`session`（Session）／`approval`（Approval）／`notice` `{id,kind,session_id,handled}`／`quota`（quotas の 1 行）／`reset` `{}`。#23 は `BusEvent` の id で台帳を読んでから流す
 - 25 秒ごとに `: ping`。**繋ぎ直し**: `Last-Event-ID`（= 最後に受けた行の seq）より後の行を、古い順に 1000 行まで出し直す。超えたら `reset`
 - 状態（session・approval・notice・quota）は出し直さない。クライアントは `hello` のたびに A3・A4・A9 を取り直す。**取り直しの間に届いたイベントは溜め、取り直しの応答を当てた後に、届いた順に当てる**（SSE が後勝ち。取り直しの応答で新しい状態を上書きしない）。`line` は手元の最大の seq 以下なら捨てる。決め: 状態は台帳から引き直せば足り、連番の表を M1 に足さない（M3 で足す）
 - `boot_id` は `main.ts` が起動ごとに `lib/id.ts` で作り、core に引数で渡す（`turns.owner_boot` と同じ値）
+
+### 4.4 右腕の札（D2b。`docs/design/discord.md` §2.1）
+- 札の `grant` は乱数 128 bit の 16 進 32 字。台帳（`grants`。移行 `004-grants.sql`）は SHA-256 だけを持ち、audit は頭 8 字だけ（`grant:<8 字>`）。発言の id・発言の主の id も audit には SHA-256 の頭 8 字
+- オーナーの札: 使える回数 5・期限 10 分・A30 か Server の起動で失効。`project_id` が在ればそのプロジェクトだけ。続きの送りの残り 3 を持つ
+- 続きの札（`kind=follow`）: `core/grants.ts` の `issueFollow(ctx, 報告したセッションの id)`（API は無い。報告の配り = D9b が Server の中から呼ぶ）が、そのセッションに最後に送った札（`grant_uses`）から起点の札を引き、起点の札（とその続きの札）で送ったセッションの報告からだけ出す。報告したセッションのプロジェクトのセッションに送る・続けるだけ（起こすは断る）。1 回ごとに起点の残り 3 を減らす。期限は出してから 10 分（`FOLLOW_TTL_MS`）で、起点の発言から 24 時間（`FOLLOW_MAX_AGE_MS`）を過ぎたら出さない・使わせない（オーナーの決定。discord.md §2.1）
+- 送りの本文: 頭の 1 行（§3.3。右腕の送りは `出どころ=右腕 入口=hand`）の後に、送りごとに Server が作る乱数の印（16 進 8 字。原文にも右腕の文にも無い物）を名乗る行、`[原文 <印>]`、原文を行ごとに `> ` で引いた物、`[/原文 <印>]`、`[右腕の指示]`、右腕の文を行ごとに `| ` で引いた物。どちらも改行とタブのほかの制御文字（単独の `\r`・C0・C1・U+2028・U+2029）を空白に直してから行に分ける（右腕の文から囲いも印の行も作れない）。A15（続ける）は本文が無いので添えない。`via=hand` 以外の送りは今のまま（`grant` は 422）
+- 検査は入口の検査（§4.1。suspect・申告・`discord_off`・`peer_broken`・unknown）の後。送りが失敗した時（404・409 など）は回数を減らさない
+- 403 の理由: `grant_required`（無い）・`grant_unknown`（知らない）・`grant_expired`（期限）・`grant_ended`（A30・Server の起動の後）・`grant_used_up`（6 回目）・`grant_scope`（プロジェクトの札で別のプロジェクトへ）・`follow_used_up`（続きの 4 回目）・`follow_scope`（続きで別のプロジェクトへ・起こす）。どれも audit `grant.refuse`（`{code, action}`）。使った時は `grant.use`、起動の失効は `grant.end_all`
 
 ## 5. 承認
 ### 5.1 判定の順（`src/approvals/rules.ts`。先に当たった物で決まる）
